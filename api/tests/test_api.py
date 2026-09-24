@@ -236,12 +236,13 @@ def test_merchant_analytics_are_tenant_scoped_and_include_order_totals(client):
     first = client.post(f"/stores/{shop['slug']}/orders", json=payload).json()
     second_payload = {**payload,"buyer_email":"buyer2@example.com","buyer_phone":"555-0101","idempotency_key":"analytics-order-key-0002"}
     client.post(f"/stores/{shop['slug']}/orders", json=second_payload)
-    client.patch(f"/stores/{shop['slug']}/orders/{first['order_number']}?status=confirmed", headers=owner)
+    for status in ("confirmed", "packed", "shipped", "completed"):
+        client.patch(f"/stores/{shop['slug']}/orders/{first['order_number']}?status={status}", headers=owner)
     analytics = client.get(f"/stores/{shop['slug']}/analytics", headers=owner)
     assert analytics.status_code == 200
     assert analytics.json()["order_count"] == 2
-    assert analytics.json()["gross_sales"] == 80
-    assert analytics.json()["top_products"][0]["units_sold"] == 4
+    assert analytics.json()["gross_sales"] == 40
+    assert analytics.json()["top_products"][0]["units_sold"] == 2
     assert client.get(f"/stores/{shop['slug']}/analytics", headers=other).status_code == 404
 
 
