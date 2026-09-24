@@ -20,14 +20,29 @@ class StoreCreate(BaseModel):
     name: str = Field(min_length=2, max_length=80)
     slug: str = Field(min_length=2, max_length=60, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
     description: str = Field(default="", max_length=500)
-    currency: str = Field(default="USD", pattern=r"^(USD|PKR)$")
+
+
+class StoreDesignUpdate(BaseModel):
+    template: str = Field(pattern=r"^(botanical|modern|editorial)$")
+    palette: str = Field(pattern=r"^(sage|ocean|terracotta|lavender|midnight|sunshine)$")
 
 
 class StoreUpdate(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    description: str = Field(default="", max_length=500)
+
+
+class CommerceSettingsUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=80)
-    slug: str | None = Field(default=None, min_length=2, max_length=60, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
     description: str | None = Field(default=None, max_length=500)
-    currency: str | None = Field(default=None, pattern=r"^(USD|PKR)$")
+    slug: str | None = Field(default=None, min_length=2, max_length=60, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+    currency: str = Field(pattern=r"^(USD|PKR)$")
+    shipping_fee: Decimal = Field(default=Decimal("0.00"), ge=0, max_digits=10, decimal_places=2)
+    tax_rate: Decimal = Field(default=Decimal("0.00"), ge=0, le=100, max_digits=5, decimal_places=2)
+    discount_code: str | None = Field(default=None, min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
+    discount_percent: Decimal = Field(default=Decimal("0.00"), ge=0, le=100, max_digits=5, decimal_places=2)
+    seo_title: str = Field(default="", max_length=70)
+    seo_description: str = Field(default="", max_length=160)
 
 
 class ProductCreate(BaseModel):
@@ -52,6 +67,8 @@ class OrderCreate(BaseModel):
     buyer_phone: str = Field(default="", max_length=40)
     delivery_address: str = Field(min_length=5, max_length=500)
     items: list[OrderLine] = Field(min_length=1, max_length=30)
+    discount_code: str | None = Field(default=None, max_length=32)
+    idempotency_key: str | None = Field(default=None, min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class ProductUpdate(BaseModel):

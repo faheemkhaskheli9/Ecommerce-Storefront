@@ -5,9 +5,18 @@ let store = null;
 let products = [];
 let cart = [];
 let toastTimer;
+const money = value => new Intl.NumberFormat(undefined, { style: 'currency', currency: store?.currency || 'USD', maximumFractionDigits: 2 }).format(Number(value || 0));
 const cartKey = () => `marketday:cart:${slug}`;
+const orderKey = () => `marketday:order-key:${slug}`;
+function nextOrderKey() {
+  let key = sessionStorage.getItem(orderKey());
+  if (!key) {
+    key = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+    sessionStorage.setItem(orderKey(), key);
+  }
+  return key;
+}
 function safe(value) { const span = document.createElement('span'); span.textContent = value ?? ''; return span.innerHTML; }
-function money(value) { const currency = store?.currency || 'USD'; return new Intl.NumberFormat(currency === 'PKR' ? 'en-PK' : 'en-US', { style: 'currency', currency, minimumFractionDigits: 2 }).format(Number(value) || 0); }
 function notify(message) { const toast = $('#toast'); toast.textContent = message; toast.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2500); }
 async function request(path, options) {
   let response;
@@ -24,19 +33,26 @@ function renderProducts(filter = '') {
 }
 function renderCart() {
   const lines = cart.map(row => ({ ...row, product: products.find(p => p.id === row.product_id) })).filter(row => row.product);
-  const total = lines.reduce((sum, row) => sum + Number(row.product.price) * row.quantity, 0);
+  const subtotal = lines.reduce((sum, row) => sum + Number(row.product.price) * row.quantity, 0);
+  const shipping = Number(store?.shipping_fee || 0), tax = Math.round(Math.max(0, subtotal) * Number(store?.tax_rate || 0)) / 100;
+  const estimate = subtotal + shipping + tax;
   $('#cart-lines').innerHTML = lines.length ? lines.map(row => `<div class="cart-line"><span><b>${safe(row.product.name)}</b> × ${row.quantity}</span><span>${money(Number(row.product.price) * row.quantity)}</span><button type="button" data-remove="${row.product.id}">Remove</button></div>`).join('') : '<div class="empty-products">Your bag is empty.</div>';
-  $('#cart-total').textContent = money(total);
+  $('#cart-breakdown').innerHTML = `<div><span>Items</span><b>${money(subtotal)}</b></div><div><span>Delivery</span><b>${money(shipping)}</b></div>${tax ? `<div><span>Estimated tax</span><b>${money(tax)}</b></div>` : ''}<small>Discount codes are validated at checkout. Final totals are calculated by the store.</small>`;
+  $('#cart-total').textContent = money(estimate);
   $('#checkout-form button[type="submit"]').disabled = !lines.length;
 }
 async function loadStore() {
   if (!slug || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) throw new Error('This store link is not valid.');
   store = await request(`/stores/${encodeURIComponent(slug)}`);
+  document.body.dataset.palette = store.palette || 'sage';
+  document.body.dataset.template = store.template || 'botanical';
   products = store.products || [];
   $('#shop-name').textContent = store.name; $('#shop-owner').textContent = store.name;
   $('#shop-description').textContent = store.description || 'Thoughtfully chosen things, made to be part of your everyday.';
   $('#about-copy').textContent = store.description || `Welcome to ${store.name}. Take a look around and find something that feels just right.`;
-  document.title = `${store.name} · Marketday`;
+  document.title = store.seo_title || `${store.name} · Marketday`;
+  document.querySelector('meta[name="description"]').content = store.seo_description || store.description || `Shop ${store.name} on Marketday.`;
+  let canonical = document.querySelector('link[rel="canonical"]'); if (!canonical) { canonical = document.createElement('link'); canonical.rel = 'canonical'; document.head.append(canonical); } canonical.href = location.href;
   cart = JSON.parse(localStorage.getItem(cartKey()) || '[]').filter(line => products.some(p => p.id === line.product_id));
   saveCart(); renderProducts();
 }
@@ -56,11 +72,11 @@ $('#cart-lines').addEventListener('click', event => { const button = event.targe
 $('#checkout-form').addEventListener('submit', async event => {
   event.preventDefault(); $('#checkout-error').textContent = '';
   const form = new FormData(event.currentTarget);
-  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), items: cart.map(({ product_id, quantity }) => ({ product_id, quantity })) };
+  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), discount_code: form.get('discount_code').trim() || null, idempotency_key: nextOrderKey(), items: cart.map(({ product_id, quantity }) => ({ product_id, quantity })) };
   const button = $('#checkout-form button[type="submit"]'); button.disabled = true;
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-    cart = []; saveCart(); $('#checkout-dialog').close(); $('#confirmation-message').textContent = `Order ${result.order_number} was placed for ${money(result.total)}. Pay cash when your order is delivered.`; $('#confirmation-dialog').showModal();
+    cart = []; sessionStorage.removeItem(orderKey()); saveCart(); $('#checkout-dialog').close(); $('#confirmation-message').textContent = `Order ${result.order_number} was placed for ${money(result.total)}. Pay cash when your order is delivered.`; $('#confirmation-dialog').showModal();
     request(`/stores/${encodeURIComponent(slug)}`).then(updated => { store = updated; products = store.products || []; renderProducts($('#shop-search').value); }).catch(() => {});
   } catch (error) { $('#checkout-error').textContent = error.message; } finally { button.disabled = false; }
 });

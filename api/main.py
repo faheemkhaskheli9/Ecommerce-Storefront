@@ -13,8 +13,8 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session, joinedload
 
 from database import get_db
-from models import LoginSession, Order, OrderItem, Product, Store, User
-from schemas import Credentials, MediaUploadRequest, OrderCreate, ProductCreate, ProductUpdate, StoreCreate, StoreUpdate
+from models import EmailOutbox, LoginSession, Notification, Order, OrderItem, Product, Store, User
+from schemas import CommerceSettingsUpdate, Credentials, MediaUploadRequest, OrderCreate, ProductCreate, ProductUpdate, StoreCreate, StoreDesignUpdate, StoreUpdate
 import media
 import uuid
 
@@ -75,14 +75,24 @@ def owner_store(slug: str, user: User, db: Session) -> Store:
 def product_payload(product: Product):
     return {"id": product.id, "name": product.name, "description": product.description, "category": product.category,
             "price": float(product.price), "inventory": product.inventory, "image_url": media.public_url(product.image_key) if product.image_key else None,
-            "published": product.published}
+            "image_key": product.image_key, "published": product.published}
 
 
 def store_payload(store: Store, include_products=False):
-    result = {"id": store.id, "name": store.name, "slug": store.slug, "description": store.description, "currency": store.currency}
+    result = {"id": store.id, "name": store.name, "slug": store.slug, "description": store.description,
+              "template": store.template, "palette": store.palette, "currency": store.currency,
+              "shipping_fee": float(store.shipping_fee or 0), "tax_rate": float(store.tax_rate or 0),
+              "discount_code": store.discount_code, "discount_percent": float(store.discount_percent or 0),
+              "seo_title": store.seo_title or "", "seo_description": store.seo_description or ""}
     if include_products:
         result["products"] = [product_payload(p) for p in store.products if p.published]
+        result["categories"] = sorted({p.category for p in store.products if p.published})
     return result
+
+
+def queue_email(db: Session, event_key: str, recipient: str, subject: str, body: str):
+    if recipient:
+        db.add(EmailOutbox(event_key=event_key, recipient=recipient, subject=subject, body=body))
 
 
 @app.get("/health")
@@ -143,34 +153,8 @@ def create_store(data: StoreCreate, user: User = Depends(current_user), db: Sess
         raise HTTPException(422, "Choose another store URL")
     if db.scalar(select(Store.id).where(Store.slug == slug)):
         raise HTTPException(409, "That store URL is already taken")
-    store = Store(owner_id=user.id, name=data.name.strip(), slug=slug, description=data.description.strip(), currency=data.currency)
+    store = Store(owner_id=user.id, name=data.name.strip(), slug=slug, description=data.description.strip())
     db.add(store)
-    db.commit()
-    db.refresh(store)
-    return store_payload(store)
-
-
-@app.patch("/stores/{slug}")
-def update_store(slug: str, data: StoreUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
-    changes = data.model_dump(exclude_unset=True)
-    if any(value is None for value in changes.values()):
-        raise HTTPException(422, "Store settings cannot be empty")
-    if "slug" in changes:
-        new_slug = (changes["slug"] or "").lower()
-        if new_slug in SLUG_RESERVED or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", new_slug):
-            raise HTTPException(422, "Choose another store URL")
-        if db.scalar(select(Store.id).where(Store.slug == new_slug, Store.id != store.id)):
-            raise HTTPException(409, "That store URL is already taken")
-        changes["slug"] = new_slug
-    if "name" in changes:
-        changes["name"] = (changes["name"] or "").strip()
-        if len(changes["name"]) < 2:
-            raise HTTPException(422, "Store name must contain at least 2 characters")
-    if "description" in changes:
-        changes["description"] = (changes["description"] or "").strip()
-    for key, value in changes.items():
-        setattr(store, key, value)
     db.commit()
     db.refresh(store)
     return store_payload(store)
@@ -182,7 +166,67 @@ def public_store(slug: str, db: Session = Depends(get_db)):
     if not store:
         raise HTTPException(404, "This store could not be found")
     result = store_payload(store, include_products=True)
+    result.pop("discount_code", None)
+    for item in result["products"]:
+        item.pop("image_key", None)
     return result
+
+
+@app.patch("/stores/{slug}/design")
+def update_store_design(slug: str, data: StoreDesignUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db)
+    store.template = data.template
+    store.palette = data.palette
+    db.commit()
+    db.refresh(store)
+    return store_payload(store)
+
+
+@app.patch("/stores/{slug}")
+def update_store(slug: str, data: StoreUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db)
+    store.name = data.name.strip()
+    store.description = data.description.strip()
+    db.commit()
+    db.refresh(store)
+    return store_payload(store)
+
+
+@app.patch("/stores/{slug}/settings")
+def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db)
+    if data.discount_percent > 0 and not data.discount_code:
+        raise HTTPException(422, "Set a discount code when the discount is greater than zero")
+    if data.slug is not None:
+        if data.slug in SLUG_RESERVED:
+            raise HTTPException(422, "Choose another store URL")
+        if db.scalar(select(Store.id).where(Store.slug == data.slug, Store.id != store.id)):
+            raise HTTPException(409, "That store URL is already taken")
+    for key, value in data.model_dump().items():
+        if value is None:
+            continue
+        setattr(store, key, value.strip() if isinstance(value, str) else value)
+    if store.discount_code:
+        store.discount_code = store.discount_code.upper()
+    db.commit()
+    db.refresh(store)
+    return store_payload(store)
+
+
+@app.get("/stores/{slug}/notifications")
+def merchant_notifications(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db)
+    rows = db.scalars(select(Notification).where(Notification.store_id == store.id).order_by(Notification.created_at.desc()).limit(50)).all()
+    return [{"id": row.id, "kind": row.kind, "title": row.title, "body": row.body,
+             "is_read": row.is_read, "created_at": row.created_at.isoformat()} for row in rows]
+
+
+@app.patch("/stores/{slug}/notifications/read")
+def mark_notifications_read(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db)
+    db.query(Notification).filter(Notification.store_id == store.id, Notification.is_read.is_(False)).update({Notification.is_read: True})
+    db.commit()
+    return {"marked_read": True}
 
 
 @app.get("/stores/{slug}/products")
@@ -245,7 +289,7 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
         raise HTTPException(404, "Product not found")
     if data.image_key and (not media.valid_key_for_store(data.image_key, store.id) or not media.object_exists(data.image_key)):
         raise HTTPException(422, "Upload a valid product image for this store first")
-    for key, value in data.model_dump(exclude_unset=True).items():
+    for key, value in data.model_dump().items():
         setattr(product, key, value)
     db.commit()
     return product_payload(product)
@@ -264,9 +308,17 @@ def delete_product(slug: str, product_id: int, user: User = Depends(current_user
 
 @app.post("/stores/{slug}/orders", status_code=201)
 def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()).with_for_update())
     if not store:
         raise HTTPException(404, "This store could not be found")
+    if data.idempotency_key:
+        previous = db.scalar(select(Order).where(Order.store_id == store.id, Order.idempotency_key == data.idempotency_key))
+        if previous:
+            return {"order_number": previous.order_number, "status": previous.status,
+                    "subtotal": float(previous.subtotal), "shipping": float(previous.shipping),
+                    "tax": float(previous.tax), "discount": float(previous.discount),
+                    "total": float(previous.total), "currency": previous.currency,
+                    "payment_method": "cash_on_delivery", "message": "This order was already received."}
     quantities = {}
     for line in data.items:
         quantities[line.product_id] = quantities.get(line.product_id, 0) + line.quantity
@@ -277,16 +329,34 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
     for product_id, quantity in quantities.items():
         if by_id[product_id].inventory < quantity:
             raise HTTPException(409, f"Not enough stock for {by_id[product_id].name}")
-    total = sum((Decimal(by_id[pid].price) * qty for pid, qty in quantities.items()), Decimal("0.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone.strip(), delivery_address=data.delivery_address.strip(), total=total, status="pending")
+    subtotal = sum((Decimal(by_id[pid].price) * qty for pid, qty in quantities.items()), Decimal("0.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    discount = Decimal("0.00")
+    if data.discount_code:
+        if not store.discount_code or data.discount_code.strip().upper() != store.discount_code.upper():
+            raise HTTPException(422, "That discount code is not valid")
+        discount = (subtotal * Decimal(store.discount_percent) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    shipping = Decimal(store.shipping_fee or 0).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    taxable = max(Decimal("0.00"), subtotal - discount)
+    tax = (taxable * Decimal(store.tax_rate or 0) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    total = (taxable + tax + shipping).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone.strip(), delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="pending")
     for product_id, quantity in quantities.items():
         product = by_id[product_id]
         order.items.append(OrderItem(product_id=product.id, product_name=product.name, quantity=quantity, unit_price=product.price))
         product.inventory -= quantity
     db.add(order)
+    db.flush()
+    db.add(Notification(store_id=store.id, order_id=order.id, kind="new_order", title=f"New order #{order.order_number}", body=f"{order.buyer_name} placed an order for {store.currency} {total:.2f}."))
+    queue_email(db, f"order:{order.order_number}:customer-confirmation", order.buyer_email,
+                f"Order {order.order_number} received",
+                f"Hello {order.buyer_name},\n\nYour order from {store.name} was received. Total: {store.currency} {total:.2f}. Payment is due on delivery.\n\nOrder number: {order.order_number}")
+    owner_email = db.scalar(select(User.email).where(User.id == store.owner_id))
+    queue_email(db, f"order:{order.order_number}:merchant-notification", owner_email or "",
+                f"New order {order.order_number} at {store.name}",
+                f"{order.buyer_name} placed a new order for {store.currency} {total:.2f}. Sign in to Marketday to review and fulfill it.")
     db.commit()
     db.refresh(order)
-    return {"order_number": order.order_number, "status": order.status, "total": float(order.total), "payment_method": "cash_on_delivery", "message": "Order received. Payment is due on delivery."}
+    return {"order_number": order.order_number, "status": order.status, "subtotal": float(order.subtotal), "shipping": float(order.shipping), "tax": float(order.tax), "discount": float(order.discount), "total": float(order.total), "currency": order.currency, "payment_method": "cash_on_delivery", "message": "Order received. Payment is due on delivery."}
 
 
 @app.get("/stores/{slug}/orders")
@@ -294,7 +364,7 @@ def merchant_orders(slug: str, user: User = Depends(current_user), db: Session =
     store = owner_store(slug, user, db)
     orders = db.scalars(select(Order).options(joinedload(Order.items)).where(Order.store_id == store.id).order_by(Order.created_at.desc())).unique().all()
     return [{"order_number": order.order_number, "buyer_name": order.buyer_name, "buyer_email": order.buyer_email,
-             "address": order.delivery_address, "status": order.status, "total": float(order.total),
+             "address": order.delivery_address, "status": order.status, "total": float(order.total), "currency": order.currency,
              "created_at": order.created_at.isoformat(),
              "items": [{"name": item.product_name, "quantity": item.quantity, "unit_price": float(item.unit_price)} for item in order.items]} for order in orders]
 
@@ -319,6 +389,12 @@ def update_order_status(slug: str, order_number: str, status: str, user: User = 
         for item in order.items:
             if item.product_id in by_id:
                 by_id[item.product_id].inventory += item.quantity
+    changed = status != order.status
     order.status = status
+    if changed:
+        db.add(Notification(store_id=store.id, order_id=order.id, kind="order_status", title=f"Order #{order.order_number} updated", body=f"Order status changed to {status}.", is_read=False))
+        queue_email(db, f"order:{order.order_number}:status:{status}", order.buyer_email,
+                    f"Order {order.order_number} update",
+                    f"Hello {order.buyer_name},\n\nYour order from {store.name} is now {status}. Sign in to contact the store if you have questions.")
     db.commit()
     return {"order_number": order.order_number, "status": order.status}
