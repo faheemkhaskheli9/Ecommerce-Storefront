@@ -60,7 +60,7 @@ class Product(Base):
 
 class ProductVariant(Base):
     __tablename__ = "product_variants"
-    __table_args__ = (UniqueConstraint("product_id", "sku"),)
+    __table_args__ = (UniqueConstraint("product_id", "sku"), UniqueConstraint("product_id", "name"))
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(80))
