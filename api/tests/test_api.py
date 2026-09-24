@@ -256,3 +256,33 @@ def test_customer_order_lookup_is_rate_limited(client):
     limited = client.get(path, params={"order_number":"MISSING1","email":"buyer@example.com","phone":"555"})
     assert limited.status_code == 429
     assert limited.headers["retry-after"] == "900"
+
+
+def test_product_variants_control_checkout_price_stock_and_cancellation(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
+        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
+        "variants": [
+            {"name": "Small", "sku": "SHIRT-S", "price": "20.00", "inventory": 2},
+            {"name": "Large", "sku": "SHIRT-L", "inventory": 1},
+        ],
+    })
+    assert created.status_code == 201, created.text
+    product_data = created.json()
+    small, large = product_data["variants"]
+    public = client.get(f"/stores/{shop['slug']}").json()["products"][0]
+    assert len(public["variants"]) == 2
+    payload = {"buyer_name":"Buyer Name","buyer_email":"buyer@example.com","buyer_phone":"555-0100","delivery_address":"9 Main Street","items":[{"product_id":product_data["id"],"variant_id":small["id"],"quantity":2}]}
+    order = client.post(f"/stores/{shop['slug']}/orders", json=payload)
+    assert order.status_code == 201, order.text
+    assert order.json()["subtotal"] == 40
+    exhausted = client.post(f"/stores/{shop['slug']}/orders", json={**payload,"buyer_email":"other@example.com","buyer_phone":"555-0101"})
+    assert exhausted.status_code == 409
+    assert client.patch(f"/stores/{shop['slug']}/orders/{order.json()['order_number']}?status=cancelled", headers=owner).status_code == 200
+    refreshed = client.get(f"/stores/{shop['slug']}/products", headers=owner).json()[0]
+    assert next(v for v in refreshed["variants"] if v["id"] == small["id"])["inventory"] == 2
+    missing_choice = client.post(f"/stores/{shop['slug']}/orders", json={"buyer_name":"Buyer Name","buyer_email":"last@example.com","delivery_address":"9 Main Street","items":[{"product_id":product_data["id"],"quantity":1}]})
+    assert missing_choice.status_code == 422
+    invalid_variant = client.post(f"/stores/{shop['slug']}/orders", json={"buyer_name":"Buyer Name","buyer_email":"last@example.com","delivery_address":"9 Main Street","items":[{"product_id":product_data["id"],"variant_id":99999,"quantity":1}]})
+    assert invalid_variant.status_code == 422
