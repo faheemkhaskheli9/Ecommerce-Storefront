@@ -174,8 +174,8 @@ function openProduct(product = null) {
   if (pendingImagePreview) URL.revokeObjectURL(pendingImagePreview);
   pendingImage = null; pendingImagePreview = ''; imageRemoved = false; editingProductId = product?.id || null; $('#product-form').reset(); populateCategories(product?.category || 'Other');
   $('#product-dialog-title').textContent = product ? 'Edit product' : 'Add a product';
-  if (product) { for (const key of ['name','price','category','description','inventory']) $('#product-form').elements[key].value = product[key]; $('#image-preview').innerHTML = product.image_url ? `<img src="${safe(product.image_url)}" alt="Current product photo" />` : '<span>No product photo</span>'; $('#photo-remove').hidden = !product.image_url; }
-  else { $('#image-preview').innerHTML = '<span>Image preview</span>'; $('#photo-remove').hidden = true; }
+  if (product) { for (const key of ['name','price','category','description','inventory']) $('#product-form').elements[key].value = product[key]; $('#product-form').elements.variants.value = (product.variants || []).map(v => [v.name, v.sku || '', v.price ?? '', v.inventory].join(' | ')).join('\\n'); $('#image-preview').innerHTML = product.image_url ? `<img src="${safe(product.image_url)}" alt="Current product photo" />` : '<span>No product photo</span>'; $('#photo-remove').hidden = !product.image_url; }
+  else { $('#product-form').elements.variants.value = ''; $('#image-preview').innerHTML = '<span>Image preview</span>'; $('#photo-remove').hidden = true; }
   $('#product-dialog').showModal();
 }
 function showCall(type) {
@@ -299,7 +299,15 @@ $('#product-form').addEventListener('submit', async event => {
   try {
     const existing = editingProductId ? products.find(p => p.id === editingProductId) : null;
     const image_key = pendingImage ? await uploadProductPhoto(pendingImage) : (imageRemoved ? null : (existing?.image_key || null));
-    const body = { name: form.get('name'), price: Number(form.get('price')), category: form.get('category'), description: form.get('description'), inventory: Number(form.get('inventory') || 0), image_key, published: true };
+    const variants = form.get('variants').split(/\\r?\\n/).map(line => line.trim()).filter(Boolean).map(line => {
+      const [name, sku = '', price = '', inventory = '0'] = line.split('|').map(value => value.trim());
+      const stock = Number(inventory);
+      if (!name || !Number.isInteger(stock) || stock < 0) throw new Error('Each option needs a name and a whole-number stock quantity.');
+      const priceOverride = price ? Number(price) : null;
+      if (price && (!Number.isFinite(priceOverride) || priceOverride <= 0)) throw new Error('Option prices must be greater than zero.');
+      return { name, sku: sku || null, price: priceOverride, inventory: stock };
+    });
+    const body = { name: form.get('name'), price: Number(form.get('price')), category: form.get('category'), description: form.get('description'), inventory: Number(form.get('inventory') || 0), image_key, published: true, variants };
     const product = await api(`/stores/${encodeURIComponent(tenant.slug)}/products${editingProductId ? `/${editingProductId}` : ''}`, { method: editingProductId ? 'PUT' : 'POST', body: JSON.stringify(body) });
     if (editingProductId) products = products.map(item => item.id === product.id ? product : item); else products.unshift(product);
     render(); $('#product-dialog').close(); notify(editingProductId ? 'Product updated.' : 'Product saved and published.'); editingProductId = null;
