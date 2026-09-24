@@ -95,6 +95,15 @@ def queue_email(db: Session, event_key: str, recipient: str, subject: str, body:
         db.add(EmailOutbox(event_key=event_key, recipient=recipient, subject=subject, body=body))
 
 
+def validate_variant_options(variants) -> None:
+    names = [variant.name.strip().casefold() for variant in variants]
+    skus = [variant.sku.strip().casefold() for variant in variants if variant.sku and variant.sku.strip()]
+    if len(names) != len(set(names)):
+        raise HTTPException(422, "Each product option must have a unique name")
+    if len(skus) != len(set(skus)):
+        raise HTTPException(422, "Each product option must have a unique SKU")
+
+
 @app.get("/health")
 def health(db: Session = Depends(get_db)):
     db.execute(text("SELECT 1"))
@@ -225,6 +234,8 @@ def public_store(slug: str, db: Session = Depends(get_db)):
     result.pop("discount_code", None)
     for item in result["products"]:
         item.pop("image_key", None)
+        for variant in item.get("variants", []):
+            variant.pop("sku", None)
     return result
 
 
@@ -328,6 +339,7 @@ def serve_local_media(key: str):
 @app.post("/stores/{slug}/products", status_code=201)
 def create_product(slug: str, data: ProductCreate, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db)
+    validate_variant_options(data.variants)
     if data.image_key and (not media.valid_key_for_store(data.image_key, store.id) or not media.object_exists(data.image_key)):
         raise HTTPException(422, "Upload a valid product image for this store first")
     payload = data.model_dump(exclude={"variants"})
@@ -352,6 +364,7 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
     for key, value in data.model_dump(exclude={"variants"}).items():
         setattr(product, key, value)
     if data.variants is not None:
+        validate_variant_options(data.variants)
         existing = {variant.name.casefold(): variant for variant in product.variants}
         for variant_data in data.variants:
             key = variant_data.name.casefold()
