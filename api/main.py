@@ -129,7 +129,7 @@ def login(data: Credentials, response: Response, db: Session = Depends(get_db)):
 
 
 @app.post("/auth/password-reset/request")
-def request_password_reset(data: Credentials, db: Session = Depends(get_db)):
+def request_password_reset(data: PasswordResetRequest, db: Session = Depends(get_db)):
     """Queue a one-time reset link without revealing whether the email is registered."""
     generic = {"message": "If an account exists for that email, a reset link will be sent."}
     user = db.scalar(select(User).where(User.email == data.email))
