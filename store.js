@@ -7,6 +7,7 @@ let cart = [];
 let toastTimer;
 const cartKey = () => `marketday:cart:${slug}`;
 function safe(value) { const span = document.createElement('span'); span.textContent = value ?? ''; return span.innerHTML; }
+function money(value) { const currency = store?.currency || 'USD'; return new Intl.NumberFormat(currency === 'PKR' ? 'en-PK' : 'en-US', { style: 'currency', currency, minimumFractionDigits: 2 }).format(Number(value) || 0); }
 function notify(message) { const toast = $('#toast'); toast.textContent = message; toast.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2500); }
 async function request(path, options) {
   let response;
@@ -19,13 +20,13 @@ function saveCart() { localStorage.setItem(cartKey(), JSON.stringify(cart)); upd
 function updateBag() { $('#bag-count').textContent = cart.reduce((sum, item) => sum + item.quantity, 0); }
 function renderProducts(filter = '') {
   const visible = products.filter(p => `${p.name} ${p.category}`.toLowerCase().includes(filter.toLowerCase()));
-  $('#shop-products').innerHTML = visible.length ? visible.map(p => `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${p.inventory < 5 && p.inventory > 0 ? ` · only ${p.inventory} left` : ''}</div><div class="product-price">$${Number(p.price).toFixed(2)}</div><button class="buy-button" data-add="${p.id}" ${p.inventory < 1 ? 'disabled' : ''}>${p.inventory < 1 ? 'Sold out' : 'Add to bag'}</button></div></article>`).join('') : '<div class="shop-error"><b>No products found.</b>Try another search or check back soon.</div>';
+  $('#shop-products').innerHTML = visible.length ? visible.map(p => `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${p.inventory < 5 && p.inventory > 0 ? ` · only ${p.inventory} left` : ''}</div><div class="product-price">${money(p.price)}</div><button class="buy-button" data-add="${p.id}" ${p.inventory < 1 ? 'disabled' : ''}>${p.inventory < 1 ? 'Sold out' : 'Add to bag'}</button></div></article>`).join('') : '<div class="shop-error"><b>No products found.</b>Try another search or check back soon.</div>';
 }
 function renderCart() {
   const lines = cart.map(row => ({ ...row, product: products.find(p => p.id === row.product_id) })).filter(row => row.product);
   const total = lines.reduce((sum, row) => sum + Number(row.product.price) * row.quantity, 0);
-  $('#cart-lines').innerHTML = lines.length ? lines.map(row => `<div class="cart-line"><span><b>${safe(row.product.name)}</b> × ${row.quantity}</span><span>$${(Number(row.product.price) * row.quantity).toFixed(2)}</span><button type="button" data-remove="${row.product.id}">Remove</button></div>`).join('') : '<div class="empty-products">Your bag is empty.</div>';
-  $('#cart-total').textContent = `$${total.toFixed(2)}`;
+  $('#cart-lines').innerHTML = lines.length ? lines.map(row => `<div class="cart-line"><span><b>${safe(row.product.name)}</b> × ${row.quantity}</span><span>${money(Number(row.product.price) * row.quantity)}</span><button type="button" data-remove="${row.product.id}">Remove</button></div>`).join('') : '<div class="empty-products">Your bag is empty.</div>';
+  $('#cart-total').textContent = money(total);
   $('#checkout-form button[type="submit"]').disabled = !lines.length;
 }
 async function loadStore() {
@@ -59,7 +60,7 @@ $('#checkout-form').addEventListener('submit', async event => {
   const button = $('#checkout-form button[type="submit"]'); button.disabled = true;
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-    cart = []; saveCart(); $('#checkout-dialog').close(); $('#confirmation-message').textContent = `Order ${result.order_number} was placed for $${Number(result.total).toFixed(2)}. Pay cash when your order is delivered.`; $('#confirmation-dialog').showModal();
+    cart = []; saveCart(); $('#checkout-dialog').close(); $('#confirmation-message').textContent = `Order ${result.order_number} was placed for ${money(result.total)}. Pay cash when your order is delivered.`; $('#confirmation-dialog').showModal();
     request(`/stores/${encodeURIComponent(slug)}`).then(updated => { store = updated; products = store.products || []; renderProducts($('#shop-search').value); }).catch(() => {});
   } catch (error) { $('#checkout-error').textContent = error.message; } finally { button.disabled = false; }
 });
