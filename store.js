@@ -1,0 +1,67 @@
+const $ = selector => document.querySelector(selector);
+const API = window.API_BASE_URL || 'http://127.0.0.1:8000';
+const slug = new URLSearchParams(location.search).get('slug');
+let store = null;
+let products = [];
+let cart = [];
+let toastTimer;
+const cartKey = () => `marketday:cart:${slug}`;
+function safe(value) { const span = document.createElement('span'); span.textContent = value ?? ''; return span.innerHTML; }
+function notify(message) { const toast = $('#toast'); toast.textContent = message; toast.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2500); }
+async function request(path, options) {
+  let response;
+  try { response = await fetch(`${API}${path}`, options); } catch { throw new Error('Could not reach this shop. Please try again later.'); }
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.detail || 'Could not complete your request.');
+  return body;
+}
+function saveCart() { localStorage.setItem(cartKey(), JSON.stringify(cart)); updateBag(); }
+function updateBag() { $('#bag-count').textContent = cart.reduce((sum, item) => sum + item.quantity, 0); }
+function renderProducts(filter = '') {
+  const visible = products.filter(p => `${p.name} ${p.category}`.toLowerCase().includes(filter.toLowerCase()));
+  $('#shop-products').innerHTML = visible.length ? visible.map(p => `<article class="product-card"><div class="product-image">${p.image_data ? `<img src="${p.image_data}" alt="${safe(p.name)}" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${p.inventory < 5 && p.inventory > 0 ? ` · only ${p.inventory} left` : ''}</div><div class="product-price">$${Number(p.price).toFixed(2)}</div><button class="buy-button" data-add="${p.id}" ${p.inventory < 1 ? 'disabled' : ''}>${p.inventory < 1 ? 'Sold out' : 'Add to bag'}</button></div></article>`).join('') : '<div class="shop-error"><b>No products found.</b>Try another search or check back soon.</div>';
+}
+function renderCart() {
+  const lines = cart.map(row => ({ ...row, product: products.find(p => p.id === row.product_id) })).filter(row => row.product);
+  const total = lines.reduce((sum, row) => sum + Number(row.product.price) * row.quantity, 0);
+  $('#cart-lines').innerHTML = lines.length ? lines.map(row => `<div class="cart-line"><span><b>${safe(row.product.name)}</b> × ${row.quantity}</span><span>$${(Number(row.product.price) * row.quantity).toFixed(2)}</span><button type="button" data-remove="${row.product.id}">Remove</button></div>`).join('') : '<div class="empty-products">Your bag is empty.</div>';
+  $('#cart-total').textContent = `$${total.toFixed(2)}`;
+  $('#checkout-form button[type="submit"]').disabled = !lines.length;
+}
+async function loadStore() {
+  if (!slug || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) throw new Error('This store link is not valid.');
+  store = await request(`/stores/${encodeURIComponent(slug)}`);
+  products = store.products || [];
+  $('#shop-name').textContent = store.name; $('#shop-owner').textContent = store.name;
+  $('#shop-description').textContent = store.description || 'Thoughtfully chosen things, made to be part of your everyday.';
+  $('#about-copy').textContent = store.description || `Welcome to ${store.name}. Take a look around and find something that feels just right.`;
+  document.title = `${store.name} · Marketday`;
+  cart = JSON.parse(localStorage.getItem(cartKey()) || '[]').filter(line => products.some(p => p.id === line.product_id));
+  saveCart(); renderProducts();
+}
+$('#shop-products').addEventListener('click', event => {
+  const button = event.target.closest('[data-add]'); if (!button) return;
+  const id = Number(button.dataset.add); const product = products.find(p => p.id === id); if (!product) return;
+  const row = cart.find(line => line.product_id === id);
+  const quantity = (row?.quantity || 0) + 1;
+  if (quantity > product.inventory) return notify('There is not enough stock for another one.');
+  if (row) row.quantity = quantity; else cart.push({ product_id: id, quantity });
+  saveCart(); notify('Added to your bag.');
+});
+$('#shop-search').addEventListener('input', event => renderProducts(event.target.value));
+$('#bag-open').addEventListener('click', () => { renderCart(); $('#checkout-error').textContent = ''; $('#checkout-dialog').showModal(); });
+$('#checkout-close').addEventListener('click', () => $('#checkout-dialog').close());
+$('#cart-lines').addEventListener('click', event => { const button = event.target.closest('[data-remove]'); if (!button) return; cart = cart.filter(line => line.product_id !== Number(button.dataset.remove)); saveCart(); renderCart(); });
+$('#checkout-form').addEventListener('submit', async event => {
+  event.preventDefault(); $('#checkout-error').textContent = '';
+  const form = new FormData(event.currentTarget);
+  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), items: cart.map(({ product_id, quantity }) => ({ product_id, quantity })) };
+  const button = $('#checkout-form button[type="submit"]'); button.disabled = true;
+  try {
+    const result = await request(`/stores/${encodeURIComponent(slug)}/orders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    cart = []; saveCart(); $('#checkout-dialog').close(); $('#confirmation-message').textContent = `Order ${result.order_number} was placed for $${Number(result.total).toFixed(2)}. Pay cash when your order is delivered.`; $('#confirmation-dialog').showModal();
+    request(`/stores/${encodeURIComponent(slug)}`).then(updated => { store = updated; products = store.products || []; renderProducts($('#shop-search').value); }).catch(() => {});
+  } catch (error) { $('#checkout-error').textContent = error.message; } finally { button.disabled = false; }
+});
+$('#confirmation-close').addEventListener('click', () => $('#confirmation-dialog').close());
+loadStore().catch(error => { document.title = 'Store unavailable · Marketday'; $('#shop-name').textContent = 'Shop unavailable'; $('#shop-description').textContent = error.message; $('#shop-products').innerHTML = `<div class="shop-error"><b>We could not open this shop.</b>${safe(error.message)}</div>`; });

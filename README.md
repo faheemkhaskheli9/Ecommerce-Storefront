@@ -1,46 +1,84 @@
-# Marketday Storefront MVP
+# Marketday Storefront
 
-A responsive, dependency-free prototype for a multi-store selling platform. It runs entirely in the browser so you can evaluate the core shop workflow without setting up a server.
+A multi-store ecommerce MVP. It now has a merchant account flow, persistent tenant-scoped catalog, public storefronts, and cash-on-delivery orders. The dashboard frontend is static and deploys to Cloudflare Pages; the FastAPI service and PostgreSQL database deploy to Render.
 
-## Run locally
+## Try it locally
 
-Open `index.html` in a modern browser, or serve the folder over localhost:
+Requirements: Python 3.12+, Node.js (for JavaScript syntax checks), and a modern browser.
+
+Terminal 1, from the repository root:
 
 ```bash
-python -m http.server 8000
+cd api
+python -m venv .venv
+# Windows: .venv\\Scripts\\activate
+source .venv/bin/activate
+pip install -r requirements.lock
+alembic upgrade head
+uvicorn main:app --reload
 ```
 
-Then visit `http://localhost:8000`. Camera, microphone, and clipboard access generally require HTTPS or localhost. Product and message demo data is saved in this browser's local storage. Use the store switcher to toggle between two sample shop workspaces.
+Terminal 2, from the repository root:
 
-## Included in this MVP
+```bash
+MARKETDAY_API_URL=http://127.0.0.1:8000 python scripts/build_frontend.py
+python -m http.server 8788 --directory dist
+```
 
-- Responsive owner dashboard and customer-facing storefront preview.
-- Multiple isolated shop workspaces and a product catalog per shop.
-- Add products, prices, categories, descriptions, and product images.
-- Choose an image or open a camera capture control on supported devices. Images are resized before local storage.
-- Search the product catalog and copy a demo storefront URL.
-- Local customer conversation UI, text messages, and photo attachments.
-- Audio or video device preview after an explicit join action.
-- Optional browser recording via `MediaRecorder`; the recording downloads to the device when stopped.
-- Microphone and camera toggles; tracks stop when the call window closes.
+Open `http://localhost:8788`. Create an account, create a shop, add a product, open its public storefront, and place a test cash-on-delivery order. The API uses a local SQLite database by default. Set `DATABASE_URL` to PostgreSQL to use the deployment database locally.
 
-## Current limitations
+Run checks from the repository root:
 
-This is a front-end prototype, not a production commerce service. Workspaces, catalog entries, messages, and photos are local to one browser. There is no account system, shared database, real checkout, inventory/order processing, remote customer delivery, or payment integration.
+```bash
+cd api && pip install -r requirements.txt -r requirements-dev.txt && pytest -q
+cd .. && node --check app.js && node --check store.js && python scripts/build_frontend.py
+```
 
-Audio/video currently starts a local device preview only. Connecting two users requires a backend for authenticated call invitations and WebRTC signaling, plus a TURN relay for restrictive networks. Do not present this preview as a connected call. Recording captures only the local stream in this prototype and does not include a remote participant. Before production recording, obtain and retain consent from every participant, show persistent recording status, define retention/deletion rules, and follow the applicable privacy laws.
+## Current features
 
-## Suggested implementation phases
+- Merchant registration, sign-in, 30-day revocable sessions, shop creation, and multiple shops per account.
+- Per-shop catalog management, product search, stock counts, photo upload/camera capture, and remove product.
+- Public shop page with catalog search and a cart persisted in the shopper's browser.
+- Cash-on-delivery checkout. The server calculates totals from its own product prices, validates stock, reduces inventory, and creates a tenant-scoped order.
+- Merchant order list and status updates.
+- Health endpoint checks database connectivity; Alembic migration initializes the schema.
+- Responsive layout, Cloudflare Pages frontend build, Render Blueprint, and CI checks.
 
-1. **Production foundation:** choose a backend, tenant-aware authentication, database, object storage, migrations, validation, and automated tests. Enforce tenant isolation in every server query and authorization check.
-2. **Store operations:** public tenant domains/slugs, product CRUD, image uploads, inventory, cart, checkout, payment provider, order notifications, and owner order management.
-3. **Customer messaging:** authenticated conversations, real-time delivery (WebSocket or managed equivalent), attachments stored privately, unread state, and notifications.
-4. **Audio/video:** WebRTC offer/answer and ICE signaling, STUN/TURN configuration, call invitations and permissions, reconnection/error states, and browser/device compatibility tests.
-5. **Recording:** explicit per-call consent, visible recording controls for all participants, secure uploads, access control, retention/deletion, and audit events. Recording should remain off by default.
-6. **Launch readiness:** rate limiting, abuse reporting, backup/recovery, accessibility, security review, deployment, and observability.
+## Deployment
 
-## Files
+### Render API and PostgreSQL
 
-- `index.html` — dashboard, product editor, storefront, messages, and call dialogs.
-- `styles.css` — responsive visual system.
-- `app.js` — local demo state and browser interactions.
+1. In Render, create a Blueprint from this repository and select `render.yaml`.
+2. Render provisions the FastAPI web service and PostgreSQL database. Keep the generated database connection string private.
+3. Set the API service's `ALLOWED_ORIGINS` to the exact frontend origin, for example `https://your-pages-project.pages.dev`. Add your custom frontend domain as another comma-separated origin if you use one.
+4. Wait for the migration pre-deploy command to succeed, then verify `https://<api-service>.onrender.com/health` returns `{"status":"ok","database":"ready"}`.
+
+### Cloudflare Pages frontend
+
+1. Create a Pages project connected to this GitHub repository.
+2. Set the build command to `python3 scripts/build_frontend.py` and the build output directory to `dist`.
+3. Set the Pages environment variable `MARKETDAY_API_URL` to the public Render API origin, such as `https://<api-service>.onrender.com`.
+4. Redeploy Pages, then test registration, shop creation, product photo, public browsing, checkout, and merchant order status.
+5. Add a custom domain in Cloudflare Pages when ready. Update `ALLOWED_ORIGINS` in Render to match the exact Pages and custom domain origins.
+
+Cloudflare Pages supports a user-specified build command and output directory; Render Blueprints define Python services and databases. See [Cloudflare Pages build configuration](https://developers.cloudflare.com/pages/configuration/build-configuration/) and [Render Blueprint reference](https://render.com/docs/blueprint-spec).
+
+## Known limits and next work
+
+- Product photos are resized in the browser and temporarily stored as base64 in PostgreSQL. This is suitable for an early demo with small images only. Move product media to private-write/public-read Cloudflare R2 storage before real merchant use; enforce upload limits and tenant ownership there.
+- Checkout currently supports cash on delivery only. There is no shipping/tax calculation, payment gateway, email confirmation, or buyer order lookup.
+- Merchant password reset, email verification, team roles, store settings, and account recovery are not implemented yet.
+- Messaging is still a local UI demo. Audio/video is a local camera/microphone preview; there is no connection to another user. WebRTC signaling, TURN, realtime messaging, and consent-governed private recording remain separate features.
+- Google AdSense is not enabled. Add it only to eligible platform-owned pages after account/site approval and privacy setup. Keep it off storefronts by default and away from checkout/account/payment flows.
+- Analytics currently show placeholder zeroes; do not treat them as sales data.
+
+## Architecture
+
+```text
+Shopper / merchant browser
+        │ HTTPS JSON API
+        ▼
+Cloudflare Pages static frontend ──► Render FastAPI service ──► Render PostgreSQL
+```
+
+The API applies tenant scoping on every merchant catalog/order operation. Public storefront reads expose published catalog data; checkout accepts product IDs and quantities only, then recalculates prices and stock on the server. The frontend never decides order totals.
