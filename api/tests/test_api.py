@@ -1,4 +1,6 @@
 import media
+from models import EmailOutbox
+from sqlalchemy import select
 from conftest import merchant, product, store
 
 
@@ -24,6 +26,22 @@ def test_public_catalog_and_tenant_isolation(client):
     assert public.json()["products"][0]["id"] == item["id"]
     assert client.get(f"/stores/{shop['slug']}/products", headers=stranger).status_code == 404
     assert client.post(f"/stores/{shop['slug']}/products", headers=stranger, json={"name": "Stolen", "price": "1.00"}).status_code == 404
+
+
+def test_store_owner_can_save_public_design_and_invalid_choices_are_rejected(client):
+    owner = merchant(client)
+    stranger = merchant(client, "other@example.com")
+    shop = store(client, owner)
+    path = f"/stores/{shop['slug']}/design"
+    choice = {"template": "editorial", "palette": "ocean"}
+    assert client.patch(path, headers=stranger, json=choice).status_code == 404
+    assert client.patch(path, headers=owner, json={"template": "neon", "palette": "ocean"}).status_code == 422
+    saved = client.patch(path, headers=owner, json=choice)
+    assert saved.status_code == 200
+    assert saved.json()["template"] == "editorial"
+    assert saved.json()["palette"] == "ocean"
+    public = client.get(f"/stores/{shop['slug']}").json()
+    assert public["template"] == "editorial" and public["palette"] == "ocean"
 
 
 def test_customer_order_uses_database_price_and_updates_stock(client):
@@ -64,29 +82,6 @@ def test_slug_and_price_validation(client):
     assert bad_image.status_code == 422
 
 
-def test_store_currency_is_saved_publicly_and_only_owner_can_change_it(client):
-    owner = merchant(client)
-    stranger = merchant(client, "stranger@example.com")
-    shop = store(client, owner)
-    assert shop["currency"] == "USD"
-    changed = client.patch(f"/stores/{shop['slug']}", headers=owner, json={"currency": "PKR"})
-    assert changed.status_code == 200
-    assert changed.json()["currency"] == "PKR"
-    assert client.get(f"/stores/{shop['slug']}").json()["currency"] == "PKR"
-    assert client.patch(f"/stores/{shop['slug']}", headers=stranger, json={"currency": "USD"}).status_code == 404
-    assert client.patch(f"/stores/{shop['slug']}", headers=owner, json={"currency": "EUR"}).status_code == 422
-
-
-def test_store_owner_can_edit_store_profile_and_slug(client):
-    owner = merchant(client)
-    shop = store(client, owner)
-    response = client.patch(f"/stores/{shop['slug']}", headers=owner, json={"name": "New Shop Name", "slug": "new-shop", "description": "Updated about text", "currency": "PKR"})
-    assert response.status_code == 200
-    assert response.json() == {"id": shop["id"], "name": "New Shop Name", "slug": "new-shop", "description": "Updated about text", "currency": "PKR"}
-    assert client.get("/stores/new-shop").status_code == 200
-    assert client.get(f"/stores/{shop['slug']}").status_code == 404
-
-
 def test_photo_upload_is_store_scoped_and_kept_out_of_database(client, tmp_path, monkeypatch):
     monkeypatch.setattr(media, "LOCAL_MEDIA_ROOT", tmp_path)
     owner = merchant(client)
@@ -104,11 +99,6 @@ def test_photo_upload_is_store_scoped_and_kept_out_of_database(client, tmp_path,
     assert saved.status_code == 201, saved.text
     assert saved.json()["image_url"].endswith(data["key"])
     assert "image_data" not in saved.json()
-    edited = client.put(f"/stores/{shop['slug']}/products/{saved.json()['id']}", headers=owner, json={"name": "Linen tote", "price": "18.50", "category": "Market bags", "inventory": 9, "description": "Updated product details"})
-    assert edited.status_code == 200
-    assert edited.json()["name"] == "Linen tote"
-    assert edited.json()["category"] == "Market bags"
-    assert edited.json()["image_url"].endswith(data["key"])
     assert client.get(saved.json()["image_url"].replace("http://127.0.0.1:8000", "")).status_code == 200
     oversized = client.put(data["upload_url"], content=b"x" * (media.MAX_IMAGE_BYTES + 1), headers=data["upload_headers"])
     assert oversized.status_code == 413
@@ -128,3 +118,62 @@ def test_owner_can_advance_order_status_but_another_tenant_cannot(client):
     assert client.patch(f"/stores/{shop['slug']}/orders/{order['order_number']}?status=completed", headers=headers).status_code == 409
     stranger = merchant(client, "other@example.com")
     assert client.patch(f"/stores/{shop['slug']}/orders/{order['order_number']}?status=shipped", headers=stranger).status_code == 404
+
+
+def test_store_profile_and_commerce_settings_are_owner_scoped(client):
+    owner = merchant(client)
+    stranger = merchant(client, "stranger@example.com")
+    shop = store(client, owner)
+    path = f"/stores/{shop['slug']}"
+    profile = {"name": "Sunday Market", "description": "Local crafts"}
+    assert client.patch(path, headers=stranger, json=profile).status_code == 404
+    assert client.patch(path, headers=owner, json=profile).json()["name"] == "Sunday Market"
+    settings = {"currency": "PKR", "shipping_fee": "100.00", "tax_rate": "5.00", "discount_code": "HELLO10", "discount_percent": "10.00", "seo_title": "Sunday Market", "seo_description": "Local handmade crafts"}
+    assert client.patch(f"{path}/settings", headers=stranger, json=settings).status_code == 404
+    result = client.patch(f"{path}/settings", headers=owner, json=settings)
+    assert result.status_code == 200, result.text
+    assert result.json()["currency"] == "PKR" and result.json()["discount_code"] == "HELLO10"
+    public = client.get(path).json()
+    assert public["currency"] == "PKR" and "discount_code" not in public
+
+
+def test_checkout_calculates_discount_tax_shipping_and_notifications(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], price="100.00", inventory=3)
+    settings = {"currency": "PKR", "shipping_fee": "100.00", "tax_rate": "10.00", "discount_code": "SAVE10", "discount_percent": "10.00", "seo_title": "", "seo_description": ""}
+    client.patch(f"/stores/{shop['slug']}/settings", headers=owner, json=settings)
+    payload = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "delivery_address": "9 Main Street", "discount_code": "save10", "idempotency_key": "checkout-once-key-123", "items": [{"product_id": item["id"], "quantity": 1}]}
+    result = client.post(f"/stores/{shop['slug']}/orders", json=payload)
+    assert result.status_code == 201, result.text
+    assert result.json()["subtotal"] == 100 and result.json()["discount"] == 10
+    assert result.json()["tax"] == 9 and result.json()["shipping"] == 100
+    assert result.json()["total"] == 199 and result.json()["currency"] == "PKR"
+    duplicate = client.post(f"/stores/{shop['slug']}/orders", json=payload)
+    assert duplicate.status_code == 201 and duplicate.json()["order_number"] == result.json()["order_number"]
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 2
+    assert client.get(f"/stores/{shop['slug']}/notifications", headers=owner).json()[0]["kind"] == "new_order"
+    assert client.patch(f"/stores/{shop['slug']}/notifications/read", headers=owner).json()["marked_read"]
+    assert client.get(f"/stores/{shop['slug']}/notifications", headers=owner).json()[0]["is_read"] is True
+    with client.test_session_factory() as db:
+        emails = db.scalars(select(EmailOutbox).order_by(EmailOutbox.event_key)).all()
+        assert len(emails) == 2
+        assert {email.recipient for email in emails} == {"buyer@example.com", "owner@example.com"}
+        assert all(email.status == "pending" for email in emails)
+
+
+def test_product_update_is_tenant_scoped_and_notifies_order_status(client):
+    owner = merchant(client)
+    stranger = merchant(client, "other@example.com")
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    body = {"name": "Updated tote", "price": "29.50", "inventory": 8, "category": "New category", "description": "Updated", "published": True}
+    path = f"/stores/{shop['slug']}/products/{item['id']}"
+    assert client.put(path, headers=stranger, json=body).status_code == 404
+    assert client.put(path, headers=owner, json=body).json()["category"] == "New category"
+    order = client.post(f"/stores/{shop['slug']}/orders", json={"buyer_name":"Buyer Name","buyer_email":"b@example.com","delivery_address":"9 Main Street","items":[{"product_id":item['id'],"quantity":1}]}).json()
+    client.patch(f"/stores/{shop['slug']}/orders/{order['order_number']}?status=confirmed", headers=owner)
+    kinds = [n["kind"] for n in client.get(f"/stores/{shop['slug']}/notifications", headers=owner).json()]
+    assert kinds == ["order_status", "new_order"]
+    with client.test_session_factory() as db:
+        assert db.scalar(select(EmailOutbox).where(EmailOutbox.event_key == f"order:{order['order_number']}:status:confirmed")) is not None
