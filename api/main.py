@@ -531,7 +531,7 @@ def store_analytics(slug: str, user: User = Depends(current_user), db: Session =
     sales = db.scalar(
         select(func.coalesce(func.sum(Order.total), 0)).where(
             Order.store_id == store.id,
-            Order.status != "cancelled",
+            Order.status == "completed",
         )
     ) or 0
     completed_count = db.scalar(
