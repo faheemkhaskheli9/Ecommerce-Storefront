@@ -410,7 +410,7 @@ def track_customer_order(
 ):
     """Return limited order progress after matching all customer-provided identifiers."""
     normalized_number = order_number.strip().upper()
-    order = db.scalar(
+    order = db.scalars(
         select(Order)
         .join(Store, Order.store_id == Store.id)
         .options(joinedload(Order.items))
@@ -420,7 +420,7 @@ def track_customer_order(
             Order.buyer_email == email.strip().lower(),
             Order.buyer_phone == phone.strip(),
         )
-    )
+    ).unique().first()
     if not order:
         # Keep the response identical for unknown shops and mismatched credentials.
         raise HTTPException(404, "Order could not be found. Check the details and try again.")
