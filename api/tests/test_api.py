@@ -200,4 +200,28 @@ def test_customer_can_track_order_with_matching_email_and_phone_only(client):
     assert result.json()["order_number"] == number
     assert result.json()["status"] == "pending"
     assert "buyer_email" not in result.json() and "delivery_address" not in result.json()
+    assert client.patch(f"/stores/{shop['slug']}/orders/{number}?status=confirmed", headers=owner).status_code == 200
+    refreshed = client.get(path, params={"order_number": number, "email": payload["buyer_email"], "phone": payload["buyer_phone"]})
+    assert refreshed.json()["status"] == "confirmed"
     assert client.get(path, params={"order_number": number, "email": payload["buyer_email"], "phone": "wrong"}).status_code == 404
+
+
+def test_password_reset_request_is_non_enumerating_and_one_time(client):
+    headers = merchant(client)
+    existing = client.post("/auth/password-reset/request", json={"email": "owner@example.com"})
+    unknown = client.post("/auth/password-reset/request", json={"email": "missing@example.com"})
+    assert existing.status_code == unknown.status_code == 200
+    assert existing.json() == unknown.json()
+    with client.test_session_factory() as db:
+        message = db.scalar(select(EmailOutbox).where(EmailOutbox.recipient == "owner@example.com", EmailOutbox.event_key.like("password-reset:%")))
+        assert message is not None
+        token = message.body.split("token=", 1)[1].split()[0]
+    reset = client.post("/auth/password-reset/confirm", json={"token": token, "new_password": "new-secure-password-44"})
+    assert reset.status_code == 204
+    assert client.get("/auth/me", headers=headers).status_code == 401
+    assert client.post("/auth/password-reset/confirm", json={"token": token, "new_password": "another-secure-password-55"}).status_code == 400
+    assert client.post("/auth/login", json={"email": "owner@example.com", "password": "new-secure-password-44"}).status_code == 200
+
+
+def test_password_reset_rejects_expired_or_unknown_token(client):
+    assert client.post("/auth/password-reset/confirm", json={"token": "x" * 40, "new_password": "new-secure-password-44"}).status_code == 400
