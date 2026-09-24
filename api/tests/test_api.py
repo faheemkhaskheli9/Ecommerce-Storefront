@@ -243,3 +243,15 @@ def test_merchant_analytics_are_tenant_scoped_and_include_order_totals(client):
     assert analytics.json()["gross_sales"] == 80
     assert analytics.json()["top_products"][0]["units_sold"] == 4
     assert client.get(f"/stores/{shop['slug']}/analytics", headers=other).status_code == 404
+
+
+def test_customer_order_lookup_is_rate_limited(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    path = f"/stores/{shop['slug']}/orders/track"
+    for _ in range(10):
+        response = client.get(path, params={"order_number":"MISSING1","email":"buyer@example.com","phone":"555"})
+        assert response.status_code == 404
+    limited = client.get(path, params={"order_number":"MISSING1","email":"buyer@example.com","phone":"555"})
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"] == "900"
