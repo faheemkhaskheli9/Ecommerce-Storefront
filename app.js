@@ -107,6 +107,7 @@ function setAuthMode(mode) {
   $('#auth-intro').textContent = mode === 'login' ? 'Sign in to manage your storefront.' : 'Use an email address you can access. Your password needs at least 10 characters.';
   $('#auth-submit').textContent = mode === 'login' ? 'Sign in' : 'Create account';
   $('#auth-toggle').textContent = mode === 'login' ? 'Create a merchant account' : 'I already have an account';
+  $('#forgot-password').hidden = mode !== 'login';
   $('input[name="password"]', $('#auth-form')).autocomplete = mode === 'login' ? 'current-password' : 'new-password';
 }
 async function choosePhoto(file) {
@@ -247,6 +248,14 @@ $('#store-switcher').addEventListener('click', async () => {
   } catch (error) { notify(error.message); }
 });
 $('#auth-toggle').addEventListener('click', () => setAuthMode(authMode === 'login' ? 'register' : 'login'));
+$('#forgot-password').addEventListener('click', async () => {
+  const email = $('#auth-form [name="email"]').value.trim();
+  if (!email) { $('#auth-error').textContent = 'Enter your email address first.'; return; }
+  try {
+    await api('/auth/password-reset/request', { method: 'POST', body: JSON.stringify({ email }) });
+    $('#auth-error').textContent = 'If an account exists for that email, a reset link will be sent.';
+  } catch (error) { $('#auth-error').textContent = error.message; }
+});
 $('#auth-form').addEventListener('submit', async event => {
   event.preventDefault(); $('#auth-error').textContent = '';
   const form = new FormData(event.currentTarget); const body = { email: form.get('email'), password: form.get('password') };
