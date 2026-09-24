@@ -161,7 +161,7 @@ def request_password_reset(data: PasswordResetRequest, db: Session = Depends(get
         f"password-reset:{user.id}:{int(now.timestamp() // 60)}",
         user.email,
         "Reset your Marketday password",
-        f"Use this one-time link within 30 minutes to reset your password:\\n{app_url}/reset-password.html?token={raw_token}\\n\\nIf you did not request this, ignore this message.",
+        f"Reset your Marketday password within 30 minutes: {app_url}/reset-password.html?token={raw_token}",
     )
     db.commit()
     return generic
