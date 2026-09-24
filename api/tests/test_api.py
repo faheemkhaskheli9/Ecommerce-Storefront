@@ -225,3 +225,21 @@ def test_password_reset_request_is_non_enumerating_and_one_time(client):
 
 def test_password_reset_rejects_expired_or_unknown_token(client):
     assert client.post("/auth/password-reset/confirm", json={"token": "x" * 40, "new_password": "new-secure-password-44"}).status_code == 400
+
+
+def test_merchant_analytics_are_tenant_scoped_and_include_order_totals(client):
+    owner = merchant(client)
+    other = merchant(client, "other@example.com")
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], price="20.00", inventory=10)
+    payload = {"buyer_name":"Buyer Name","buyer_email":"buyer@example.com","buyer_phone":"555-0100","delivery_address":"9 Main Street","items":[{"product_id":item["id"],"quantity":2}]}
+    first = client.post(f"/stores/{shop['slug']}/orders", json=payload).json()
+    second_payload = {**payload,"buyer_email":"buyer2@example.com","buyer_phone":"555-0101","idempotency_key":"analytics-order-key-0002"}
+    client.post(f"/stores/{shop['slug']}/orders", json=second_payload)
+    client.patch(f"/stores/{shop['slug']}/orders/{first['order_number']}?status=confirmed", headers=owner)
+    analytics = client.get(f"/stores/{shop['slug']}/analytics", headers=owner)
+    assert analytics.status_code == 200
+    assert analytics.json()["order_count"] == 2
+    assert analytics.json()["gross_sales"] == 80
+    assert analytics.json()["top_products"][0]["units_sold"] == 4
+    assert client.get(f"/stores/{shop['slug']}/analytics", headers=other).status_code == 404
