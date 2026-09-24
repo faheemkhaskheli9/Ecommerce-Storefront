@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from database import get_db
 from models import EmailOutbox, LoginSession, Notification, Order, OrderItem, PasswordResetToken, Product, Store, User
-from schemas import CommerceSettingsUpdate, Credentials, MediaUploadRequest, OrderCreate, ProductCreate, ProductUpdate, StoreCreate, StoreDesignUpdate, StoreUpdate
+from schemas import CommerceSettingsUpdate, Credentials, MediaUploadRequest, OrderCreate, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, StoreCreate, StoreDesignUpdate, StoreUpdate
 import media
 import uuid
 
