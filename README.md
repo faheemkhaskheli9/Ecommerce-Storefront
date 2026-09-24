@@ -37,7 +37,8 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 ## Current features
 
 - Merchant registration, sign-in, 30-day revocable sessions, shop creation, and multiple shops per account.
-- Per-shop catalog management, product search, reusable custom categories, stock counts, image upload and webcam capture, and remove product.
+- Per-shop catalog management, product search, reusable custom categories, stock counts, image upload and webcam capture, product editing, and removal.
+- Merchant controls to edit a store name, URL, description, and currency.
 - Per-store USD/PKR currency settings shown consistently in the merchant dashboard, public catalog, cart, and checkout.
 - Public shop page with catalog search and a cart persisted in the shopper's browser.
 - Cash-on-delivery checkout. The server calculates totals from its own product prices, validates stock, reduces inventory, and creates a tenant-scoped order.
