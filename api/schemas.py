@@ -92,3 +92,8 @@ class MediaUploadRequest(BaseModel):
         if value not in {"image/jpeg", "image/png", "image/webp"}:
             raise ValueError("Use a JPEG, PNG, or WebP product image")
         return value
+
+
+class PasswordResetConfirm(BaseModel):
+    token: str = Field(min_length=32, max_length=128)
+    new_password: str = Field(min_length=10, max_length=128)
