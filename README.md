@@ -37,13 +37,13 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 ## Current features
 
 - Merchant registration, sign-in, 30-day revocable sessions, email-based one-time password reset, shop creation, and multiple shops per account.
-- Per-shop catalog management, create/edit/remove products, merchant-defined categories, stock counts, webcam/file photo capture, and previews.
+- Per-shop catalog management, create/edit/remove products, merchant-defined categories, per-option SKU/price/stock, webcam/file photo capture, and previews.
 - Public shop page with catalog search, a browser-persisted cart, and buyer order tracking by order number, email, and phone.
-- Cash-on-delivery checkout with configured USD/PKR currency, delivery fees, tax rates, and discount codes. The server validates the code and computes all totals from stored settings and product prices.
+- Cash-on-delivery checkout with configured USD/PKR currency, product options, delivery fees, tax rates, and discount codes. The server validates the code and computes all totals from stored settings and product prices.
 - Merchant store profile/settings, order list and status updates, and tenant-scoped in-app notifications.
 - Transactional order confirmation, merchant new-order, and customer status emails queued in a database outbox. A worker retries temporary SMTP errors with backoff; configure SMTP credentials to deliver them.
 - Store template/color themes plus editable search title/description and canonical metadata on public storefronts.
-- Merchant overview shows tenant-scoped order totals and sales; the health endpoint checks database connectivity.
+- Merchant overview shows tenant-scoped completed sales and order totals; product and order analytics are aggregated from stored records; the health endpoint checks database connectivity.
 - Responsive layout, Cloudflare Pages frontend build, Render Blueprint, and CI checks.
 
 ## Deployment
@@ -83,7 +83,7 @@ See [R2 presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-ur
 ## Known limits and next work
 
 - Product photos use R2 when configured, with local filesystem storage for development. Existing base64 product photos are removed by the migration and must be uploaded again.
-- Checkout currently supports cash on delivery only; online payment and product variants are not implemented. Tax and delivery are merchant-configured amounts; the platform does not determine legal tax obligations.
+- Checkout currently supports cash on delivery only; online payment is not implemented. Tax and delivery are merchant-configured amounts; the platform does not determine legal tax obligations. Tax and delivery are merchant-configured amounts; the platform does not determine legal tax obligations.
 - Transactional email depends on SMTP configuration and a running worker. Failed delivery attempts are retried up to eight times; messages are then marked failed for operator follow-up.
 - Password reset is available by email when SMTP and `PUBLIC_APP_URL` are configured. Email verification and team roles are not implemented yet.
 - Messaging and audio/video remain local demos; they do not connect customers and merchants. Real-time messaging, WebRTC signaling/TURN, and consent-governed private recording are not implemented.
