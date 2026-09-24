@@ -1,3 +1,4 @@
+import media
 from conftest import merchant, product, store
 
 
@@ -59,8 +60,32 @@ def test_slug_and_price_validation(client):
     assert bad.status_code == 422
     too_many_decimals = client.post(f"/stores/{shop['slug']}/products", headers=headers, json={"name": "Invalid price", "price": "3.999"})
     assert too_many_decimals.status_code == 422
-    bad_image = client.post(f"/stores/{shop['slug']}/products", headers=headers, json={"name": "Unsafe image", "price": "3.99", "image_data": "data:image/svg+xml,<svg onload=alert(1)>"})
+    bad_image = client.post(f"/stores/{shop['slug']}/products", headers=headers, json={"name": "Unsafe image", "price": "3.99", "image_key": "products/1/unsafe.svg"})
     assert bad_image.status_code == 422
+
+
+def test_photo_upload_is_store_scoped_and_kept_out_of_database(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(media, "LOCAL_MEDIA_ROOT", tmp_path)
+    owner = merchant(client)
+    stranger = merchant(client, "stranger@example.com")
+    shop = store(client, owner)
+    upload_request = {"content_type": "image/jpeg", "size": 4}
+    assert client.post(f"/stores/{shop['slug']}/media/upload-url", headers=stranger, json=upload_request).status_code == 404
+    ticket = client.post(f"/stores/{shop['slug']}/media/upload-url", headers=owner, json=upload_request)
+    assert ticket.status_code == 200
+    data = ticket.json()
+    assert data["upload_method"] == "PUT"
+    uploaded = client.put(data["upload_url"], content=b"jpeg", headers=data["upload_headers"])
+    assert uploaded.status_code == 200
+    saved = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Linen bag", "price": "12.00", "image_key": data["key"]})
+    assert saved.status_code == 201, saved.text
+    assert saved.json()["image_url"].endswith(data["key"])
+    assert "image_data" not in saved.json()
+    assert client.get(saved.json()["image_url"].replace("http://127.0.0.1:8000", "")).status_code == 200
+    oversized = client.put(data["upload_url"], content=b"x" * (media.MAX_IMAGE_BYTES + 1), headers=data["upload_headers"])
+    assert oversized.status_code == 413
+    other_shop = store(client, owner, "Other Shop", "other-shop")
+    assert client.post(f"/stores/{other_shop['slug']}/products", headers=owner, json={"name": "Wrong store", "price": "2.00", "image_key": data["key"]}).status_code == 422
 
 
 def test_owner_can_advance_order_status_but_another_tenant_cannot(client):

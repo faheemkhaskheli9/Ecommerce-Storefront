@@ -6,7 +6,8 @@ let token = sessionStorage.getItem(TOKEN_KEY) || '';
 let stores = [];
 let tenant = null;
 let products = [];
-let pendingImage = '';
+let pendingImage = null;
+let pendingImagePreview = '';
 let mediaStream = null;
 let recorder = null;
 let recordingChunks = [];
@@ -35,7 +36,7 @@ async function api(path, options = {}) {
 }
 function renderProducts(container, items, filter = '', merchant = false) {
   const matches = items.filter(p => `${p.name} ${p.category}`.toLowerCase().includes(filter.toLowerCase()));
-  container.innerHTML = matches.length ? matches.map(p => `<article class="product-card"><div class="product-image">${p.image_data ? `<img src="${p.image_data}" alt="${safe(p.name)}" />` : `<div class="product-art art-tote"><span class="art-object"></span></div>`}</div><div class="product-details"><div class="product-name" title="${safe(p.name)}">${safe(p.name)}</div><div class="product-category">${safe(p.category)} · ${p.inventory} in stock</div><div class="product-price">$${Number(p.price).toFixed(2)}</div>${merchant ? `<button class="delete-product" data-product-id="${p.id}">Remove product</button>` : ''}</div></article>`).join('') : `<div class="empty-products"><b>${filter ? 'No products match that search.' : 'Your shop is ready for its first product.'}</b>${filter ? 'Try another name or category.' : 'Add something you love to sell.'}</div>`;
+  container.innerHTML = matches.length ? matches.map(p => `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : `<div class="product-art art-tote"><span class="art-object"></span></div>`}</div><div class="product-details"><div class="product-name" title="${safe(p.name)}">${safe(p.name)}</div><div class="product-category">${safe(p.category)} · ${p.inventory} in stock</div><div class="product-price">$${Number(p.price).toFixed(2)}</div>${merchant ? `<button class="delete-product" data-product-id="${p.id}">Remove product</button>` : ''}</div></article>`).join('') : `<div class="empty-products"><b>${filter ? 'No products match that search.' : 'Your shop is ready for its first product.'}</b>${filter ? 'Try another name or category.' : 'Add something you love to sell.'}</div>`;
 }
 function render() {
   if (!tenant) return;
@@ -89,19 +90,29 @@ function setAuthMode(mode) {
 }
 async function choosePhoto(file) {
   if (!file) return;
-  if (!file.type.startsWith('image/')) { notify('Choose an image file.'); return; }
+  if (!['image/jpeg','image/png','image/webp'].includes(file.type)) { notify('Choose a JPEG, PNG, or WebP image.'); return; }
   const image = new Image(); const reader = new FileReader();
-  reader.onload = () => { image.onload = () => {
+  reader.onload = () => { image.onload = async () => {
     const scale = Math.min(1, 760 / Math.max(image.width, image.height));
     const canvas = document.createElement('canvas'); canvas.width = Math.round(image.width * scale); canvas.height = Math.round(image.height * scale);
     canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
-    pendingImage = canvas.toDataURL('image/jpeg', .62);
-    $('#image-preview').innerHTML = `<img src="${pendingImage}" alt="Selected product preview" />`;
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', .72));
+    if (!blob) { notify('Could not prepare this image.'); return; }
+    pendingImage = blob; pendingImagePreview = URL.createObjectURL(blob);
+    $('#image-preview').innerHTML = `<img src="${pendingImagePreview}" alt="Selected product preview" />`;
   }; image.src = reader.result; };
   reader.readAsDataURL(file);
 }
+async function uploadProductPhoto(blob) {
+  const ticket = await api(`/stores/${encodeURIComponent(tenant.slug)}/media/upload-url`, { method: 'POST', body: JSON.stringify({ content_type: blob.type, size: blob.size }) });
+  const url = ticket.upload_url.startsWith('http') ? ticket.upload_url : `${API}${ticket.upload_url}`;
+  const response = await fetch(url, { method: ticket.upload_method, headers: ticket.upload_headers, body: blob });
+  if (!response.ok) throw new Error('Photo upload failed. Check your connection and try again.');
+  return ticket.key;
+}
 function openProduct() {
-  pendingImage = ''; $('#product-form').reset(); $('#image-preview').innerHTML = '<span>Image preview</span>'; $('#product-dialog').showModal();
+  if (pendingImagePreview) URL.revokeObjectURL(pendingImagePreview);
+  pendingImage = null; pendingImagePreview = ''; $('#product-form').reset(); $('#image-preview').innerHTML = '<span>Image preview</span>'; $('#product-dialog').showModal();
 }
 function showCall(type) {
   const dialog = $('#call-dialog'); $('#call-title').textContent = type === 'video' ? 'Video call preview' : 'Audio call preview';
@@ -169,8 +180,11 @@ $$('[data-close]').forEach(button => button.addEventListener('click', () => $(`#
 $('#photo-file').addEventListener('change', event => choosePhoto(event.target.files[0])); $('#photo-camera').addEventListener('change', event => choosePhoto(event.target.files[0]));
 $('#product-form').addEventListener('submit', async event => {
   event.preventDefault(); const form = new FormData(event.currentTarget);
-  const body = { name: form.get('name'), price: Number(form.get('price')), category: form.get('category'), description: form.get('description'), inventory: Number(form.get('inventory') || 0), image_data: pendingImage || null, published: true };
-  try { const product = await api(`/stores/${encodeURIComponent(tenant.slug)}/products`, { method: 'POST', body: JSON.stringify(body) }); products.unshift(product); render(); $('#product-dialog').close(); notify('Product saved and published.'); }
+  try {
+    const image_key = pendingImage ? await uploadProductPhoto(pendingImage) : null;
+    const body = { name: form.get('name'), price: Number(form.get('price')), category: form.get('category'), description: form.get('description'), inventory: Number(form.get('inventory') || 0), image_key, published: true };
+    const product = await api(`/stores/${encodeURIComponent(tenant.slug)}/products`, { method: 'POST', body: JSON.stringify(body) }); products.unshift(product); render(); $('#product-dialog').close(); notify('Product saved and published.');
+  }
   catch (error) { notify(error.message); }
 });
 $('#catalog-products').addEventListener('click', async event => { const button = event.target.closest('.delete-product'); if (!button || !confirm('Remove this product from your store?')) return; try { await api(`/stores/${encodeURIComponent(tenant.slug)}/products/${button.dataset.productId}`, { method: 'DELETE' }); products = products.filter(p => String(p.id) !== button.dataset.productId); render(); notify('Product removed.'); } catch (error) { notify(error.message); } });

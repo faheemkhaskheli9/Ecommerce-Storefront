@@ -6,14 +6,17 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Response, Request
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, joinedload
 
 from database import get_db
 from models import LoginSession, Order, OrderItem, Product, Store, User
-from schemas import Credentials, OrderCreate, ProductCreate, ProductUpdate, StoreCreate
+from schemas import Credentials, MediaUploadRequest, OrderCreate, ProductCreate, ProductUpdate, StoreCreate
+import media
+import uuid
 
 app = FastAPI(title="Marketday Storefront API", version="0.1.0")
 origins = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:8788,http://127.0.0.1:8788,http://localhost:8000").split(",") if origin.strip()]
@@ -71,7 +74,7 @@ def owner_store(slug: str, user: User, db: Session) -> Store:
 
 def product_payload(product: Product):
     return {"id": product.id, "name": product.name, "description": product.description, "category": product.category,
-            "price": float(product.price), "inventory": product.inventory, "image_data": product.image_data,
+            "price": float(product.price), "inventory": product.inventory, "image_url": media.public_url(product.image_key) if product.image_key else None,
             "published": product.published}
 
 
@@ -163,9 +166,44 @@ def store_products(slug: str, user: User = Depends(current_user), db: Session = 
     return [product_payload(product) for product in products]
 
 
+@app.post("/stores/{slug}/media/upload-url")
+def media_upload_url(slug: str, data: MediaUploadRequest, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db)
+    extension = media.CONTENT_TYPES[data.content_type]
+    key = f"products/{store.id}/{uuid.uuid4().hex}.{extension}"
+    return {"key": key, **media.create_upload(key, data.content_type, data.size)}
+
+
+@app.put("/media/local/{key:path}")
+async def local_media_upload(key: str, request: Request, content_type: str, size: int, expires: int, token: str):
+    if media.r2_configured() or not media.valid_media_key(key) or size < 1 or size > media.MAX_IMAGE_BYTES or media.local_content_type(key) != content_type or not media.verify_local_upload(key, content_type, size, expires, token):
+        raise HTTPException(403, "Upload link is invalid or expired")
+    chunks = bytearray()
+    async for chunk in request.stream():
+        chunks.extend(chunk)
+        if len(chunks) > media.MAX_IMAGE_BYTES:
+            raise HTTPException(413, "Image must be smaller than 2 MB")
+    if not chunks or len(chunks) != size:
+        raise HTTPException(400, "Uploaded image size does not match the signed upload link")
+    media.save_local(key, bytes(chunks))
+    return {"uploaded": True}
+
+
+@app.get("/media/{key:path}")
+def serve_local_media(key: str):
+    if media.r2_configured() or not media.valid_media_key(key):
+        raise HTTPException(404, "Image not found")
+    path = media.LOCAL_MEDIA_ROOT / key
+    if not path.is_file():
+        raise HTTPException(404, "Image not found")
+    return FileResponse(path, media_type=media.local_content_type(key), headers={"Cache-Control": "public, max-age=86400"})
+
+
 @app.post("/stores/{slug}/products", status_code=201)
 def create_product(slug: str, data: ProductCreate, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db)
+    if data.image_key and (not media.valid_key_for_store(data.image_key, store.id) or not media.object_exists(data.image_key)):
+        raise HTTPException(422, "Upload a valid product image for this store first")
     product = Product(store_id=store.id, **data.model_dump())
     db.add(product)
     db.commit()
@@ -179,6 +217,8 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
     product = db.scalar(select(Product).where(Product.id == product_id, Product.store_id == store.id))
     if not product:
         raise HTTPException(404, "Product not found")
+    if data.image_key and (not media.valid_key_for_store(data.image_key, store.id) or not media.object_exists(data.image_key)):
+        raise HTTPException(422, "Upload a valid product image for this store first")
     for key, value in data.model_dump().items():
         setattr(product, key, value)
     db.commit()

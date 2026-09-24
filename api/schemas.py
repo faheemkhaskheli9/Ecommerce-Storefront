@@ -1,7 +1,5 @@
-import base64
-import binascii
 import re
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from decimal import Decimal
 
 
@@ -25,27 +23,14 @@ class StoreCreate(BaseModel):
 
 
 class ProductCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=2, max_length=120)
     description: str = Field(default="", max_length=1000)
     category: str = Field(default="Other", max_length=80)
     price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
     inventory: int = Field(default=0, ge=0, le=1000000)
-    image_data: str | None = Field(default=None, max_length=1800000)
+    image_key: str | None = Field(default=None, max_length=180)
     published: bool = True
-
-    @field_validator("image_data")
-    @classmethod
-    def validate_image(cls, value: str | None) -> str | None:
-        if value is None:
-            return value
-        prefix, separator, encoded = value.partition(",")
-        if prefix not in {"data:image/jpeg;base64", "data:image/png;base64", "data:image/webp;base64"} or not separator:
-            raise ValueError("Use a JPEG, PNG, or WebP product image")
-        try:
-            base64.b64decode(encoded, validate=True)
-        except (ValueError, binascii.Error) as exc:
-            raise ValueError("The product image is not valid base64 data") from exc
-        return value
 
 
 class OrderLine(BaseModel):
@@ -62,24 +47,23 @@ class OrderCreate(BaseModel):
 
 
 class ProductUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=2, max_length=120)
     description: str = Field(default="", max_length=1000)
     category: str = Field(default="Other", max_length=80)
     price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
     inventory: int = Field(default=0, ge=0, le=1000000)
-    image_data: str | None = Field(default=None, max_length=1800000)
+    image_key: str | None = Field(default=None, max_length=180)
     published: bool = True
 
-    @field_validator("image_data")
+
+class MediaUploadRequest(BaseModel):
+    content_type: str
+    size: int = Field(gt=0, le=2 * 1024 * 1024)
+
+    @field_validator("content_type")
     @classmethod
-    def validate_image(cls, value: str | None) -> str | None:
-        if value is None:
-            return value
-        prefix, separator, encoded = value.partition(",")
-        if prefix not in {"data:image/jpeg;base64", "data:image/png;base64", "data:image/webp;base64"} or not separator:
+    def validate_content_type(cls, value: str) -> str:
+        if value not in {"image/jpeg", "image/png", "image/webp"}:
             raise ValueError("Use a JPEG, PNG, or WebP product image")
-        try:
-            base64.b64decode(encoded, validate=True)
-        except (ValueError, binascii.Error) as exc:
-            raise ValueError("The product image is not valid base64 data") from exc
         return value
