@@ -398,3 +398,40 @@ def update_order_status(slug: str, order_number: str, status: str, user: User = 
                     f"Hello {order.buyer_name},\n\nYour order from {store.name} is now {status}. Sign in to contact the store if you have questions.")
     db.commit()
     return {"order_number": order.order_number, "status": order.status}
+
+
+@app.get("/stores/{slug}/orders/track")
+def track_customer_order(
+    slug: str,
+    order_number: str,
+    email: str,
+    phone: str,
+    db: Session = Depends(get_db),
+):
+    """Return limited order progress after matching all customer-provided identifiers."""
+    normalized_number = order_number.strip().upper()
+    order = db.scalar(
+        select(Order)
+        .join(Store, Order.store_id == Store.id)
+        .options(joinedload(Order.items))
+        .where(
+            Store.slug == slug.lower(),
+            Order.order_number == normalized_number,
+            Order.buyer_email == email.strip().lower(),
+            Order.buyer_phone == phone.strip(),
+        )
+    )
+    if not order:
+        # Keep the response identical for unknown shops and mismatched credentials.
+        raise HTTPException(404, "Order could not be found. Check the details and try again.")
+    return {
+        "order_number": order.order_number,
+        "status": order.status,
+        "created_at": order.created_at.isoformat(),
+        "currency": order.currency,
+        "total": float(order.total),
+        "items": [
+            {"name": item.product_name, "quantity": item.quantity}
+            for item in order.items
+        ],
+    }
