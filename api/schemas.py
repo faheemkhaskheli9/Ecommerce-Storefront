@@ -45,6 +45,13 @@ class CommerceSettingsUpdate(BaseModel):
     seo_description: str = Field(default="", max_length=160)
 
 
+class ProductVariantInput(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    sku: str | None = Field(default=None, max_length=64)
+    price: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=2)
+    inventory: int = Field(default=0, ge=0, le=1000000)
+
+
 class ProductCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=2, max_length=120)
@@ -54,10 +61,12 @@ class ProductCreate(BaseModel):
     inventory: int = Field(default=0, ge=0, le=1000000)
     image_key: str | None = Field(default=None, max_length=180)
     published: bool = True
+    variants: list[ProductVariantInput] = Field(default_factory=list, max_length=30)
 
 
 class OrderLine(BaseModel):
     product_id: int = Field(gt=0)
+    variant_id: int | None = Field(default=None, gt=0)
     quantity: int = Field(gt=0, le=50)
 
 
@@ -80,6 +89,7 @@ class ProductUpdate(BaseModel):
     inventory: int = Field(default=0, ge=0, le=1000000)
     image_key: str | None = Field(default=None, max_length=180)
     published: bool = True
+    variants: list[ProductVariantInput] | None = Field(default=None, max_length=30)
 
 
 class MediaUploadRequest(BaseModel):
