@@ -81,4 +81,28 @@ $('#checkout-form').addEventListener('submit', async event => {
   } catch (error) { $('#checkout-error').textContent = error.message; } finally { button.disabled = false; }
 });
 $('#confirmation-close').addEventListener('click', () => $('#confirmation-dialog').close());
+
+$('#tracking-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  $('#tracking-error').textContent = '';
+  $('#tracking-result').textContent = '';
+  const form = new FormData(event.currentTarget);
+  const query = new URLSearchParams({
+    order_number: String(form.get('order_number')).trim(),
+    email: String(form.get('email')).trim(),
+    phone: String(form.get('phone')).trim(),
+  });
+  const button = event.currentTarget.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    const result = await request(`/stores/${encodeURIComponent(slug)}/orders/track?${query}`);
+    const resultNode = $('#tracking-result');
+    resultNode.textContent = `Order ${result.order_number} · ${result.status} · ${money(result.total)} · ${new Date(result.created_at).toLocaleDateString()}`;
+  } catch (error) {
+    $('#tracking-error').textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 loadStore().catch(error => { document.title = 'Store unavailable · Marketday'; $('#shop-name').textContent = 'Shop unavailable'; $('#shop-description').textContent = error.message; $('#shop-products').innerHTML = `<div class="shop-error"><b>We could not open this shop.</b>${safe(error.message)}</div>`; });

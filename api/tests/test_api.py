@@ -177,3 +177,27 @@ def test_product_update_is_tenant_scoped_and_notifies_order_status(client):
     assert kinds == ["order_status", "new_order"]
     with client.test_session_factory() as db:
         assert db.scalar(select(EmailOutbox).where(EmailOutbox.event_key == f"order:{order['order_number']}:status:confirmed")) is not None
+
+
+
+def test_customer_can_track_order_with_matching_email_and_phone_only(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    payload = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "+92 300 1234567",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
+    created = client.post(f"/stores/{shop['slug']}/orders", json=payload)
+    assert created.status_code == 201, created.text
+    number = created.json()["order_number"]
+    path = f"/stores/{shop['slug']}/orders/track"
+    result = client.get(path, params={"order_number": number.lower(), "email": " BUYER@example.com ", "phone": payload["buyer_phone"]})
+    assert result.status_code == 200, result.text
+    assert result.json()["order_number"] == number
+    assert result.json()["status"] == "pending"
+    assert "buyer_email" not in result.json() and "delivery_address" not in result.json()
+    assert client.get(path, params={"order_number": number, "email": payload["buyer_email"], "phone": "wrong"}).status_code == 404
