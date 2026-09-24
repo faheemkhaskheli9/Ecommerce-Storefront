@@ -9,7 +9,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from fastapi import Depends, FastAPI, Header, HTTPException, Response, Request
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, joinedload
 
 from database import get_db
@@ -489,5 +489,43 @@ def track_customer_order(
         "items": [
             {"name": item.product_name, "quantity": item.quantity}
             for item in order.items
+        ],
+    }
+
+
+@app.get("/stores/{slug}/analytics")
+def store_analytics(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db)
+    base = select(Order).where(Order.store_id == store.id)
+    order_count = db.scalar(select(func.count(Order.id)).where(Order.store_id == store.id)) or 0
+    sales = db.scalar(
+        select(func.coalesce(func.sum(Order.total), 0)).where(
+            Order.store_id == store.id,
+            Order.status != "cancelled",
+        )
+    ) or 0
+    completed_count = db.scalar(
+        select(func.count(Order.id)).where(Order.store_id == store.id, Order.status == "completed")
+    ) or 0
+    top_products = db.execute(
+        select(
+            OrderItem.product_name,
+            func.sum(OrderItem.quantity).label("units"),
+            func.sum(OrderItem.quantity * OrderItem.unit_price).label("sales"),
+        )
+        .join(Order, Order.id == OrderItem.order_id)
+        .where(Order.store_id == store.id, Order.status != "cancelled")
+        .group_by(OrderItem.product_name)
+        .order_by(func.sum(OrderItem.quantity).desc())
+        .limit(5)
+    ).all()
+    return {
+        "currency": store.currency,
+        "order_count": int(order_count),
+        "completed_order_count": int(completed_count),
+        "gross_sales": float(sales),
+        "top_products": [
+            {"name": name, "units_sold": int(units), "sales": float(product_sales)}
+            for name, units, product_sales in top_products
         ],
     }
