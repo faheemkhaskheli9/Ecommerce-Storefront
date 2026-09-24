@@ -153,7 +153,24 @@ def create_store(data: StoreCreate, user: User = Depends(current_user), db: Sess
 @app.patch("/stores/{slug}")
 def update_store(slug: str, data: StoreUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db)
-    store.currency = data.currency
+    changes = data.model_dump(exclude_unset=True)
+    if any(value is None for value in changes.values()):
+        raise HTTPException(422, "Store settings cannot be empty")
+    if "slug" in changes:
+        new_slug = (changes["slug"] or "").lower()
+        if new_slug in SLUG_RESERVED or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", new_slug):
+            raise HTTPException(422, "Choose another store URL")
+        if db.scalar(select(Store.id).where(Store.slug == new_slug, Store.id != store.id)):
+            raise HTTPException(409, "That store URL is already taken")
+        changes["slug"] = new_slug
+    if "name" in changes:
+        changes["name"] = (changes["name"] or "").strip()
+        if len(changes["name"]) < 2:
+            raise HTTPException(422, "Store name must contain at least 2 characters")
+    if "description" in changes:
+        changes["description"] = (changes["description"] or "").strip()
+    for key, value in changes.items():
+        setattr(store, key, value)
     db.commit()
     db.refresh(store)
     return store_payload(store)
@@ -228,7 +245,7 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
         raise HTTPException(404, "Product not found")
     if data.image_key and (not media.valid_key_for_store(data.image_key, store.id) or not media.object_exists(data.image_key)):
         raise HTTPException(422, "Upload a valid product image for this store first")
-    for key, value in data.model_dump().items():
+    for key, value in data.model_dump(exclude_unset=True).items():
         setattr(product, key, value)
     db.commit()
     return product_payload(product)

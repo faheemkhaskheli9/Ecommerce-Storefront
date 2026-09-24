@@ -77,6 +77,16 @@ def test_store_currency_is_saved_publicly_and_only_owner_can_change_it(client):
     assert client.patch(f"/stores/{shop['slug']}", headers=owner, json={"currency": "EUR"}).status_code == 422
 
 
+def test_store_owner_can_edit_store_profile_and_slug(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    response = client.patch(f"/stores/{shop['slug']}", headers=owner, json={"name": "New Shop Name", "slug": "new-shop", "description": "Updated about text", "currency": "PKR"})
+    assert response.status_code == 200
+    assert response.json() == {"id": shop["id"], "name": "New Shop Name", "slug": "new-shop", "description": "Updated about text", "currency": "PKR"}
+    assert client.get("/stores/new-shop").status_code == 200
+    assert client.get(f"/stores/{shop['slug']}").status_code == 404
+
+
 def test_photo_upload_is_store_scoped_and_kept_out_of_database(client, tmp_path, monkeypatch):
     monkeypatch.setattr(media, "LOCAL_MEDIA_ROOT", tmp_path)
     owner = merchant(client)
@@ -94,6 +104,11 @@ def test_photo_upload_is_store_scoped_and_kept_out_of_database(client, tmp_path,
     assert saved.status_code == 201, saved.text
     assert saved.json()["image_url"].endswith(data["key"])
     assert "image_data" not in saved.json()
+    edited = client.put(f"/stores/{shop['slug']}/products/{saved.json()['id']}", headers=owner, json={"name": "Linen tote", "price": "18.50", "category": "Market bags", "inventory": 9, "description": "Updated product details"})
+    assert edited.status_code == 200
+    assert edited.json()["name"] == "Linen tote"
+    assert edited.json()["category"] == "Market bags"
+    assert edited.json()["image_url"].endswith(data["key"])
     assert client.get(saved.json()["image_url"].replace("http://127.0.0.1:8000", "")).status_code == 200
     oversized = client.put(data["upload_url"], content=b"x" * (media.MAX_IMAGE_BYTES + 1), headers=data["upload_headers"])
     assert oversized.status_code == 413
