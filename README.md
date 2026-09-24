@@ -53,7 +53,7 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 1. In Render, create a Blueprint from this repository and select `render.yaml`.
 2. Render provisions the FastAPI web service and PostgreSQL database. Keep the generated database connection string private.
 3. Set `ALLOWED_ORIGINS` to the exact frontend origin, for example `https://your-pages-project.pages.dev`. Add your custom frontend domain as another comma-separated origin if you use one.
-4. Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_FROM_EMAIL` on the API and email worker. Use SMTP credentials from a transactional email provider. Do not put these credentials in frontend settings.
+4. Set `PUBLIC_APP_URL` to the public frontend origin so password-reset links point to the deployed app. Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_FROM_EMAIL` on the API and email worker. Use SMTP credentials from a transactional email provider. Do not put these credentials in frontend settings.
 5. Wait for the migration pre-deploy command to succeed, then verify `https://<api-service>.onrender.com/health` returns `{"status":"ok","database":"ready"}`. The email worker must be running for queued transactional mail to be sent.
 
 ### Cloudflare Pages frontend
@@ -83,9 +83,9 @@ See [R2 presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-ur
 ## Known limits and next work
 
 - Product photos use R2 when configured, with local filesystem storage for development. Existing base64 product photos are removed by the migration and must be uploaded again.
-- Checkout currently supports cash on delivery only; there is no online payment gateway or buyer order lookup. Tax and delivery are merchant-configured amounts; the platform does not determine legal tax obligations.
+- Checkout currently supports cash on delivery only; online payment is not implemented. Buyer order lookup is available on each storefront and requires the order number, email, and phone. Tax and delivery are merchant-configured amounts; the platform does not determine legal tax obligations.
 - Transactional email depends on SMTP configuration and a running worker. Failed delivery attempts are retried up to eight times; messages are then marked failed for operator follow-up.
-- Merchant password reset, email verification, team roles, and account recovery are not implemented yet.
+- Password reset is available by email when SMTP and `PUBLIC_APP_URL` are configured. Email verification and team roles are not implemented yet.
 - Messaging is still a local UI demo. Audio/video is a local camera/microphone preview; there is no connection to another user. WebRTC signaling, TURN, realtime messaging, and consent-governed private recording remain separate features.
 - Google AdSense is not enabled. Add it only to eligible platform-owned pages after account/site approval and privacy setup. Keep it off storefronts by default and away from checkout/account/payment flows.
 - Analytics currently show placeholder zeroes; do not treat them as sales data.
