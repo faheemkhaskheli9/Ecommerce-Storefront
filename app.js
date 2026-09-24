@@ -174,7 +174,7 @@ function openProduct(product = null) {
   if (pendingImagePreview) URL.revokeObjectURL(pendingImagePreview);
   pendingImage = null; pendingImagePreview = ''; imageRemoved = false; editingProductId = product?.id || null; $('#product-form').reset(); populateCategories(product?.category || 'Other');
   $('#product-dialog-title').textContent = product ? 'Edit product' : 'Add a product';
-  if (product) { for (const key of ['name','price','category','description','inventory']) $('#product-form').elements[key].value = product[key]; $('#product-form').elements.variants.value = (product.variants || []).map(v => [v.name, v.sku || '', v.price ?? '', v.inventory].join(' | ')).join('\\n'); $('#image-preview').innerHTML = product.image_url ? `<img src="${safe(product.image_url)}" alt="Current product photo" />` : '<span>No product photo</span>'; $('#photo-remove').hidden = !product.image_url; }
+  if (product) { for (const key of ['name','price','category','description','inventory']) $('#product-form').elements[key].value = product[key]; $('#product-form').elements.variants.value = (product.variants || []).map(v => [v.name, v.sku || '', v.price ?? '', v.inventory].join(' | ')).join('\n'); $('#image-preview').innerHTML = product.image_url ? `<img src="${safe(product.image_url)}" alt="Current product photo" />` : '<span>No product photo</span>'; $('#photo-remove').hidden = !product.image_url; }
   else { $('#product-form').elements.variants.value = ''; $('#image-preview').innerHTML = '<span>Image preview</span>'; $('#photo-remove').hidden = true; }
   $('#product-dialog').showModal();
 }
@@ -299,7 +299,7 @@ $('#product-form').addEventListener('submit', async event => {
   try {
     const existing = editingProductId ? products.find(p => p.id === editingProductId) : null;
     const image_key = pendingImage ? await uploadProductPhoto(pendingImage) : (imageRemoved ? null : (existing?.image_key || null));
-    const variants = form.get('variants').split(/\\r?\\n/).map(line => line.trim()).filter(Boolean).map(line => {
+    const variants = form.get('variants').split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => {
       const [name, sku = '', price = '', inventory = '0'] = line.split('|').map(value => value.trim());
       const stock = Number(inventory);
       if (!name || !Number.isInteger(stock) || stock < 0) throw new Error('Each option needs a name and a whole-number stock quantity.');
