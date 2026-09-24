@@ -496,7 +496,6 @@ def track_customer_order(
 @app.get("/stores/{slug}/analytics")
 def store_analytics(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db)
-    base = select(Order).where(Order.store_id == store.id)
     order_count = db.scalar(select(func.count(Order.id)).where(Order.store_id == store.id)) or 0
     sales = db.scalar(
         select(func.coalesce(func.sum(Order.total), 0)).where(
