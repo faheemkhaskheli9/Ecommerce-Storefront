@@ -53,11 +53,12 @@ function render() {
   $('#product-count').textContent = products.length; $('#catalog-count').textContent = `${products.length} ${products.length === 1 ? 'product' : 'products'}`;
   renderProducts($('#overview-products'), products.slice(0, 4));
   renderProducts($('#catalog-products'), products, $('#product-search').value, true);
-  $('#sales-value').textContent = '$0.00';
+  $('#sales-value').textContent = '—';
   $('#product-currency').textContent = tenant.currency || 'USD';
   const settings = $('#settings-form');
   if (settings) for (const [key, value] of Object.entries({name:tenant.name, slug:tenant.slug, description:tenant.description, currency:tenant.currency || 'USD', shipping_fee:tenant.shipping_fee || 0, tax_rate:tenant.tax_rate || 0, discount_code:tenant.discount_code || '', discount_percent:tenant.discount_percent || 0, seo_title:tenant.seo_title || '', seo_description:tenant.seo_description || ''})) settings.elements[key].value = value;
   loadNotifications().catch(() => {});
+  loadAnalytics().catch(() => {});
   $('#design-store-name').textContent = tenant.name;
   setDesign(tenant.template || 'botanical', tenant.palette || 'sage');
 }
@@ -204,6 +205,14 @@ function stopRecording(download = true) {
   recorder.stop();
 }
 function closeCall() { if (recorder?.state === 'recording') stopRecording(); mediaStream?.getTracks().forEach(track => track.stop()); mediaStream = null; $('#local-video').srcObject = null; }
+async function loadAnalytics() {
+  if (!tenant) return;
+  const data = await api(`/stores/${encodeURIComponent(tenant.slug)}/analytics`);
+  $('#sales-value').textContent = money(data.gross_sales);
+  $('#orders-value').textContent = String(data.order_count);
+  const orderNote = $('.stat-card:nth-child(2) .stat-note');
+  if (orderNote) orderNote.textContent = `${data.completed_order_count} completed · ${data.top_products.length} products sold`;
+}
 async function loadOrders() {
   const orders = await api(`/stores/${encodeURIComponent(tenant.slug)}/orders`);
   $('#order-count').textContent = orders.length; $('#orders-value').textContent = orders.length;
