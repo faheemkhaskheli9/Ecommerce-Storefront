@@ -13,7 +13,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session, joinedload
 
 from database import get_db
-from models import EmailOutbox, LoginSession, Notification, Order, OrderItem, Product, Store, User
+from models import EmailOutbox, LoginSession, Notification, Order, OrderItem, PasswordResetToken, Product, Store, User
 from schemas import CommerceSettingsUpdate, Credentials, MediaUploadRequest, OrderCreate, ProductCreate, ProductUpdate, StoreCreate, StoreDesignUpdate, StoreUpdate
 import media
 import uuid
@@ -125,6 +125,62 @@ def login(data: Credentials, response: Response, db: Session = Depends(get_db)):
     db.commit()
     response.headers["Cache-Control"] = "no-store"
     return {"token": raw_token, "user": {"id": user.id, "email": user.email}}
+
+
+
+@app.post("/auth/password-reset/request")
+def request_password_reset(data: Credentials, db: Session = Depends(get_db)):
+    """Queue a one-time reset link without revealing whether the email is registered."""
+    generic = {"message": "If an account exists for that email, a reset link will be sent."}
+    user = db.scalar(select(User).where(User.email == data.email))
+    if not user:
+        return generic
+    now = utcnow()
+    cutoff = now - timedelta(minutes=1)
+    recent = db.scalar(
+        select(EmailOutbox.id).where(
+            EmailOutbox.event_key.like(f"password-reset:{user.id}:%"),
+            EmailOutbox.created_at >= cutoff,
+        ).limit(1)
+    )
+    if recent:
+        return generic
+    raw_token = secrets.token_urlsafe(32)
+    db.query(PasswordResetToken).filter(
+        PasswordResetToken.user_id == user.id,
+        PasswordResetToken.used_at.is_(None),
+    ).update({PasswordResetToken.used_at: now})
+    db.add(PasswordResetToken(
+        token_hash=token_digest(raw_token),
+        user_id=user.id,
+        expires_at=now + timedelta(minutes=30),
+    ))
+    app_url = os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/")
+    queue_email(
+        db,
+        f"password-reset:{user.id}:{int(now.timestamp() // 60)}",
+        user.email,
+        "Reset your Marketday password",
+        f"Use this one-time link within 30 minutes to reset your password:\\n{app_url}/reset-password.html?token={raw_token}\\n\\nIf you did not request this, ignore this message.",
+    )
+    db.commit()
+    return generic
+
+
+@app.post("/auth/password-reset/confirm", status_code=204)
+def confirm_password_reset(data: PasswordResetConfirm, db: Session = Depends(get_db)):
+    token = db.get(PasswordResetToken, token_digest(data.token))
+    expires = token.expires_at.replace(tzinfo=timezone.utc) if token and token.expires_at.tzinfo is None else (token.expires_at if token else None)
+    if not token or token.used_at or expires <= utcnow():
+        raise HTTPException(400, "This reset link is invalid or expired. Request a new one.")
+    user = db.get(User, token.user_id)
+    if not user:
+        raise HTTPException(400, "This reset link is invalid or expired. Request a new one.")
+    token.used_at = utcnow()
+    user.password_hash = hash_password(data.new_password)
+    db.query(LoginSession).filter(LoginSession.user_id == user.id).delete()
+    db.commit()
+    return Response(status_code=204)
 
 
 @app.get("/auth/me")
