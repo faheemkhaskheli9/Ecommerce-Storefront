@@ -13,7 +13,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, joinedload
 
 from database import get_db
-from models import EmailOutbox, LoginSession, Notification, Order, OrderItem, PasswordResetToken, Product, Store, User
+from models import EmailOutbox, LoginSession, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, Store, User
 from schemas import CommerceSettingsUpdate, Credentials, MediaUploadRequest, OrderCreate, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, StoreCreate, StoreDesignUpdate, StoreUpdate
 import media
 import uuid
@@ -456,22 +456,53 @@ def update_order_status(slug: str, order_number: str, status: str, user: User = 
     return {"order_number": order.order_number, "status": order.status}
 
 
+def record_order_lookup_attempt(store_id: int, request: Request, db: Session) -> None:
+    remote = request.client.host if request.client else "unknown"
+    signing_key = os.getenv("MEDIA_SIGNING_KEY", "local-development-order-lookup-key").encode()
+    client_hash = hmac.new(signing_key, f"{store_id}:{remote}".encode(), hashlib.sha256).hexdigest()
+    now = utcnow()
+    window_start = now - timedelta(minutes=15)
+    day_ago = now - timedelta(days=1)
+    db.query(OrderLookupAttempt).filter(
+        OrderLookupAttempt.store_id == store_id,
+        OrderLookupAttempt.client_hash == client_hash,
+        OrderLookupAttempt.attempted_at < day_ago,
+    ).delete(synchronize_session=False)
+    attempts = db.scalar(
+        select(func.count(OrderLookupAttempt.id)).where(
+            OrderLookupAttempt.store_id == store_id,
+            OrderLookupAttempt.client_hash == client_hash,
+            OrderLookupAttempt.attempted_at >= window_start,
+        )
+    ) or 0
+    if attempts >= 10:
+        db.rollback()
+        raise HTTPException(429, "Too many order lookup attempts. Try again in 15 minutes.", headers={"Retry-After": "900"})
+    db.add(OrderLookupAttempt(store_id=store_id, client_hash=client_hash, attempted_at=now))
+    db.commit()
+
+
 @app.get("/stores/{slug}/orders/track")
 def track_customer_order(
     slug: str,
     order_number: str,
     email: str,
     phone: str,
+    request: Request,
     db: Session = Depends(get_db),
 ):
     """Return limited order progress after matching all customer-provided identifiers."""
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    record_order_lookup_attempt(store.id, request, db)
     normalized_number = order_number.strip().upper()
     order = db.scalars(
         select(Order)
         .join(Store, Order.store_id == Store.id)
         .options(joinedload(Order.items))
         .where(
-            Store.slug == slug.lower(),
+            Order.store_id == store.id,
             Order.order_number == normalized_number,
             Order.buyer_email == email.strip().lower(),
             Order.buyer_phone == phone.strip(),
