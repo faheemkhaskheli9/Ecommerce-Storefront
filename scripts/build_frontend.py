@@ -19,4 +19,5 @@ for filename in ("index.html", "store.html", "reset-password.html", "styles.css"
     shutil.copy2(ROOT / filename, OUTPUT / filename)
 (OUTPUT / "config.js").write_text(f"window.API_BASE_URL = {API_URL!r};\n", encoding="utf-8")
 shutil.copy2(ROOT / "_headers", OUTPUT / "_headers")
+(OUTPUT / "_redirects").write_text(f"/sitemap.xml {API_URL}/sitemap.xml 200\n", encoding="utf-8")
 print(f"Built Cloudflare Pages files in {OUTPUT} with API URL {API_URL}")

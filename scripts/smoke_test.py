@@ -23,6 +23,7 @@ def main() -> int:
         print("Set API_BASE_URL and FRONTEND_URL.", file=sys.stderr)
         return 2
     check(f"{api}/health")
+    check(f"{api}/sitemap.xml")
     check(f"{frontend}/")
     check(f"{frontend}/store.html")
     check(f"{frontend}/reset-password.html")

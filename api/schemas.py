@@ -119,3 +119,14 @@ class PasswordResetRequest(BaseModel):
 class PasswordResetConfirm(BaseModel):
     token: str = Field(min_length=32, max_length=128)
     new_password: str = Field(min_length=10, max_length=128)
+
+
+class ConversationStart(BaseModel):
+    order_number: str = Field(min_length=4, max_length=24)
+    email: str = Field(min_length=5, max_length=254)
+    phone: str = Field(min_length=3, max_length=40)
+    message: str = Field(min_length=1, max_length=2000)
+
+
+class MessageCreate(BaseModel):
+    body: str = Field(min_length=1, max_length=2000)
