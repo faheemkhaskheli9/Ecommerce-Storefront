@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from database import get_db
 from models import LoginSession, Order, OrderItem, Product, Store, User
-from schemas import Credentials, MediaUploadRequest, OrderCreate, ProductCreate, ProductUpdate, StoreCreate
+from schemas import Credentials, MediaUploadRequest, OrderCreate, ProductCreate, ProductUpdate, StoreCreate, StoreUpdate
 import media
 import uuid
 
@@ -79,7 +79,7 @@ def product_payload(product: Product):
 
 
 def store_payload(store: Store, include_products=False):
-    result = {"id": store.id, "name": store.name, "slug": store.slug, "description": store.description}
+    result = {"id": store.id, "name": store.name, "slug": store.slug, "description": store.description, "currency": store.currency}
     if include_products:
         result["products"] = [product_payload(p) for p in store.products if p.published]
     return result
@@ -143,8 +143,17 @@ def create_store(data: StoreCreate, user: User = Depends(current_user), db: Sess
         raise HTTPException(422, "Choose another store URL")
     if db.scalar(select(Store.id).where(Store.slug == slug)):
         raise HTTPException(409, "That store URL is already taken")
-    store = Store(owner_id=user.id, name=data.name.strip(), slug=slug, description=data.description.strip())
+    store = Store(owner_id=user.id, name=data.name.strip(), slug=slug, description=data.description.strip(), currency=data.currency)
     db.add(store)
+    db.commit()
+    db.refresh(store)
+    return store_payload(store)
+
+
+@app.patch("/stores/{slug}")
+def update_store(slug: str, data: StoreUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db)
+    store.currency = data.currency
     db.commit()
     db.refresh(store)
     return store_payload(store)

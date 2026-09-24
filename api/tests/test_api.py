@@ -64,6 +64,19 @@ def test_slug_and_price_validation(client):
     assert bad_image.status_code == 422
 
 
+def test_store_currency_is_saved_publicly_and_only_owner_can_change_it(client):
+    owner = merchant(client)
+    stranger = merchant(client, "stranger@example.com")
+    shop = store(client, owner)
+    assert shop["currency"] == "USD"
+    changed = client.patch(f"/stores/{shop['slug']}", headers=owner, json={"currency": "PKR"})
+    assert changed.status_code == 200
+    assert changed.json()["currency"] == "PKR"
+    assert client.get(f"/stores/{shop['slug']}").json()["currency"] == "PKR"
+    assert client.patch(f"/stores/{shop['slug']}", headers=stranger, json={"currency": "USD"}).status_code == 404
+    assert client.patch(f"/stores/{shop['slug']}", headers=owner, json={"currency": "EUR"}).status_code == 422
+
+
 def test_photo_upload_is_store_scoped_and_kept_out_of_database(client, tmp_path, monkeypatch):
     monkeypatch.setattr(media, "LOCAL_MEDIA_ROOT", tmp_path)
     owner = merchant(client)

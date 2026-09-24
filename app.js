@@ -9,6 +9,7 @@ let products = [];
 let pendingImage = null;
 let pendingImagePreview = '';
 let mediaStream = null;
+let webcamStream = null;
 let recorder = null;
 let recordingChunks = [];
 let recordingUrl = '';
@@ -20,6 +21,7 @@ function notify(message) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2600);
 }
 function safe(value) { const el = document.createElement('span'); el.textContent = value ?? ''; return el.innerHTML; }
+function money(value, currency = tenant?.currency || 'USD') { return new Intl.NumberFormat(currency === 'PKR' ? 'en-PK' : 'en-US', { style: 'currency', currency, minimumFractionDigits: 2 }).format(Number(value) || 0); }
 async function api(path, options = {}) {
   const headers = new Headers(options.headers || {});
   if (token) headers.set('Authorization', `Bearer ${token}`);
@@ -36,11 +38,15 @@ async function api(path, options = {}) {
 }
 function renderProducts(container, items, filter = '', merchant = false) {
   const matches = items.filter(p => `${p.name} ${p.category}`.toLowerCase().includes(filter.toLowerCase()));
-  container.innerHTML = matches.length ? matches.map(p => `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : `<div class="product-art art-tote"><span class="art-object"></span></div>`}</div><div class="product-details"><div class="product-name" title="${safe(p.name)}">${safe(p.name)}</div><div class="product-category">${safe(p.category)} · ${p.inventory} in stock</div><div class="product-price">$${Number(p.price).toFixed(2)}</div>${merchant ? `<button class="delete-product" data-product-id="${p.id}">Remove product</button>` : ''}</div></article>`).join('') : `<div class="empty-products"><b>${filter ? 'No products match that search.' : 'Your shop is ready for its first product.'}</b>${filter ? 'Try another name or category.' : 'Add something you love to sell.'}</div>`;
+  container.innerHTML = matches.length ? matches.map(p => `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : `<div class="product-art art-tote"><span class="art-object"></span></div>`}</div><div class="product-details"><div class="product-name" title="${safe(p.name)}">${safe(p.name)}</div><div class="product-category">${safe(p.category)} · ${p.inventory} in stock</div><div class="product-price">${money(p.price)}</div>${merchant ? `<button class="delete-product" data-product-id="${p.id}">Remove product</button>` : ''}</div></article>`).join('') : `<div class="empty-products"><b>${filter ? 'No products match that search.' : 'Your shop is ready for its first product.'}</b>${filter ? 'Try another name or category.' : 'Add something you love to sell.'}</div>`;
 }
 function render() {
   if (!tenant) return;
   $('#store-name').textContent = tenant.name;
+  $('#store-currency').value = tenant.currency || 'USD';
+  $('#price-label').childNodes[0].textContent = `Price (${tenant.currency || 'USD'})`;
+  const categories = [...new Set(products.map(p => p.category).filter(Boolean))];
+  $('#category-options').innerHTML = [...new Set(['Home & living','Accessories','Clothing','Art & prints','Other',...categories])].map(c => `<option value="${safe(c)}"></option>`).join('');
   const publicUrl = new URL('store.html', location.href); publicUrl.searchParams.set('slug', tenant.slug);
   $('#store-handle').textContent = tenant.slug;
   $('#banner-store-url').textContent = publicUrl.toString();
@@ -48,7 +54,7 @@ function render() {
   $('#product-count').textContent = products.length; $('#catalog-count').textContent = `${products.length} ${products.length === 1 ? 'product' : 'products'}`;
   renderProducts($('#overview-products'), products.slice(0, 4));
   renderProducts($('#catalog-products'), products, $('#product-search').value, true);
-  $('#sales-value').textContent = '$0.00';
+  $('#sales-value').textContent = money(0);
 }
 function showView(name) {
   $$('.view').forEach(view => view.classList.toggle('active', view.id === `${name}-view`));
@@ -98,10 +104,38 @@ async function choosePhoto(file) {
     canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
     const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', .72));
     if (!blob) { notify('Could not prepare this image.'); return; }
-    pendingImage = blob; pendingImagePreview = URL.createObjectURL(blob);
-    $('#image-preview').innerHTML = `<img src="${pendingImagePreview}" alt="Selected product preview" />`;
+    setPendingImage(blob);
   }; image.src = reader.result; };
   reader.readAsDataURL(file);
+}
+function setPendingImage(blob) {
+  if (pendingImagePreview) URL.revokeObjectURL(pendingImagePreview);
+  pendingImage = blob; pendingImagePreview = URL.createObjectURL(blob);
+  $('#image-preview').innerHTML = `<img src="${pendingImagePreview}" alt="Selected product preview" />`;
+}
+async function openWebcam() {
+  $('#webcam-error').textContent = 'Requesting camera access…'; $('#webcam-capture').disabled = true;
+  $('#webcam-dialog').showModal();
+  try {
+    webcamStream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    $('#webcam-video').srcObject = webcamStream; $('#webcam-error').textContent = ''; $('#webcam-capture').disabled = false;
+  } catch (error) {
+    $('#webcam-error').textContent = error.name === 'NotAllowedError' ? 'Camera permission was denied. Allow camera access in your browser settings and try again.' : 'Could not start the webcam. Check that a camera is connected and that this page uses HTTPS or localhost.';
+  }
+}
+function closeWebcam() {
+  webcamStream?.getTracks().forEach(track => track.stop()); webcamStream = null;
+  $('#webcam-video').srcObject = null;
+  if ($('#webcam-dialog').open) $('#webcam-dialog').close();
+}
+async function captureWebcamPhoto() {
+  const video = $('#webcam-video'); if (!video.videoWidth) return notify('Wait for the camera preview to start.');
+  const scale = Math.min(1, 760 / Math.max(video.videoWidth, video.videoHeight));
+  const canvas = document.createElement('canvas'); canvas.width = Math.round(video.videoWidth * scale); canvas.height = Math.round(video.videoHeight * scale);
+  canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+  const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', .72));
+  if (!blob) return notify('Could not capture this photo.');
+  setPendingImage(blob); closeWebcam(); notify('Webcam photo added to the product.');
 }
 async function uploadProductPhoto(blob) {
   const ticket = await api(`/stores/${encodeURIComponent(tenant.slug)}/media/upload-url`, { method: 'POST', body: JSON.stringify({ content_type: blob.type, size: blob.size }) });
@@ -144,7 +178,7 @@ function closeCall() { if (recorder?.state === 'recording') stopRecording(); med
 async function loadOrders() {
   const orders = await api(`/stores/${encodeURIComponent(tenant.slug)}/orders`);
   $('#order-count').textContent = orders.length; $('#orders-value').textContent = orders.length;
-  $('#orders-list').innerHTML = orders.length ? orders.map(order => `<article class="order-row"><div><b>#${safe(order.order_number)} · ${safe(order.buyer_name)}</b><small>${safe(order.buyer_email)} · ${new Date(order.created_at).toLocaleString()}</small><small>${order.items.map(i => `${safe(i.name)} × ${i.quantity}`).join(', ')}</small></div><strong>$${Number(order.total).toFixed(2)}</strong><select data-order-number="${safe(order.order_number)}"><option value="pending" ${order.status === 'pending' ? 'selected' : ''}>Pending</option>${['confirmed','packed','shipped','completed','cancelled'].map(s => `<option value="${s}" ${order.status === s ? 'selected' : ''}>${s[0].toUpperCase()+s.slice(1)}</option>`).join('')}</select></article>`).join('') : '<div class="empty-products"><b>No orders yet.</b>Orders customers place in your storefront appear here.</div>';
+  $('#orders-list').innerHTML = orders.length ? orders.map(order => `<article class="order-row"><div><b>#${safe(order.order_number)} · ${safe(order.buyer_name)}</b><small>${safe(order.buyer_email)} · ${new Date(order.created_at).toLocaleString()}</small><small>${order.items.map(i => `${safe(i.name)} × ${i.quantity}`).join(', ')}</small></div><strong>${money(order.total)}</strong><select data-order-number="${safe(order.order_number)}"><option value="pending" ${order.status === 'pending' ? 'selected' : ''}>Pending</option>${['confirmed','packed','shipped','completed','cancelled'].map(s => `<option value="${s}" ${order.status === s ? 'selected' : ''}>${s[0].toUpperCase()+s.slice(1)}</option>`).join('')}</select></article>`).join('') : '<div class="empty-products"><b>No orders yet.</b>Orders customers place in your storefront appear here.</div>';
 }
 function showOrdersError(message) { $('#orders-list').innerHTML = `<div class="empty-products"><b>Could not load orders.</b>${safe(message)}</div>`; }
 
@@ -157,6 +191,14 @@ $('#store-switcher').addEventListener('click', async () => {
     else { $('#store-dialog').showModal(); return; }
     sessionStorage.setItem('marketday:active-store', tenant.slug); await loadProducts(); render(); notify(`Switched to ${tenant.name}`);
   } catch (error) { notify(error.message); }
+});
+$('#store-currency').addEventListener('change', async event => {
+  if (!tenant) return;
+  const previous = tenant.currency || 'USD'; const chosen = event.target.value;
+  event.target.disabled = true;
+  try { tenant = await api(`/stores/${encodeURIComponent(tenant.slug)}`, { method: 'PATCH', body: JSON.stringify({ currency: chosen }) }); await loadProducts(); render(); notify(`Store currency changed to ${chosen}.`); }
+  catch (error) { event.target.value = previous; notify(error.message); }
+  finally { event.target.disabled = false; }
 });
 $('#auth-toggle').addEventListener('click', () => setAuthMode(authMode === 'login' ? 'register' : 'login'));
 $('#auth-form').addEventListener('submit', async event => {
@@ -177,7 +219,11 @@ $('#store-form [name="slug"]').addEventListener('input', event => { event.target
 $('#add-product-open').addEventListener('click', openProduct); $('#products-add').addEventListener('click', openProduct); $('#store-add').addEventListener('click', openProduct);
 $$('[data-open-add]').forEach(button => button.addEventListener('click', openProduct));
 $$('[data-close]').forEach(button => button.addEventListener('click', () => $(`#${button.dataset.close}`).close()));
-$('#photo-file').addEventListener('change', event => choosePhoto(event.target.files[0])); $('#photo-camera').addEventListener('change', event => choosePhoto(event.target.files[0]));
+$('#photo-file').addEventListener('change', event => choosePhoto(event.target.files[0]));
+$('#webcam-open').addEventListener('click', openWebcam);
+$('#webcam-close').addEventListener('click', closeWebcam); $('#webcam-cancel').addEventListener('click', closeWebcam);
+$('#webcam-dialog').addEventListener('cancel', closeWebcam); $('#webcam-dialog').addEventListener('close', () => { webcamStream?.getTracks().forEach(track => track.stop()); webcamStream = null; $('#webcam-video').srcObject = null; });
+$('#webcam-capture').addEventListener('click', () => captureWebcamPhoto().catch(() => notify('Could not capture this photo.')));
 $('#product-form').addEventListener('submit', async event => {
   event.preventDefault(); const form = new FormData(event.currentTarget);
   try {

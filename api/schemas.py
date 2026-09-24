@@ -20,6 +20,11 @@ class StoreCreate(BaseModel):
     name: str = Field(min_length=2, max_length=80)
     slug: str = Field(min_length=2, max_length=60, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
     description: str = Field(default="", max_length=500)
+    currency: str = Field(default="USD", pattern=r"^(USD|PKR)$")
+
+
+class StoreUpdate(BaseModel):
+    currency: str = Field(pattern=r"^(USD|PKR)$")
 
 
 class ProductCreate(BaseModel):
