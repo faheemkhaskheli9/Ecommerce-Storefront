@@ -37,7 +37,8 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 ## Current features
 
 - Merchant registration, sign-in, 30-day revocable sessions, shop creation, and multiple shops per account.
-- Per-shop catalog management, product search, stock counts, photo upload/camera capture, and remove product.
+- Per-shop catalog management, product search, reusable custom categories, stock counts, image upload and webcam capture, and remove product.
+- Per-store USD/PKR currency settings shown consistently in the merchant dashboard, public catalog, cart, and checkout.
 - Public shop page with catalog search and a cart persisted in the shopper's browser.
 - Cash-on-delivery checkout. The server calculates totals from its own product prices, validates stock, reduces inventory, and creates a tenant-scoped order.
 - Merchant order list and status updates.
@@ -81,7 +82,7 @@ See [R2 presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-ur
 
 - Product photos use R2 when configured, with local filesystem storage for development. Existing base64 product photos are removed by the migration and must be uploaded again.
 - Checkout currently supports cash on delivery only. There is no shipping/tax calculation, payment gateway, email confirmation, or buyer order lookup.
-- Merchant password reset, email verification, team roles, store settings, and account recovery are not implemented yet.
+- Merchant password reset, email verification, team roles, editable store profile details, and account recovery are not implemented yet.
 - Messaging is still a local UI demo. Audio/video is a local camera/microphone preview; there is no connection to another user. WebRTC signaling, TURN, realtime messaging, and consent-governed private recording remain separate features.
 - Google AdSense is not enabled. Add it only to eligible platform-owned pages after account/site approval and privacy setup. Keep it off storefronts by default and away from checkout/account/payment flows.
 - Analytics currently show placeholder zeroes; do not treat them as sales data.
