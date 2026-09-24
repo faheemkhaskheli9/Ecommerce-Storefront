@@ -6,6 +6,7 @@ let token = sessionStorage.getItem(TOKEN_KEY) || '';
 let stores = [];
 let tenant = null;
 let products = [];
+let editingProduct = null;
 let pendingImage = null;
 let pendingImagePreview = '';
 let mediaStream = null;
@@ -36,9 +37,9 @@ async function api(path, options = {}) {
   }
   return data;
 }
-function renderProducts(container, items, filter = '', merchant = false) {
+function renderProducts(container, items, filter = '', merchant = false, canEdit = false) {
   const matches = items.filter(p => `${p.name} ${p.category}`.toLowerCase().includes(filter.toLowerCase()));
-  container.innerHTML = matches.length ? matches.map(p => `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : `<div class="product-art art-tote"><span class="art-object"></span></div>`}</div><div class="product-details"><div class="product-name" title="${safe(p.name)}">${safe(p.name)}</div><div class="product-category">${safe(p.category)} · ${p.inventory} in stock</div><div class="product-price">${money(p.price)}</div>${merchant ? `<button class="delete-product" data-product-id="${p.id}">Remove product</button>` : ''}</div></article>`).join('') : `<div class="empty-products"><b>${filter ? 'No products match that search.' : 'Your shop is ready for its first product.'}</b>${filter ? 'Try another name or category.' : 'Add something you love to sell.'}</div>`;
+  container.innerHTML = matches.length ? matches.map(p => `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : `<div class="product-art art-tote"><span class="art-object"></span></div>`}</div><div class="product-details"><div class="product-name" title="${safe(p.name)}">${safe(p.name)}</div><div class="product-category">${safe(p.category)} · ${p.inventory} in stock</div><div class="product-price">${money(p.price)}</div>${canEdit ? `<div class="product-actions"><button class="edit-product" data-edit-product="${p.id}">Edit</button>${merchant ? `<button class="delete-product" data-product-id="${p.id}">Remove</button>` : ''}</div>` : ''}</div></article>`).join('') : `<div class="empty-products"><b>${filter ? 'No products match that search.' : 'Your shop is ready for its first product.'}</b>${filter ? 'Try another name or category.' : 'Add something you love to sell.'}</div>`;
 }
 function render() {
   if (!tenant) return;
@@ -52,8 +53,8 @@ function render() {
   $('#banner-store-url').textContent = publicUrl.toString();
   $('.store-avatar').textContent = tenant.name.slice(0, 1).toUpperCase(); $('#preview-store-name').textContent = tenant.name;
   $('#product-count').textContent = products.length; $('#catalog-count').textContent = `${products.length} ${products.length === 1 ? 'product' : 'products'}`;
-  renderProducts($('#overview-products'), products.slice(0, 4));
-  renderProducts($('#catalog-products'), products, $('#product-search').value, true);
+  renderProducts($('#overview-products'), products.slice(0, 4), '', false, true);
+  renderProducts($('#catalog-products'), products, $('#product-search').value, true, true);
   $('#sales-value').textContent = money(0);
 }
 function showView(name) {
@@ -144,9 +145,19 @@ async function uploadProductPhoto(blob) {
   if (!response.ok) throw new Error('Photo upload failed. Check your connection and try again.');
   return ticket.key;
 }
-function openProduct() {
+function openProduct(product = null) {
   if (pendingImagePreview) URL.revokeObjectURL(pendingImagePreview);
-  pendingImage = null; pendingImagePreview = ''; $('#product-form').reset(); $('#image-preview').innerHTML = '<span>Image preview</span>'; $('#product-dialog').showModal();
+  pendingImage = null; pendingImagePreview = ''; editingProduct = product; $('#product-form').reset();
+  const form = $('#product-form');
+  $('#product-dialog-title').textContent = product ? 'Edit product' : 'Add a product';
+  $('button[type="submit"]', form).textContent = product ? 'Save changes' : 'Save product';
+  $('#image-preview').innerHTML = product?.image_url ? `<img src="${safe(product.image_url)}" alt="Current product photo" />` : '<span>Image preview</span>';
+  if (product) {
+    form.elements.name.value = product.name; form.elements.price.value = product.price;
+    form.elements.category.value = product.category || 'Other'; form.elements.inventory.value = product.inventory;
+    form.elements.description.value = product.description || '';
+  }
+  $('#product-dialog').showModal();
 }
 function showCall(type) {
   const dialog = $('#call-dialog'); $('#call-title').textContent = type === 'video' ? 'Video call preview' : 'Audio call preview';
@@ -200,6 +211,28 @@ $('#store-currency').addEventListener('change', async event => {
   catch (error) { event.target.value = previous; notify(error.message); }
   finally { event.target.disabled = false; }
 });
+$('#edit-store-open').addEventListener('click', () => {
+  if (!tenant) return;
+  const form = $('#store-edit-form'); form.elements.name.value = tenant.name;
+  form.elements.slug.value = tenant.slug; form.elements.description.value = tenant.description || '';
+  form.elements.currency.value = tenant.currency || 'USD'; $('#store-edit-error').textContent = '';
+  $('#store-edit-dialog').showModal();
+});
+$('#store-edit-form [name="slug"]').addEventListener('input', event => {
+  event.target.value = event.target.value.toLowerCase().trim().replace(/[^a-z0-9-]/g, '').replace(/--+/g, '-');
+});
+$('#store-edit-form').addEventListener('submit', async event => {
+  event.preventDefault(); if (!tenant) return;
+  const form = new FormData(event.currentTarget);
+  const body = { name: form.get('name'), slug: form.get('slug'), description: form.get('description'), currency: form.get('currency') };
+  const oldSlug = tenant.slug;
+  try {
+    const updated = await api(`/stores/${encodeURIComponent(oldSlug)}`, { method: 'PATCH', body: JSON.stringify(body) });
+    tenant = updated; stores = stores.map(store => store.slug === oldSlug ? updated : store);
+    sessionStorage.setItem('marketday:active-store', updated.slug); await loadProducts(); render();
+    $('#store-edit-dialog').close(); notify('Store details saved.');
+  } catch (error) { $('#store-edit-error').textContent = error.message; }
+});
 $('#auth-toggle').addEventListener('click', () => setAuthMode(authMode === 'login' ? 'register' : 'login'));
 $('#auth-form').addEventListener('submit', async event => {
   event.preventDefault(); $('#auth-error').textContent = '';
@@ -227,14 +260,27 @@ $('#webcam-capture').addEventListener('click', () => captureWebcamPhoto().catch(
 $('#product-form').addEventListener('submit', async event => {
   event.preventDefault(); const form = new FormData(event.currentTarget);
   try {
-    const image_key = pendingImage ? await uploadProductPhoto(pendingImage) : null;
-    const body = { name: form.get('name'), price: Number(form.get('price')), category: form.get('category'), description: form.get('description'), inventory: Number(form.get('inventory') || 0), image_key, published: true };
-    const product = await api(`/stores/${encodeURIComponent(tenant.slug)}/products`, { method: 'POST', body: JSON.stringify(body) }); products.unshift(product); render(); $('#product-dialog').close(); notify('Product saved and published.');
+    const body = { name: form.get('name'), price: Number(form.get('price')), category: form.get('category'), description: form.get('description'), inventory: Number(form.get('inventory') || 0), published: true };
+    if (pendingImage) body.image_key = await uploadProductPhoto(pendingImage);
+    else if (!editingProduct) body.image_key = null;
+    const path = `/stores/${encodeURIComponent(tenant.slug)}/products${editingProduct ? `/${editingProduct.id}` : ''}`;
+    const product = await api(path, { method: editingProduct ? 'PUT' : 'POST', body: JSON.stringify(body) });
+    if (editingProduct) products = products.map(item => item.id === product.id ? product : item); else products.unshift(product);
+    render(); $('#product-dialog').close(); editingProduct = null; notify('Product saved.');
   }
   catch (error) { notify(error.message); }
 });
-$('#catalog-products').addEventListener('click', async event => { const button = event.target.closest('.delete-product'); if (!button || !confirm('Remove this product from your store?')) return; try { await api(`/stores/${encodeURIComponent(tenant.slug)}/products/${button.dataset.productId}`, { method: 'DELETE' }); products = products.filter(p => String(p.id) !== button.dataset.productId); render(); notify('Product removed.'); } catch (error) { notify(error.message); } });
-$('#product-search').addEventListener('input', () => renderProducts($('#catalog-products'), products, $('#product-search').value, true));
+async function handleProductActions(event) {
+  const edit = event.target.closest('[data-edit-product]');
+  if (edit) { const product = products.find(item => String(item.id) === edit.dataset.editProduct); if (product) openProduct(product); return; }
+  const remove = event.target.closest('.delete-product');
+  if (!remove || !confirm('Remove this product from your store?')) return;
+  try { await api(`/stores/${encodeURIComponent(tenant.slug)}/products/${remove.dataset.productId}`, { method: 'DELETE' }); products = products.filter(p => String(p.id) !== remove.dataset.productId); render(); notify('Product removed.'); }
+  catch (error) { notify(error.message); }
+}
+$('#catalog-products').addEventListener('click', handleProductActions);
+$('#overview-products').addEventListener('click', handleProductActions);
+$('#product-search').addEventListener('input', () => renderProducts($('#catalog-products'), products, $('#product-search').value, true, true));
 $('#refresh-orders').addEventListener('click', () => loadOrders().catch(error => showOrdersError(error.message)));
 $('#orders-list').addEventListener('change', async event => { const select = event.target.closest('[data-order-number]'); if (!select) return; try { await api(`/stores/${encodeURIComponent(tenant.slug)}/orders/${encodeURIComponent(select.dataset.orderNumber)}?status=${encodeURIComponent(select.value)}`, { method: 'PATCH' }); notify('Order status updated.'); } catch (error) { notify(error.message); } });
 $('#visit-store').addEventListener('click', () => { if (!tenant) return; window.open(`store.html?slug=${encodeURIComponent(tenant.slug)}`, '_blank', 'noopener'); });
