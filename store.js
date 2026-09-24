@@ -29,14 +29,24 @@ function saveCart() { localStorage.setItem(cartKey(), JSON.stringify(cart)); upd
 function updateBag() { $('#bag-count').textContent = cart.reduce((sum, item) => sum + item.quantity, 0); }
 function renderProducts(filter = '') {
   const visible = products.filter(p => `${p.name} ${p.category}`.toLowerCase().includes(filter.toLowerCase()));
-  $('#shop-products').innerHTML = visible.length ? visible.map(p => `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${p.inventory < 5 && p.inventory > 0 ? ` · only ${p.inventory} left` : ''}</div><div class="product-price">${money(p.price)}</div><button class="buy-button" data-add="${p.id}" ${p.inventory < 1 ? 'disabled' : ''}>${p.inventory < 1 ? 'Sold out' : 'Add to bag'}</button></div></article>`).join('') : '<div class="shop-error"><b>No products found.</b>Try another search or check back soon.</div>';
+  $('#shop-products').innerHTML = visible.length ? visible.map(p => {
+    const variants = p.variants || [];
+    const firstStock = variants.length ? variants[0].inventory : p.inventory;
+    const choices = variants.length ? `<label class="variant-choice">Option<select data-variant-for="${p.id}">${variants.map(v => `<option value="${v.id}" data-stock="${v.inventory}">${safe(v.name)} · ${money(v.price ?? p.price)} · ${v.inventory} left</option>`).join('')}</select></label>` : '';
+    const soldOut = variants.length ? variants.every(v => v.inventory < 1) : p.inventory < 1;
+    return `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${firstStock < 5 && firstStock > 0 ? ` · only ${firstStock} left` : ''}</div><div class="product-price">${money(variants[0]?.price ?? p.price)}</div>${choices}<button class="buy-button" data-add="${p.id}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Sold out' : 'Add to bag'}</button></div></article>`;
+  }).join('') : '<div class="shop-error"><b>No products found.</b>Try another search or check back soon.</div>';
 }
 function renderCart() {
-  const lines = cart.map(row => ({ ...row, product: products.find(p => p.id === row.product_id) })).filter(row => row.product);
-  const subtotal = lines.reduce((sum, row) => sum + Number(row.product.price) * row.quantity, 0);
+  const lines = cart.map(row => {
+    const product = products.find(p => p.id === row.product_id);
+    const variant = product?.variants?.find(v => v.id === row.variant_id);
+    return { ...row, product, variant, unitPrice: variant?.price ?? product?.price ?? 0 };
+  }).filter(row => row.product);
+  const subtotal = lines.reduce((sum, row) => sum + Number(row.unitPrice) * row.quantity, 0);
   const shipping = Number(store?.shipping_fee || 0), tax = Math.round(Math.max(0, subtotal) * Number(store?.tax_rate || 0)) / 100;
   const estimate = subtotal + shipping + tax;
-  $('#cart-lines').innerHTML = lines.length ? lines.map(row => `<div class="cart-line"><span><b>${safe(row.product.name)}</b> × ${row.quantity}</span><span>${money(Number(row.product.price) * row.quantity)}</span><button type="button" data-remove="${row.product.id}">Remove</button></div>`).join('') : '<div class="empty-products">Your bag is empty.</div>';
+  $('#cart-lines').innerHTML = lines.length ? lines.map(row => `<div class="cart-line"><span><b>${safe(row.product.name)}</b>${row.variant ? ` · ${safe(row.variant.name)}` : ''} × ${row.quantity}</span><span>${money(Number(row.unitPrice) * row.quantity)}</span><button type="button" data-remove="${row.product.id}" data-variant="${row.variant?.id || ''}">Remove</button></div>`).join('') : '<div class="empty-products">Your bag is empty.</div>';
   $('#cart-breakdown').innerHTML = `<div><span>Items</span><b>${money(subtotal)}</b></div><div><span>Delivery</span><b>${money(shipping)}</b></div>${tax ? `<div><span>Estimated tax</span><b>${money(tax)}</b></div>` : ''}<small>Discount codes are validated at checkout. Final totals are calculated by the store.</small>`;
   $('#cart-total').textContent = money(estimate);
   $('#checkout-form button[type="submit"]').disabled = !lines.length;
@@ -59,20 +69,24 @@ async function loadStore() {
 $('#shop-products').addEventListener('click', event => {
   const button = event.target.closest('[data-add]'); if (!button) return;
   const id = Number(button.dataset.add); const product = products.find(p => p.id === id); if (!product) return;
-  const row = cart.find(line => line.product_id === id);
+  const selector = document.querySelector(`[data-variant-for="${id}"]`);
+  const variantId = selector ? Number(selector.value) : null;
+  const variant = product.variants?.find(v => v.id === variantId);
+  const stock = variant ? variant.inventory : product.inventory;
+  const row = cart.find(line => line.product_id === id && (line.variant_id || null) === variantId);
   const quantity = (row?.quantity || 0) + 1;
-  if (quantity > product.inventory) return notify('There is not enough stock for another one.');
-  if (row) row.quantity = quantity; else cart.push({ product_id: id, quantity });
+  if (quantity > stock) return notify('There is not enough stock for that option.');
+  if (row) row.quantity = quantity; else cart.push({ product_id: id, variant_id: variantId, quantity });
   saveCart(); notify('Added to your bag.');
 });
 $('#shop-search').addEventListener('input', event => renderProducts(event.target.value));
 $('#bag-open').addEventListener('click', () => { renderCart(); $('#checkout-error').textContent = ''; $('#checkout-dialog').showModal(); });
 $('#checkout-close').addEventListener('click', () => $('#checkout-dialog').close());
-$('#cart-lines').addEventListener('click', event => { const button = event.target.closest('[data-remove]'); if (!button) return; cart = cart.filter(line => line.product_id !== Number(button.dataset.remove)); saveCart(); renderCart(); });
+$('#cart-lines').addEventListener('click', event => { const button = event.target.closest('[data-remove]'); if (!button) return; cart = cart.filter(line => !(line.product_id === Number(button.dataset.remove) && String(line.variant_id || '') === button.dataset.variant)); saveCart(); renderCart(); });
 $('#checkout-form').addEventListener('submit', async event => {
   event.preventDefault(); $('#checkout-error').textContent = '';
   const form = new FormData(event.currentTarget);
-  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), discount_code: form.get('discount_code').trim() || null, idempotency_key: nextOrderKey(), items: cart.map(({ product_id, quantity }) => ({ product_id, quantity })) };
+  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), discount_code: form.get('discount_code').trim() || null, idempotency_key: nextOrderKey(), items: cart.map(({ product_id, variant_id, quantity }) => ({ product_id, variant_id: variant_id || null, quantity })) };
   const button = $('#checkout-form button[type="submit"]'); button.disabled = true;
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });

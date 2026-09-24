@@ -36,14 +36,14 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 
 ## Current features
 
-- Merchant registration, sign-in, 30-day revocable sessions, shop creation, and multiple shops per account.
-- Per-shop catalog management, create/edit/remove products, merchant-defined categories, stock counts, webcam/file photo capture, and previews.
-- Public shop page with catalog search and a cart persisted in the shopper's browser.
-- Cash-on-delivery checkout with configured USD/PKR currency, delivery fees, tax rates, and discount codes. The server validates the code and computes all totals from stored settings and product prices.
+- Merchant registration, sign-in, 30-day revocable sessions, email-based one-time password reset, shop creation, and multiple shops per account.
+- Per-shop catalog management, create/edit/remove products, merchant-defined categories, per-option SKU/price/stock, webcam/file photo capture, and previews.
+- Public shop page with catalog search, a browser-persisted cart, and buyer order tracking by order number, email, and phone.
+- Cash-on-delivery checkout with configured USD/PKR currency, product options, delivery fees, tax rates, and discount codes. The server validates the code and computes all totals from stored settings and product prices.
 - Merchant store profile/settings, order list and status updates, and tenant-scoped in-app notifications.
 - Transactional order confirmation, merchant new-order, and customer status emails queued in a database outbox. A worker retries temporary SMTP errors with backoff; configure SMTP credentials to deliver them.
 - Store template/color themes plus editable search title/description and canonical metadata on public storefronts.
-- Health endpoint checks database connectivity; Alembic migration initializes the schema.
+- Merchant overview shows tenant-scoped completed sales and order totals; product and order analytics are aggregated from stored records; the health endpoint checks database connectivity.
 - Responsive layout, Cloudflare Pages frontend build, Render Blueprint, and CI checks.
 
 ## Deployment
@@ -52,8 +52,8 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 
 1. In Render, create a Blueprint from this repository and select `render.yaml`.
 2. Render provisions the FastAPI web service and PostgreSQL database. Keep the generated database connection string private.
-3. Set `ALLOWED_ORIGINS` to the exact frontend origin, for example `https://your-pages-project.pages.dev`. Add your custom frontend domain as another comma-separated origin if you use one.
-4. Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_FROM_EMAIL` on the API and email worker. Use SMTP credentials from a transactional email provider. Do not put these credentials in frontend settings.
+3. Set `PUBLIC_APP_URL` to the public frontend origin for password-reset links. Set `ALLOWED_ORIGINS` to the exact frontend origin, for example `https://your-pages-project.pages.dev`. Add your custom frontend domain as another comma-separated origin if you use one.
+4. Set `PUBLIC_APP_URL` to the public frontend origin so password-reset links point to the deployed app. Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_FROM_EMAIL` on the API and email worker. Use SMTP credentials from a transactional email provider. Do not put these credentials in frontend settings.
 5. Wait for the migration pre-deploy command to succeed, then verify `https://<api-service>.onrender.com/health` returns `{"status":"ok","database":"ready"}`. The email worker must be running for queued transactional mail to be sent.
 
 ### Cloudflare Pages frontend
@@ -62,7 +62,7 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 2. Set the build command to `python3 scripts/build_frontend.py` and the build output directory to `dist`.
 3. Set the Pages environment variable `MARKETDAY_API_URL` to the public Render API origin, such as `https://<api-service>.onrender.com`.
 4. Redeploy Pages, then test registration, shop creation, product photo, public browsing, checkout, and merchant order status.
-5. Add a custom domain in Cloudflare Pages when ready. Update `ALLOWED_ORIGINS` in Render to match the exact Pages and custom domain origins.
+5. Add a custom domain in Cloudflare Pages when ready. Update `ALLOWED_ORIGINS` in Render to match the exact Pages and custom domain origins.\n6. After deployment, run `API_BASE_URL=https://<api>.onrender.com FRONTEND_URL=https://<site>.pages.dev python scripts/smoke_test.py`.
 
 Cloudflare Pages supports a user-specified build command and output directory; Render Blueprints define Python services and databases. See [Cloudflare Pages build configuration](https://developers.cloudflare.com/pages/configuration/build-configuration/) and [Render Blueprint reference](https://render.com/docs/blueprint-spec).
 
@@ -83,12 +83,12 @@ See [R2 presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-ur
 ## Known limits and next work
 
 - Product photos use R2 when configured, with local filesystem storage for development. Existing base64 product photos are removed by the migration and must be uploaded again.
-- Checkout currently supports cash on delivery only; there is no online payment gateway or buyer order lookup. Tax and delivery are merchant-configured amounts; the platform does not determine legal tax obligations.
+- Checkout currently supports cash on delivery only; online payment is not implemented. Tax and delivery are merchant-configured amounts; the platform does not determine legal tax obligations. Tax and delivery are merchant-configured amounts; the platform does not determine legal tax obligations.
 - Transactional email depends on SMTP configuration and a running worker. Failed delivery attempts are retried up to eight times; messages are then marked failed for operator follow-up.
-- Merchant password reset, email verification, team roles, and account recovery are not implemented yet.
-- Messaging is still a local UI demo. Audio/video is a local camera/microphone preview; there is no connection to another user. WebRTC signaling, TURN, realtime messaging, and consent-governed private recording remain separate features.
+- Password reset is available by email when SMTP and `PUBLIC_APP_URL` are configured. Email verification and team roles are not implemented yet.
+- Messaging and audio/video remain local demos; they do not connect customers and merchants. Real-time messaging, WebRTC signaling/TURN, and consent-governed private recording are not implemented.
 - Google AdSense is not enabled. Add it only to eligible platform-owned pages after account/site approval and privacy setup. Keep it off storefronts by default and away from checkout/account/payment flows.
-- Analytics currently show placeholder zeroes; do not treat them as sales data.
+- Analytics currently show completed sales and order totals. Payment provider settlement and payout analytics are not included.
 
 ## Architecture
 

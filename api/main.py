@@ -9,12 +9,12 @@ from decimal import Decimal, ROUND_HALF_UP
 from fastapi import Depends, FastAPI, Header, HTTPException, Response, Request
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, joinedload
 
 from database import get_db
-from models import EmailOutbox, LoginSession, Notification, Order, OrderItem, Product, Store, User
-from schemas import CommerceSettingsUpdate, Credentials, MediaUploadRequest, OrderCreate, ProductCreate, ProductUpdate, StoreCreate, StoreDesignUpdate, StoreUpdate
+from models import EmailOutbox, LoginSession, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, User
+from schemas import CommerceSettingsUpdate, Credentials, MediaUploadRequest, OrderCreate, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, StoreCreate, StoreDesignUpdate, StoreUpdate
 import media
 import uuid
 
@@ -75,7 +75,7 @@ def owner_store(slug: str, user: User, db: Session) -> Store:
 def product_payload(product: Product):
     return {"id": product.id, "name": product.name, "description": product.description, "category": product.category,
             "price": float(product.price), "inventory": product.inventory, "image_url": media.public_url(product.image_key) if product.image_key else None,
-            "image_key": product.image_key, "published": product.published}
+            "image_key": product.image_key, "published": product.published, "variants": [{"id": v.id, "name": v.name, "sku": v.sku, "price": float(v.price) if v.price is not None else None, "inventory": v.inventory} for v in product.variants]}
 
 
 def store_payload(store: Store, include_products=False):
@@ -93,6 +93,15 @@ def store_payload(store: Store, include_products=False):
 def queue_email(db: Session, event_key: str, recipient: str, subject: str, body: str):
     if recipient:
         db.add(EmailOutbox(event_key=event_key, recipient=recipient, subject=subject, body=body))
+
+
+def validate_variant_options(variants) -> None:
+    names = [variant.name.strip().casefold() for variant in variants]
+    skus = [variant.sku.strip().casefold() for variant in variants if variant.sku and variant.sku.strip()]
+    if len(names) != len(set(names)):
+        raise HTTPException(422, "Each product option must have a unique name")
+    if len(skus) != len(set(skus)):
+        raise HTTPException(422, "Each product option must have a unique SKU")
 
 
 @app.get("/health")
@@ -125,6 +134,62 @@ def login(data: Credentials, response: Response, db: Session = Depends(get_db)):
     db.commit()
     response.headers["Cache-Control"] = "no-store"
     return {"token": raw_token, "user": {"id": user.id, "email": user.email}}
+
+
+
+@app.post("/auth/password-reset/request")
+def request_password_reset(data: PasswordResetRequest, db: Session = Depends(get_db)):
+    """Queue a one-time reset link without revealing whether the email is registered."""
+    generic = {"message": "If an account exists for that email, a reset link will be sent."}
+    user = db.scalar(select(User).where(User.email == data.email))
+    if not user:
+        return generic
+    now = utcnow()
+    cutoff = now - timedelta(minutes=1)
+    recent = db.scalar(
+        select(EmailOutbox.id).where(
+            EmailOutbox.event_key.like(f"password-reset:{user.id}:%"),
+            EmailOutbox.created_at >= cutoff,
+        ).limit(1)
+    )
+    if recent:
+        return generic
+    raw_token = secrets.token_urlsafe(32)
+    db.query(PasswordResetToken).filter(
+        PasswordResetToken.user_id == user.id,
+        PasswordResetToken.used_at.is_(None),
+    ).update({PasswordResetToken.used_at: now})
+    db.add(PasswordResetToken(
+        token_hash=token_digest(raw_token),
+        user_id=user.id,
+        expires_at=now + timedelta(minutes=30),
+    ))
+    app_url = os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/")
+    queue_email(
+        db,
+        f"password-reset:{user.id}:{int(now.timestamp() // 60)}",
+        user.email,
+        "Reset your Marketday password",
+        f"Reset your Marketday password within 30 minutes: {app_url}/reset-password.html?token={raw_token}",
+    )
+    db.commit()
+    return generic
+
+
+@app.post("/auth/password-reset/confirm", status_code=204)
+def confirm_password_reset(data: PasswordResetConfirm, db: Session = Depends(get_db)):
+    token = db.get(PasswordResetToken, token_digest(data.token))
+    expires = token.expires_at.replace(tzinfo=timezone.utc) if token and token.expires_at.tzinfo is None else (token.expires_at if token else None)
+    if not token or token.used_at or expires <= utcnow():
+        raise HTTPException(400, "This reset link is invalid or expired. Request a new one.")
+    user = db.get(User, token.user_id)
+    if not user:
+        raise HTTPException(400, "This reset link is invalid or expired. Request a new one.")
+    token.used_at = utcnow()
+    user.password_hash = hash_password(data.new_password)
+    db.query(LoginSession).filter(LoginSession.user_id == user.id).delete()
+    db.commit()
+    return Response(status_code=204)
 
 
 @app.get("/auth/me")
@@ -169,6 +234,8 @@ def public_store(slug: str, db: Session = Depends(get_db)):
     result.pop("discount_code", None)
     for item in result["products"]:
         item.pop("image_key", None)
+        for variant in item.get("variants", []):
+            variant.pop("sku", None)
     return result
 
 
@@ -272,10 +339,15 @@ def serve_local_media(key: str):
 @app.post("/stores/{slug}/products", status_code=201)
 def create_product(slug: str, data: ProductCreate, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db)
+    validate_variant_options(data.variants)
     if data.image_key and (not media.valid_key_for_store(data.image_key, store.id) or not media.object_exists(data.image_key)):
         raise HTTPException(422, "Upload a valid product image for this store first")
-    product = Product(store_id=store.id, **data.model_dump())
+    payload = data.model_dump(exclude={"variants"})
+    product = Product(store_id=store.id, **payload)
     db.add(product)
+    db.flush()
+    for variant_data in data.variants:
+        product.variants.append(ProductVariant(**variant_data.model_dump()))
     db.commit()
     db.refresh(product)
     return product_payload(product)
@@ -289,9 +361,21 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
         raise HTTPException(404, "Product not found")
     if data.image_key and (not media.valid_key_for_store(data.image_key, store.id) or not media.object_exists(data.image_key)):
         raise HTTPException(422, "Upload a valid product image for this store first")
-    for key, value in data.model_dump().items():
+    for key, value in data.model_dump(exclude={"variants"}).items():
         setattr(product, key, value)
+    if data.variants is not None:
+        validate_variant_options(data.variants)
+        existing = {variant.name.casefold(): variant for variant in product.variants}
+        for variant_data in data.variants:
+            key = variant_data.name.casefold()
+            variant = existing.get(key)
+            if variant:
+                for field, value in variant_data.model_dump().items():
+                    setattr(variant, field, value)
+            else:
+                product.variants.append(ProductVariant(**variant_data.model_dump()))
     db.commit()
+    db.refresh(product)
     return product_payload(product)
 
 
@@ -321,15 +405,41 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
                     "payment_method": "cash_on_delivery", "message": "This order was already received."}
     quantities = {}
     for line in data.items:
-        quantities[line.product_id] = quantities.get(line.product_id, 0) + line.quantity
-    products = db.scalars(select(Product).where(Product.store_id == store.id, Product.id.in_(quantities), Product.published.is_(True)).with_for_update()).all()
+        key = (line.product_id, line.variant_id)
+        quantities[key] = quantities.get(key, 0) + line.quantity
+    product_ids = {product_id for product_id, _ in quantities}
+    products = db.scalars(
+        select(Product).where(Product.store_id == store.id, Product.id.in_(product_ids), Product.published.is_(True)).with_for_update()
+    ).all()
     by_id = {product.id: product for product in products}
-    if len(by_id) != len(quantities):
+    if len(by_id) != len(product_ids):
         raise HTTPException(422, "One or more products are unavailable")
-    for product_id, quantity in quantities.items():
-        if by_id[product_id].inventory < quantity:
-            raise HTTPException(409, f"Not enough stock for {by_id[product_id].name}")
-    subtotal = sum((Decimal(by_id[pid].price) * qty for pid, qty in quantities.items()), Decimal("0.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    variant_ids = {variant_id for _, variant_id in quantities if variant_id is not None}
+    variants = db.scalars(
+        select(ProductVariant).where(ProductVariant.id.in_(variant_ids)).with_for_update()
+    ).all() if variant_ids else []
+    by_variant = {variant.id: variant for variant in variants}
+    variants_by_product = {}
+    for variant in db.scalars(select(ProductVariant).where(ProductVariant.product_id.in_(product_ids)).with_for_update()).all():
+        variants_by_product.setdefault(variant.product_id, []).append(variant)
+    line_prices = {}
+    for (product_id, variant_id), quantity in quantities.items():
+        product = by_id[product_id]
+        variant = by_variant.get(variant_id) if variant_id is not None else None
+        if variant_id is not None and (not variant or variant.product_id != product_id):
+            raise HTTPException(422, "A selected product option is unavailable")
+        if variants_by_product.get(product_id) and variant is None:
+            raise HTTPException(422, f"Choose an option for {product.name}")
+        stock = variant.inventory if variant else product.inventory
+        price = (variant.price if variant and variant.price is not None else product.price)
+        if stock < quantity:
+            label = f"{product.name} ({variant.name})" if variant else product.name
+            raise HTTPException(409, f"Not enough stock for {label}")
+        line_prices[(product_id, variant_id)] = price
+    subtotal = sum(
+        (Decimal(line_prices[key]) * quantity for key, quantity in quantities.items()),
+        Decimal("0.00"),
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     discount = Decimal("0.00")
     if data.discount_code:
         if not store.discount_code or data.discount_code.strip().upper() != store.discount_code.upper():
@@ -340,16 +450,21 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
     tax = (taxable * Decimal(store.tax_rate or 0) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     total = (taxable + tax + shipping).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone.strip(), delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="pending")
-    for product_id, quantity in quantities.items():
+    for (product_id, variant_id), quantity in quantities.items():
         product = by_id[product_id]
-        order.items.append(OrderItem(product_id=product.id, product_name=product.name, quantity=quantity, unit_price=product.price))
-        product.inventory -= quantity
+        variant = by_variant.get(variant_id) if variant_id is not None else None
+        label = f"{product.name} — {variant.name}" if variant else product.name
+        order.items.append(OrderItem(product_id=product.id, variant_id=variant.id if variant else None, product_name=label, quantity=quantity, unit_price=line_prices[(product_id, variant_id)]))
+        if variant:
+            variant.inventory -= quantity
+        else:
+            product.inventory -= quantity
     db.add(order)
     db.flush()
     db.add(Notification(store_id=store.id, order_id=order.id, kind="new_order", title=f"New order #{order.order_number}", body=f"{order.buyer_name} placed an order for {store.currency} {total:.2f}."))
     queue_email(db, f"order:{order.order_number}:customer-confirmation", order.buyer_email,
                 f"Order {order.order_number} received",
-                f"Hello {order.buyer_name},\n\nYour order from {store.name} was received. Total: {store.currency} {total:.2f}. Payment is due on delivery.\n\nOrder number: {order.order_number}")
+                f"Hello {order.buyer_name},\\n\\nYour order from {store.name} was received. Total: {store.currency} {total:.2f}. Payment is due on delivery.\\n\\nOrder number: {order.order_number}")
     owner_email = db.scalar(select(User.email).where(User.id == store.owner_id))
     queue_email(db, f"order:{order.order_number}:merchant-notification", owner_email or "",
                 f"New order {order.order_number} at {store.name}",
@@ -383,11 +498,16 @@ def update_order_status(slug: str, order_number: str, status: str, user: User = 
     if status != order.status and status not in transitions[order.status]:
         raise HTTPException(409, f"An order cannot move from {order.status} to {status}")
     if status == "cancelled" and order.status != "cancelled":
-        product_ids = [item.product_id for item in order.items if item.product_id is not None]
+        product_ids = {item.product_id for item in order.items if item.product_id is not None}
+        variant_ids = {item.variant_id for item in order.items if item.variant_id is not None}
         restock = db.scalars(select(Product).where(Product.store_id == store.id, Product.id.in_(product_ids)).with_for_update()).all() if product_ids else []
+        restock_variants = db.scalars(select(ProductVariant).where(ProductVariant.id.in_(variant_ids)).with_for_update()).all() if variant_ids else []
         by_id = {product.id: product for product in restock}
+        by_variant = {variant.id: variant for variant in restock_variants}
         for item in order.items:
-            if item.product_id in by_id:
+            if item.variant_id in by_variant:
+                by_variant[item.variant_id].inventory += item.quantity
+            elif item.variant_id is None and item.product_id in by_id:
                 by_id[item.product_id].inventory += item.quantity
     changed = status != order.status
     order.status = status
@@ -400,22 +520,53 @@ def update_order_status(slug: str, order_number: str, status: str, user: User = 
     return {"order_number": order.order_number, "status": order.status}
 
 
+def record_order_lookup_attempt(store_id: int, request: Request, db: Session) -> None:
+    remote = request.client.host if request.client else "unknown"
+    signing_key = os.getenv("MEDIA_SIGNING_KEY", "local-development-order-lookup-key").encode()
+    client_hash = hmac.new(signing_key, f"{store_id}:{remote}".encode(), hashlib.sha256).hexdigest()
+    now = utcnow()
+    window_start = now - timedelta(minutes=15)
+    day_ago = now - timedelta(days=1)
+    db.query(OrderLookupAttempt).filter(
+        OrderLookupAttempt.store_id == store_id,
+        OrderLookupAttempt.client_hash == client_hash,
+        OrderLookupAttempt.attempted_at < day_ago,
+    ).delete(synchronize_session=False)
+    attempts = db.scalar(
+        select(func.count(OrderLookupAttempt.id)).where(
+            OrderLookupAttempt.store_id == store_id,
+            OrderLookupAttempt.client_hash == client_hash,
+            OrderLookupAttempt.attempted_at >= window_start,
+        )
+    ) or 0
+    if attempts >= 10:
+        db.rollback()
+        raise HTTPException(429, "Too many order lookup attempts. Try again in 15 minutes.", headers={"Retry-After": "900"})
+    db.add(OrderLookupAttempt(store_id=store_id, client_hash=client_hash, attempted_at=now))
+    db.commit()
+
+
 @app.get("/stores/{slug}/orders/track")
 def track_customer_order(
     slug: str,
     order_number: str,
     email: str,
     phone: str,
+    request: Request,
     db: Session = Depends(get_db),
 ):
     """Return limited order progress after matching all customer-provided identifiers."""
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    record_order_lookup_attempt(store.id, request, db)
     normalized_number = order_number.strip().upper()
     order = db.scalars(
         select(Order)
         .join(Store, Order.store_id == Store.id)
         .options(joinedload(Order.items))
         .where(
-            Store.slug == slug.lower(),
+            Order.store_id == store.id,
             Order.order_number == normalized_number,
             Order.buyer_email == email.strip().lower(),
             Order.buyer_phone == phone.strip(),
@@ -433,5 +584,42 @@ def track_customer_order(
         "items": [
             {"name": item.product_name, "quantity": item.quantity}
             for item in order.items
+        ],
+    }
+
+
+@app.get("/stores/{slug}/analytics")
+def store_analytics(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db)
+    order_count = db.scalar(select(func.count(Order.id)).where(Order.store_id == store.id)) or 0
+    sales = db.scalar(
+        select(func.coalesce(func.sum(Order.total), 0)).where(
+            Order.store_id == store.id,
+            Order.status == "completed",
+        )
+    ) or 0
+    completed_count = db.scalar(
+        select(func.count(Order.id)).where(Order.store_id == store.id, Order.status == "completed")
+    ) or 0
+    top_products = db.execute(
+        select(
+            OrderItem.product_name,
+            func.sum(OrderItem.quantity).label("units"),
+            func.sum(OrderItem.quantity * OrderItem.unit_price).label("sales"),
+        )
+        .join(Order, Order.id == OrderItem.order_id)
+        .where(Order.store_id == store.id, Order.status == "completed")
+        .group_by(OrderItem.product_name)
+        .order_by(func.sum(OrderItem.quantity).desc())
+        .limit(5)
+    ).all()
+    return {
+        "currency": store.currency,
+        "order_count": int(order_count),
+        "completed_order_count": int(completed_count),
+        "gross_sales": float(sales),
+        "top_products": [
+            {"name": name, "units_sold": int(units), "sales": float(product_sales)}
+            for name, units, product_sales in top_products
         ],
     }

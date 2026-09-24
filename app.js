@@ -53,11 +53,12 @@ function render() {
   $('#product-count').textContent = products.length; $('#catalog-count').textContent = `${products.length} ${products.length === 1 ? 'product' : 'products'}`;
   renderProducts($('#overview-products'), products.slice(0, 4));
   renderProducts($('#catalog-products'), products, $('#product-search').value, true);
-  $('#sales-value').textContent = '$0.00';
+  $('#sales-value').textContent = '—';
   $('#product-currency').textContent = tenant.currency || 'USD';
   const settings = $('#settings-form');
   if (settings) for (const [key, value] of Object.entries({name:tenant.name, slug:tenant.slug, description:tenant.description, currency:tenant.currency || 'USD', shipping_fee:tenant.shipping_fee || 0, tax_rate:tenant.tax_rate || 0, discount_code:tenant.discount_code || '', discount_percent:tenant.discount_percent || 0, seo_title:tenant.seo_title || '', seo_description:tenant.seo_description || ''})) settings.elements[key].value = value;
   loadNotifications().catch(() => {});
+  loadAnalytics().catch(() => {});
   $('#design-store-name').textContent = tenant.name;
   setDesign(tenant.template || 'botanical', tenant.palette || 'sage');
 }
@@ -107,6 +108,7 @@ function setAuthMode(mode) {
   $('#auth-intro').textContent = mode === 'login' ? 'Sign in to manage your storefront.' : 'Use an email address you can access. Your password needs at least 10 characters.';
   $('#auth-submit').textContent = mode === 'login' ? 'Sign in' : 'Create account';
   $('#auth-toggle').textContent = mode === 'login' ? 'Create a merchant account' : 'I already have an account';
+  $('#forgot-password').hidden = mode !== 'login';
   $('input[name="password"]', $('#auth-form')).autocomplete = mode === 'login' ? 'current-password' : 'new-password';
 }
 async function choosePhoto(file) {
@@ -172,8 +174,8 @@ function openProduct(product = null) {
   if (pendingImagePreview) URL.revokeObjectURL(pendingImagePreview);
   pendingImage = null; pendingImagePreview = ''; imageRemoved = false; editingProductId = product?.id || null; $('#product-form').reset(); populateCategories(product?.category || 'Other');
   $('#product-dialog-title').textContent = product ? 'Edit product' : 'Add a product';
-  if (product) { for (const key of ['name','price','category','description','inventory']) $('#product-form').elements[key].value = product[key]; $('#image-preview').innerHTML = product.image_url ? `<img src="${safe(product.image_url)}" alt="Current product photo" />` : '<span>No product photo</span>'; $('#photo-remove').hidden = !product.image_url; }
-  else { $('#image-preview').innerHTML = '<span>Image preview</span>'; $('#photo-remove').hidden = true; }
+  if (product) { for (const key of ['name','price','category','description','inventory']) $('#product-form').elements[key].value = product[key]; $('#product-form').elements.variants.value = (product.variants || []).map(v => [v.name, v.sku || '', v.price ?? '', v.inventory].join(' | ')).join('\n'); $('#image-preview').innerHTML = product.image_url ? `<img src="${safe(product.image_url)}" alt="Current product photo" />` : '<span>No product photo</span>'; $('#photo-remove').hidden = !product.image_url; }
+  else { $('#product-form').elements.variants.value = ''; $('#image-preview').innerHTML = '<span>Image preview</span>'; $('#photo-remove').hidden = true; }
   $('#product-dialog').showModal();
 }
 function showCall(type) {
@@ -203,6 +205,14 @@ function stopRecording(download = true) {
   recorder.stop();
 }
 function closeCall() { if (recorder?.state === 'recording') stopRecording(); mediaStream?.getTracks().forEach(track => track.stop()); mediaStream = null; $('#local-video').srcObject = null; }
+async function loadAnalytics() {
+  if (!tenant) return;
+  const data = await api(`/stores/${encodeURIComponent(tenant.slug)}/analytics`);
+  $('#sales-value').textContent = money(data.gross_sales);
+  $('#orders-value').textContent = String(data.order_count);
+  const orderNote = $('.stat-card:nth-child(2) .stat-note');
+  if (orderNote) orderNote.textContent = `${data.completed_order_count} completed · ${data.top_products.length} products sold`;
+}
 async function loadOrders() {
   const orders = await api(`/stores/${encodeURIComponent(tenant.slug)}/orders`);
   $('#order-count').textContent = orders.length; $('#orders-value').textContent = orders.length;
@@ -247,6 +257,14 @@ $('#store-switcher').addEventListener('click', async () => {
   } catch (error) { notify(error.message); }
 });
 $('#auth-toggle').addEventListener('click', () => setAuthMode(authMode === 'login' ? 'register' : 'login'));
+$('#forgot-password').addEventListener('click', async () => {
+  const email = $('#auth-form [name="email"]').value.trim();
+  if (!email) { $('#auth-error').textContent = 'Enter your email address first.'; return; }
+  try {
+    await api('/auth/password-reset/request', { method: 'POST', body: JSON.stringify({ email }) });
+    $('#auth-error').textContent = 'If an account exists for that email, a reset link will be sent.';
+  } catch (error) { $('#auth-error').textContent = error.message; }
+});
 $('#auth-form').addEventListener('submit', async event => {
   event.preventDefault(); $('#auth-error').textContent = '';
   const form = new FormData(event.currentTarget); const body = { email: form.get('email'), password: form.get('password') };
@@ -281,7 +299,15 @@ $('#product-form').addEventListener('submit', async event => {
   try {
     const existing = editingProductId ? products.find(p => p.id === editingProductId) : null;
     const image_key = pendingImage ? await uploadProductPhoto(pendingImage) : (imageRemoved ? null : (existing?.image_key || null));
-    const body = { name: form.get('name'), price: Number(form.get('price')), category: form.get('category'), description: form.get('description'), inventory: Number(form.get('inventory') || 0), image_key, published: true };
+    const variants = form.get('variants').split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => {
+      const [name, sku = '', price = '', inventory = '0'] = line.split('|').map(value => value.trim());
+      const stock = Number(inventory);
+      if (!name || !Number.isInteger(stock) || stock < 0) throw new Error('Each option needs a name and a whole-number stock quantity.');
+      const priceOverride = price ? Number(price) : null;
+      if (price && (!Number.isFinite(priceOverride) || priceOverride <= 0)) throw new Error('Option prices must be greater than zero.');
+      return { name, sku: sku || null, price: priceOverride, inventory: stock };
+    });
+    const body = { name: form.get('name'), price: Number(form.get('price')), category: form.get('category'), description: form.get('description'), inventory: Number(form.get('inventory') || 0), image_key, published: true, variants };
     const product = await api(`/stores/${encodeURIComponent(tenant.slug)}/products${editingProductId ? `/${editingProductId}` : ''}`, { method: editingProductId ? 'PUT' : 'POST', body: JSON.stringify(body) });
     if (editingProductId) products = products.map(item => item.id === product.id ? product : item); else products.unshift(product);
     render(); $('#product-dialog').close(); notify(editingProductId ? 'Product updated.' : 'Product saved and published.'); editingProductId = null;

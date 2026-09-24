@@ -21,6 +21,8 @@ services:
           property: connectionString
       - key: ALLOWED_ORIGINS
         sync: false
+      - key: PUBLIC_APP_URL
+        sync: false
       - key: API_PUBLIC_URL
         sync: false
       - key: MEDIA_SIGNING_KEY
