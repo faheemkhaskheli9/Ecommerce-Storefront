@@ -544,7 +544,7 @@ def store_analytics(slug: str, user: User = Depends(current_user), db: Session =
             func.sum(OrderItem.quantity * OrderItem.unit_price).label("sales"),
         )
         .join(Order, Order.id == OrderItem.order_id)
-        .where(Order.store_id == store.id, Order.status != "cancelled")
+        .where(Order.store_id == store.id, Order.status == "completed")
         .group_by(OrderItem.product_name)
         .order_by(func.sum(OrderItem.quantity).desc())
         .limit(5)
