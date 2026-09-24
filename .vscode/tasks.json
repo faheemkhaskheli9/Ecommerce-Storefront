@@ -1,0 +1,34 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "migrate",
+      "type": "process",
+      "command": "${workspaceFolder}/api/.venv/Scripts/python.exe",
+      "args": ["-m", "alembic", "upgrade", "head"],
+      "options": { "cwd": "${workspaceFolder}/api" }
+    },
+    {
+      "label": "build-frontend",
+      "type": "process",
+      "command": "python",
+      "args": ["scripts/build_frontend.py"],
+      "options": { "env": { "MARKETDAY_API_URL": "http://127.0.0.1:8001" } }
+    },
+    {
+      "label": "serve",
+      "type": "process",
+      "command": "python",
+      "args": ["-u", "-m", "http.server", "5500", "--bind", "127.0.0.1", "--directory", "dist"],
+      "dependsOn": "build-frontend",
+      "isBackground": true,
+      "problemMatcher": {
+        "pattern": { "regexp": "^$" },
+        "background": {
+          "beginsPattern": "Serving HTTP",
+          "endsPattern": "Serving HTTP"
+        }
+      }
+    }
+  ]
+}
