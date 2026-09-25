@@ -27,6 +27,8 @@ services:
         sync: false
       - key: MEDIA_SIGNING_KEY
         generateValue: true
+      - key: ENVIRONMENT
+        value: production
       - key: R2_ACCOUNT_ID
         sync: false
       - key: R2_ACCESS_KEY_ID

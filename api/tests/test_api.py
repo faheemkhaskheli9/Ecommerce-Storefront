@@ -1,4 +1,6 @@
 import media
+import json
+import main as api_main
 from models import EmailOutbox
 from sqlalchemy import select
 from conftest import merchant, product, store
@@ -243,6 +245,10 @@ def test_merchant_analytics_are_tenant_scoped_and_include_order_totals(client):
     assert analytics.json()["order_count"] == 2
     assert analytics.json()["gross_sales"] == 40
     assert analytics.json()["top_products"][0]["units_sold"] == 2
+    assert client.get(f"/stores/{shop['slug']}/analytics", headers=owner,
+                      params={"start_date":"2099-01-01","end_date":"2099-01-02"}).json()["order_count"] == 0
+    assert client.get(f"/stores/{shop['slug']}/analytics", headers=owner,
+                      params={"start_date":"2099-01-02","end_date":"2099-01-01"}).status_code == 422
     assert client.get(f"/stores/{shop['slug']}/analytics", headers=other).status_code == 404
 
 
@@ -256,6 +262,88 @@ def test_customer_order_lookup_is_rate_limited(client):
     limited = client.get(path, params={"order_number":"MISSING1","email":"buyer@example.com","phone":"555"})
     assert limited.status_code == 429
     assert limited.headers["retry-after"] == "900"
+
+
+def test_private_order_conversation_and_call_signaling_are_tenant_scoped(client):
+    owner = merchant(client)
+    stranger = merchant(client, "stranger@example.com")
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    buyer = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "555-0100",
+             "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    order = client.post(f"/stores/{shop['slug']}/orders", json=buyer).json()
+    started = client.post(f"/stores/{shop['slug']}/conversations", json={
+        "order_number": order["order_number"], "email": buyer["buyer_email"], "phone": buyer["buyer_phone"],
+        "message": "Can you share the delivery estimate?",
+    })
+    assert started.status_code == 201, started.text
+    data = started.json()
+    customer_headers = {"X-Conversation-Token": data["access_token"]}
+    path = f"/stores/{shop['slug']}/conversations/{data['conversation_id']}"
+    assert client.get(f"{path}/messages", headers=customer_headers).json()[0]["sender"] == "customer"
+    assert client.get(f"/stores/{shop['slug']}/conversations", headers=owner).json()[0]["id"] == data["conversation_id"]
+    assert client.get(f"{path}/messages", headers=stranger).status_code == 404
+    reply = client.post(f"{path}/messages", headers=owner, json={"body": "We can deliver tomorrow."})
+    assert reply.status_code == 201 and reply.json()["sender"] == "merchant"
+    assert client.get(f"{path}/messages", headers=customer_headers).json()[-1]["body"] == "We can deliver tomorrow."
+    call_id = "12345678-1234-4234-9234-123456789012"
+    offer = {"type": "offer", "media": "audio", "description": {"type": "offer", "sdp": "v=0"}}
+    sent = client.post(f"{path}/calls/{call_id}/signals", headers=owner, json=offer)
+    assert sent.status_code == 201
+    incoming = client.get(f"{path}/calls", headers=customer_headers).json()
+    assert incoming[0]["call_id"] == call_id and incoming[0]["media"] == "audio"
+    assert client.post(f"{path}/calls/{call_id}/signals", headers=customer_headers,
+                       json={"type": "answer", "description": {"type": "answer", "sdp": "v=0"}}).status_code == 201
+
+
+def test_csv_import_export_and_security_headers(client):
+    owner = merchant(client)
+    stranger = merchant(client, "other@example.com")
+    shop = store(client, owner)
+    path = f"/stores/{shop['slug']}"
+    csv_body = "name,description,category,price,inventory,published\nLinen Tote,Everyday bag,Accessories,29.50,7,true\n"
+    imported = client.post(f"{path}/products/import.csv", headers={**owner, "Content-Type": "text/csv"}, content=csv_body)
+    assert imported.status_code == 201 and imported.json()["imported"] == 1
+    products = client.get(f"{path}/exports/products.csv", headers=owner)
+    assert products.status_code == 200 and "Linen Tote" in products.text
+    assert client.get(f"{path}/exports/products.csv", headers=stranger).status_code == 404
+    assert "x-content-type-options" in products.headers
+    assert client.post(f"{path}/products/import.csv", headers={**owner, "Content-Type": "text/csv"},
+                       content="name,price,inventory\n=HYPERLINK(\"https://bad\"),10,1\n").status_code == 201
+    exported = client.get(f"{path}/exports/products.csv", headers=owner).text
+    assert "'=HYPERLINK" in exported
+    item = client.get(f"{path}/products", headers=owner).json()[0]
+    order = client.post(f"{path}/orders", json={"buyer_name":"Buyer Name","buyer_email":"buyer@example.com",
+                              "buyer_phone":"555-0100","delivery_address":"9 Main Street",
+                              "items":[{"product_id":item["id"],"quantity":1}]}).json()
+    order_export = client.get(f"{path}/exports/orders.csv", headers=owner)
+    assert order_export.status_code == 200 and order["order_number"] in order_export.text
+    assert client.get(f"{path}/exports/orders.csv", headers=stranger).status_code == 404
+    assert client.get("/sitemap.xml").headers["content-type"].startswith("application/xml")
+
+
+def test_custom_domain_claim_stays_unroutable_until_verified(client, monkeypatch):
+    owner = merchant(client)
+    stranger = merchant(client, "other@example.com")
+    shop = store(client, owner)
+    result = client.post(f"/stores/{shop['slug']}/domain", headers=owner, json={"domain": "shop.example.com"})
+    assert result.status_code == 200
+    assert client.get("/domains/resolve", params={"host": "shop.example.com"}).status_code == 404
+    assert client.post(f"/stores/{shop['slug']}/domain/verify", headers=stranger).status_code == 404
+    assert client.post(f"/stores/{shop['slug']}/domain", headers=owner, json={"domain": "localhost"}).status_code == 422
+    monkeypatch.setattr(api_main, "SessionLocal", client.test_session_factory)
+    denied = client.options("/stores", headers={"Origin": "https://shop.example.com", "Access-Control-Request-Method": "GET"})
+    assert "access-control-allow-origin" not in denied.headers
+    class FakeDNSResponse:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def read(self, _limit): return json.dumps({"Answer": [{"type": 16, "data": f'"{result.json()["verification_token"]}"'}]}).encode()
+    monkeypatch.setattr(api_main.urllib.request, "urlopen", lambda *_args, **_kwargs: FakeDNSResponse())
+    verified = client.post(f"/stores/{shop['slug']}/domain/verify", headers=owner)
+    assert verified.status_code == 200 and verified.json()["verified"] is True, verified.text
+    assert client.get("/domains/resolve", params={"host": "shop.example.com:443"}).json()["slug"] == shop["slug"]
+    allowed = client.options("/stores", headers={"Origin": "https://shop.example.com", "Access-Control-Request-Method": "GET"})
+    assert allowed.headers["access-control-allow-origin"] == "https://shop.example.com"
 
 
 def test_product_variants_control_checkout_price_stock_and_cancellation(client):

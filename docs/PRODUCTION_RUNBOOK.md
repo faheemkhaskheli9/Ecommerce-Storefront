@@ -1,0 +1,41 @@
+# Production deployment and recovery runbook
+
+## Before the first production release
+
+1. Create a Render Blueprint from `render.yaml` and review the PostgreSQL plan, service names, and expected monthly cost in Render before confirming.
+2. Set `ENVIRONMENT=production`, `ALLOWED_ORIGINS` to exact HTTPS origins (Cloudflare Pages and any verified storefront domains), `PUBLIC_APP_URL` to the storefront origin, and `API_PUBLIC_URL` to the API origin. Render generates `MEDIA_SIGNING_KEY`; do not replace it with a checked-in value.
+3. Configure R2 credentials and public image origin if product uploads should be durable. Configure SMTP credentials for order emails. Keep all provider credentials in Render secrets.
+4. Create the Cloudflare Pages project with build command `python3 scripts/build_frontend.py`, output directory `dist`, and `MARKETDAY_API_URL` set to the HTTPS Render API origin.
+5. Set Cloudflare DNS to the Pages project. Use no cache or a bypass rule for API, authenticated, checkout, and real-time routes. Cache static assets and public images only.
+6. Set the Pages/custom domain origin in Render `ALLOWED_ORIGINS`, redeploy the API, and run the release smoke test:
+
+   ```bash
+   API_BASE_URL=https://<api-host> FRONTEND_URL=https://<pages-host> python scripts/smoke_test.py
+   ```
+
+7. Exercise merchant sign-in, product CRUD/photo upload, CSV import/export, customer order placement/tracking, order status email, customer messaging, and an accepted audio/video call using a test account. Check that a recording requires both participants' consent and downloads only to the recording merchant's device.
+
+## Release and migration checks
+
+- Changes go through a pull request. CI runs Python tests and lint, JavaScript syntax checks, a frontend build, a clean Alembic upgrade, and `pip-audit` against the lockfile.
+- The Render web service runs Alembic migrations as a pre-deploy command. Take/confirm a database backup before a release that changes schema or stored data.
+- Check the deployment health endpoint and Render logs after rollout. The health endpoint checks database connectivity; it does not replace alerting or uptime monitoring.
+- For a failed release, stop further deploys, inspect the failing check/log, and deploy the last known-good commit. Do not downgrade a production database automatically. Restore from a verified backup only after assessing writes made since the release.
+
+## Recovery and operations
+
+- Confirm database backup availability and perform a restore rehearsal before relying on the service for live orders.
+- Keep an operator contact and incident notes outside this repository. Rotate SMTP, R2, and signing credentials in Render after suspected exposure; redeploy services that use the changed secret.
+- Check `/health`, email-worker logs, failed outbox rows, storage usage, and order completion status during routine operations.
+- Configure Render/Cloudflare uptime alerts and error reporting in their dashboards; this repository does not provision external alerting accounts.
+- Do not serve application secrets in frontend configuration. `config.js` contains only the public API origin.
+
+## Custom domains and sitemap
+
+Merchants claim a domain in Store settings and publish a TXT record at `_marketday-challenge.<domain>`. After verification, configure that domain in Cloudflare Pages and include its HTTPS origin in Render `ALLOWED_ORIGINS`. The root of a verified domain routes to its store page. The Pages build proxies `/sitemap.xml` to the API, which lists published store URLs.
+
+## Known operational constraints
+
+- WebRTC has STUN configured, but this deployment does not provision TURN. Calls may fail for users on restrictive networks; configure a production TURN service before relying on calls for support.
+- Calls and messages need both parties online for live updates. Calls use polling, not a managed media SFU.
+- No payment provider, AdSense, automatic DNS changes, or automated database restore is provisioned by this runbook.

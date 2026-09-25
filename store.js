@@ -1,10 +1,18 @@
 const $ = selector => document.querySelector(selector);
 const API = window.API_BASE_URL || 'http://127.0.0.1:8000';
-const slug = new URLSearchParams(location.search).get('slug');
+let slug = new URLSearchParams(location.search).get('slug');
 let store = null;
 let products = [];
 let cart = [];
 let toastTimer;
+let lastOrder = null;
+let customerConversation = null;
+let customerCallPeer = null;
+let customerCallStream = null;
+let customerCallTimer = null;
+let customerCallId = null;
+let customerCallCursor = 0;
+let handledIncomingCall = '';
 const money = value => new Intl.NumberFormat(undefined, { style: 'currency', currency: store?.currency || 'USD', maximumFractionDigits: 2 }).format(Number(value || 0));
 const cartKey = () => `marketday:cart:${slug}`;
 const orderKey = () => `marketday:order-key:${slug}`;
@@ -18,9 +26,12 @@ function nextOrderKey() {
 }
 function safe(value) { const span = document.createElement('span'); span.textContent = value ?? ''; return span.innerHTML; }
 function notify(message) { const toast = $('#toast'); toast.textContent = message; toast.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2500); }
-async function request(path, options) {
+async function request(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (options.body && !(options.body instanceof FormData)) headers.set('Content-Type', 'application/json');
+  if (customerConversation?.token) headers.set('X-Conversation-Token', customerConversation.token);
   let response;
-  try { response = await fetch(`${API}${path}`, options); } catch { throw new Error('Could not reach this shop. Please try again later.'); }
+  try { response = await fetch(`${API}${path}`, {...options, headers}); } catch { throw new Error('Could not reach this shop. Please try again later.'); }
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(body.detail || 'Could not complete your request.');
   return body;
@@ -52,6 +63,12 @@ function renderCart() {
   $('#checkout-form button[type="submit"]').disabled = !lines.length;
 }
 async function loadStore() {
+  if (!slug) {
+    const mapped = await request(`/domains/resolve?host=${encodeURIComponent(location.hostname)}`);
+    slug = mapped.slug;
+  }
+  try { customerConversation = JSON.parse(sessionStorage.getItem(conversationStorageKey()) || 'null'); } catch { customerConversation = null; }
+  $('#customer-chat-open').hidden = !customerConversation;
   if (!slug || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) throw new Error('This store link is not valid.');
   store = await request(`/stores/${encodeURIComponent(slug)}`);
   document.body.dataset.palette = store.palette || 'sage';
@@ -66,6 +83,35 @@ async function loadStore() {
   cart = JSON.parse(localStorage.getItem(cartKey()) || '[]').filter(line => products.some(p => p.id === line.product_id));
   saveCart(); renderProducts();
 }
+
+function conversationStorageKey() { return `marketday:conversation:${slug}`; }
+async function loadCustomerMessages() {
+  if (!customerConversation) return;
+  const rows = await request(`/stores/${encodeURIComponent(slug)}/conversations/${customerConversation.id}/messages`);
+  $('#customer-chat-log').innerHTML = rows.map(row => `<div class="bubble ${row.sender === 'customer' ? 'customer' : 'seller'}">${safe(row.body)}</div><small class="message-time">${new Date(row.created_at).toLocaleString()}</small>`).join('');
+  $('#customer-chat-log').scrollTop = $('#customer-chat-log').scrollHeight;
+}
+$('#contact-shop').addEventListener('click', async () => {
+  if (customerConversation) { $('#confirmation-dialog').close(); $('#customer-chat-dialog').showModal(); await loadCustomerMessages(); return; }
+  if (!lastOrder) return notify('Place an order first to start a private conversation.');
+  if (!lastOrder.buyer_phone || lastOrder.buyer_phone.trim().length < 3) return notify('A phone number is required to securely verify your order.');
+  const initialMessage = prompt('What would you like to ask the shop?');
+  if (!initialMessage?.trim()) return;
+  try {
+    const result = await request(`/stores/${encodeURIComponent(slug)}/conversations`, {method:'POST', body:JSON.stringify({order_number:lastOrder.order_number,email:lastOrder.buyer_email,phone:lastOrder.buyer_phone,message:initialMessage.trim()})});
+    customerConversation = {id:result.conversation_id, token:result.access_token};
+    sessionStorage.setItem(conversationStorageKey(), JSON.stringify(customerConversation));
+    $('#confirmation-dialog').close(); $('#customer-chat-dialog').showModal(); await loadCustomerMessages();
+  } catch(error) { notify(error.message); }
+});
+$('#customer-chat-open').addEventListener('click', async () => { if (!customerConversation) return; $('#customer-chat-dialog').showModal(); await loadCustomerMessages(); });
+$('#customer-chat-close').addEventListener('click', () => $('#customer-chat-dialog').close());
+$('#customer-chat-form').addEventListener('submit', async event => {
+  event.preventDefault(); const input = $('#customer-chat-input'); const body = input.value.trim(); if (!body || !customerConversation) return;
+  try { await request(`/stores/${encodeURIComponent(slug)}/conversations/${customerConversation.id}/messages`, {method:'POST', body:JSON.stringify({body})}); input.value=''; await loadCustomerMessages(); }
+  catch(error) { notify(error.message); }
+});
+$('#customer-chat-dialog').addEventListener('close', () => {});
 $('#shop-products').addEventListener('click', event => {
   const button = event.target.closest('[data-add]'); if (!button) return;
   const id = Number(button.dataset.add); const product = products.find(p => p.id === id); if (!product) return;
@@ -90,6 +136,7 @@ $('#checkout-form').addEventListener('submit', async event => {
   const button = $('#checkout-form button[type="submit"]'); button.disabled = true;
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+    lastOrder = {...payload, order_number:result.order_number};
     cart = []; sessionStorage.removeItem(orderKey()); saveCart(); $('#checkout-dialog').close(); $('#confirmation-message').textContent = `Order ${result.order_number} was placed for ${money(result.total)}. Pay cash when your order is delivered.`; $('#confirmation-dialog').showModal();
     request(`/stores/${encodeURIComponent(slug)}`).then(updated => { store = updated; products = store.products || []; renderProducts($('#shop-search').value); }).catch(() => {});
   } catch (error) { $('#checkout-error').textContent = error.message; } finally { button.disabled = false; }
@@ -118,5 +165,66 @@ $('#tracking-form').addEventListener('submit', async event => {
     button.disabled = false;
   }
 });
+
+function customerCallSignal(payload) {
+  return request(`/stores/${encodeURIComponent(slug)}/conversations/${customerConversation.id}/calls/${customerCallId}/signals`, {method:'POST', body:JSON.stringify(payload)});
+}
+async function joinCustomerCall(type, incoming = null) {
+  if (!customerConversation) return notify('Start a private order conversation before calling.');
+  if (customerCallPeer) return;
+  customerCallId = incoming?.call_id || (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  try {
+    customerCallStream = await navigator.mediaDevices.getUserMedia({audio:true, video:type === 'video'});
+    const localVideo=$('#customer-local-video');
+    if(type==='video'){localVideo.srcObject=customerCallStream;localVideo.style.display='block';}
+    customerCallPeer = new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+    customerCallStream.getTracks().forEach(track => customerCallPeer.addTrack(track, customerCallStream));
+    customerCallPeer.ontrack = event => { const video=$('#customer-remote-video'); video.srcObject=event.streams[0]; video.style.display='block'; };
+    customerCallPeer.onicecandidate = event => { if(event.candidate) customerCallSignal({type:'ice',candidate:event.candidate.toJSON()}).catch(()=>{}); };
+    if (incoming) {
+      await customerCallPeer.setRemoteDescription(incoming.description);
+      const answer = await customerCallPeer.createAnswer(); await customerCallPeer.setLocalDescription(answer);
+      await customerCallSignal({type:'answer',description:customerCallPeer.localDescription.toJSON()});
+    } else {
+      const offer=await customerCallPeer.createOffer(); await customerCallPeer.setLocalDescription(offer);
+      await customerCallSignal({type:'offer',description:customerCallPeer.localDescription.toJSON(),media:type});
+      notify('Calling the shop. Keep this page open while it connects.');
+    }
+    customerCallCursor=0;
+    customerCallTimer=setInterval(async()=>{
+      if(!customerCallPeer)return;
+      try {
+        const rows=await request(`/stores/${encodeURIComponent(slug)}/conversations/${customerConversation.id}/calls/${customerCallId}/signals?after_id=${customerCallCursor}`);
+        for(const row of rows){customerCallCursor=Math.max(customerCallCursor,row.id);const p=row.payload;
+          if(p.type==='answer'&&customerCallPeer.signalingState==='have-local-offer')await customerCallPeer.setRemoteDescription(p.description);
+          if(p.type==='ice'&&p.candidate)await customerCallPeer.addIceCandidate(p.candidate);
+          if(p.type==='recording_request'){const agreed=confirm('The shop owner requests permission to record their local camera and microphone. Allow recording?');await customerCallSignal({type:agreed?'recording_accept':'recording_decline'});}
+          if(p.type==='recording_started')$('#customer-chat-status').textContent='The shop owner is recording their local camera and microphone with your consent.';
+          if(p.type==='recording_stopped')$('#customer-chat-status').textContent='The shop owner stopped recording.';
+          if(p.type==='bye')endCustomerCall(false);
+        }
+      }catch{}
+    },1500);
+  } catch(error) { endCustomerCall(false); notify(error.name==='NotAllowedError'?'Allow microphone or camera access to call.':error.message||'Could not start the call.'); }
+}
+function endCustomerCall(notifyPeer = true) {
+  if(notifyPeer&&customerCallPeer&&customerCallId)customerCallSignal({type:'bye'}).catch(()=>{});
+  clearInterval(customerCallTimer); customerCallTimer=null; customerCallPeer?.close(); customerCallPeer=null;
+  customerCallStream?.getTracks().forEach(track=>track.stop()); customerCallStream=null;
+  const video=$('#customer-remote-video'); video.srcObject=null; video.style.display='none';
+  const local=$('#customer-local-video'); local.srcObject=null; local.style.display='none';
+}
+async function pollIncomingCustomerCall() {
+  if(!customerConversation||!$('#customer-chat-dialog').open)return;
+  try {
+    const calls=await request(`/stores/${encodeURIComponent(slug)}/conversations/${customerConversation.id}/calls`);
+    const call=calls.find(item=>item.call_id!==handledIncomingCall);
+    if(call){handledIncomingCall=call.call_id;$('#customer-incoming-call').textContent=`The shop is calling you for an ${call.media} call.`;const button=$('#customer-answer-call');button.hidden=false;button.onclick=()=>{button.hidden=true;joinCustomerCall(call.media,call).catch(()=>{});};}
+  }catch{}
+}
+$('#customer-call-audio').addEventListener('click',()=>joinCustomerCall('audio').catch(()=>{}));
+$('#customer-call-video').addEventListener('click',()=>joinCustomerCall('video').catch(()=>{}));
+$('#customer-chat-dialog').addEventListener('close',()=>endCustomerCall());
+setInterval(pollIncomingCustomerCall,2500);
 
 loadStore().catch(error => { document.title = 'Store unavailable · Marketday'; $('#shop-name').textContent = 'Shop unavailable'; $('#shop-description').textContent = error.message; $('#shop-products').innerHTML = `<div class="shop-error"><b>We could not open this shop.</b>${safe(error.message)}</div>`; });

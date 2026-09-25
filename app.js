@@ -18,6 +18,15 @@ let toastTimer;
 let authMode = 'login';
 let editingProductId = null;
 let notifications = [];
+let conversations = [];
+let activeConversationId = null;
+let callPeer = null;
+let callId = null;
+let callSignalCursor = 0;
+let remoteRecordingConsent = false;
+let recordingConsentPending = false;
+let callSignalTimer = null;
+const handledCalls = new Set();
 const money = value => new Intl.NumberFormat(undefined, { style: 'currency', currency: tenant?.currency || 'USD', maximumFractionDigits: 2 }).format(Number(value || 0));
 
 function notify(message) {
@@ -77,6 +86,7 @@ function showView(name) {
   $('#crumb-title').textContent = labels[name] || name;
   closeSidebar();
   if (name === 'orders') loadOrders().catch(error => showOrdersError(error.message));
+  if (name === 'messages') loadConversations().catch(error => notify(error.message));
 }
 function closeSidebar() { document.body.classList.remove('sidebar-open'); $('#menu-toggle').setAttribute('aria-expanded', 'false'); }
 async function reloadStores() {
@@ -86,6 +96,7 @@ async function reloadStores() {
   tenant = stores.find(store => store.slug === preferred) || stores[0];
   sessionStorage.setItem('marketday:active-store', tenant.slug);
   await loadProducts(); render();
+  $('#settings-form').elements.custom_domain.value = tenant.custom_domain || '';
 }
 async function loadProducts() {
   products = await api(`/stores/${encodeURIComponent(tenant.slug)}/products`);
@@ -179,10 +190,24 @@ function openProduct(product = null) {
   $('#product-dialog').showModal();
 }
 function showCall(type) {
-  const dialog = $('#call-dialog'); $('#call-title').textContent = type === 'video' ? 'Video call preview' : 'Audio call preview';
+  if (!activeConversationId) return notify('Select a customer conversation before starting a call.');
+  callId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  remoteRecordingConsent = false; recordingConsentPending = false; $('#record-consent').checked = false;
+  const dialog = $('#call-dialog'); $('#call-title').textContent = type === 'video' ? 'Video call' : 'Audio call';
   $('#local-video').classList.remove('show'); $('#call-placeholder').style.display = 'grid'; $('#call-status').textContent = 'Ready to connect · tap to join';
   $('#recording-note').textContent = ''; $('#record-call').disabled = true; $('#record-call').classList.remove('recording'); $('#record-call span').textContent = 'Start recording';
-  dialog.dataset.type = type; dialog.showModal();
+  dialog.dataset.type = type; dialog.dataset.role = 'offer'; dialog._incomingOffer = null; dialog.showModal();
+}
+function answerIncomingCall(call) {
+  if (handledCalls.has(call.call_id) || !activeConversationId) return;
+  handledCalls.add(call.call_id);
+  callId = call.call_id;
+  const dialog = $('#call-dialog'); dialog.dataset.type = call.media || 'video'; dialog.dataset.role = 'answer';
+  dialog._incomingOffer = call.description;
+  $('#call-title').textContent = call.media === 'audio' ? 'Incoming audio call' : 'Incoming video call';
+  $('#call-status').textContent = 'Customer is calling. Tap the stage to answer.';
+  $('#record-call').disabled = true; $('#recording-note').textContent = '';
+  dialog.showModal();
 }
 async function joinCall() {
   if (mediaStream) return;
@@ -191,32 +216,118 @@ async function joinCall() {
     mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: videoCall ? { facingMode: 'user' } : false });
     $('#local-video').srcObject = mediaStream;
     if (videoCall) $('#local-video').classList.add('show');
-    $('#call-placeholder').style.display = 'none'; $('#call-status').textContent = 'Local preview only — no other caller is connected';
+    $('#call-placeholder').style.display = 'none'; $('#call-status').textContent = 'Connecting to customer…';
+    if (!activeConversationId || !callId) throw new Error('Select a customer conversation before calling.');
+    callPeer = new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+    mediaStream.getTracks().forEach(track => callPeer.addTrack(track, mediaStream));
+    callPeer.ontrack = event => { const remote = $('#remote-video'); remote.srcObject = event.streams[0]; remote.hidden = false; remote.classList.add('show'); $('#call-status').textContent = 'Connected'; };
+    callPeer.onicecandidate = event => { if (event.candidate) sendCallSignal({type:'ice', candidate:event.candidate.toJSON()}).catch(() => {}); };
+    if ($('#call-dialog').dataset.role === 'answer') {
+      await callPeer.setRemoteDescription($('#call-dialog')._incomingOffer);
+      const answer = await callPeer.createAnswer(); await callPeer.setLocalDescription(answer);
+      await sendCallSignal({type:'answer', description:callPeer.localDescription.toJSON()});
+    } else {
+      const offer = await callPeer.createOffer(); await callPeer.setLocalDescription(offer);
+      await sendCallSignal({type:'offer', description:callPeer.localDescription.toJSON(), media:$('#call-dialog').dataset.type});
+    }
+    startCallSignalPolling();
     $('#record-call').disabled = false;
-  } catch (error) { $('#call-status').textContent = error.name === 'NotAllowedError' ? 'Permission was not granted' : 'Could not start device'; notify(error.name === 'NotAllowedError' ? 'Allow camera or microphone access to join.' : 'This browser could not start the requested device.'); }
+  } catch (error) { $('#call-status').textContent = error.name === 'NotAllowedError' ? 'Permission was not granted' : 'Could not connect'; notify(error.name === 'NotAllowedError' ? 'Allow camera or microphone access to join.' : error.message || 'Could not connect the call.'); }
+}
+function sendCallSignal(payload) { return api(`/stores/${encodeURIComponent(tenant.slug)}/conversations/${activeConversationId}/calls/${callId}/signals`, {method:'POST', body:JSON.stringify(payload)}); }
+function startCallSignalPolling() {
+  clearInterval(callSignalTimer); callSignalCursor = 0;
+  callSignalTimer = setInterval(async () => {
+    if (!callPeer || !callId) return;
+    try {
+      const signals = await api(`/stores/${encodeURIComponent(tenant.slug)}/conversations/${activeConversationId}/calls/${callId}/signals?after_id=${callSignalCursor}`);
+      for (const signal of signals) {
+        callSignalCursor = Math.max(callSignalCursor, signal.id);
+        const payload = signal.payload;
+        if (payload.type === 'answer' && callPeer.signalingState === 'have-local-offer') await callPeer.setRemoteDescription(payload.description);
+        if (payload.type === 'ice' && payload.candidate) await callPeer.addIceCandidate(payload.candidate);
+        if (payload.type === 'recording_request') {
+          const agreed = confirm('The other participant requests permission to record their local camera and microphone. Allow recording?');
+          await sendCallSignal({type:agreed?'recording_accept':'recording_decline'});
+        }
+        if (payload.type === 'recording_accept') { remoteRecordingConsent = true; recordingConsentPending = false; $('#recording-note').textContent = 'The other participant agreed. Confirm your local consent, then start recording.'; }
+        if (payload.type === 'recording_decline') { remoteRecordingConsent = false; recordingConsentPending = false; $('#recording-note').textContent = 'The other participant declined recording.'; }
+        if (payload.type === 'recording_started') $('#recording-note').textContent = 'The other participant is recording their local camera and microphone.';
+        if (payload.type === 'recording_stopped') $('#recording-note').textContent = 'The other participant stopped recording.';
+        if (payload.type === 'bye') { closeCall(); $('#call-status').textContent = 'The customer ended the call.'; }
+      }
+    } catch { $('#call-status').textContent = 'Connection interrupted. Retrying…'; }
+  }, 1500);
 }
 function stopRecording(download = true) {
   if (!recorder || recorder.state === 'inactive') return;
+  if (callId && callPeer) sendCallSignal({type:'recording_stopped'}).catch(() => {});
   recorder.onstop = () => {
     const blob = new Blob(recordingChunks, { type: recorder.mimeType || 'video/webm' });
-    if (download && blob.size) { const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = `marketday-call-${Date.now()}.webm`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); $('#recording-note').textContent = 'Saved on this device. Get consent from every participant before recording.'; }
+    if (download && blob.size) { const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = `marketday-call-${Date.now()}.webm`; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); $('#recording-note').textContent = 'Saved on this device. Only your local camera and microphone are included.'; }
     recordingChunks = []; $('#record-call').classList.remove('recording'); $('#record-call span').textContent = 'Start recording';
   };
   recorder.stop();
 }
-function closeCall() { if (recorder?.state === 'recording') stopRecording(); mediaStream?.getTracks().forEach(track => track.stop()); mediaStream = null; $('#local-video').srcObject = null; }
+function closeCall() { if (recorder?.state === 'recording') stopRecording(); if (callId && callPeer) sendCallSignal({type:'bye'}).catch(() => {}); clearInterval(callSignalTimer); callSignalTimer = null; callPeer?.close(); callPeer = null; mediaStream?.getTracks().forEach(track => track.stop()); mediaStream = null; $('#local-video').srcObject = null; $('#remote-video').srcObject = null; $('#remote-video').hidden = true; $('#remote-video').classList.remove('show'); }
 async function loadAnalytics() {
   if (!tenant) return;
-  const data = await api(`/stores/${encodeURIComponent(tenant.slug)}/analytics`);
+  const params = new URLSearchParams();
+  if ($('#analytics-start').value) params.set('start_date', $('#analytics-start').value);
+  if ($('#analytics-end').value) params.set('end_date', $('#analytics-end').value);
+  const data = await api(`/stores/${encodeURIComponent(tenant.slug)}/analytics${params.size ? `?${params}` : ''}`);
   $('#sales-value').textContent = money(data.gross_sales);
   $('#orders-value').textContent = String(data.order_count);
   const orderNote = $('.stat-card:nth-child(2) .stat-note');
   if (orderNote) orderNote.textContent = `${data.completed_order_count} completed · ${data.top_products.length} products sold`;
+  const daily = data.daily_sales.length ? data.daily_sales.map(row => `<div class="notification-item"><b>${safe(row.date)}</b><span>${money(row.sales)}</span></div>`).join('') : '<p class="field-hint">No completed sales in this date range.</p>';
+  const top = data.top_products.length ? data.top_products.map(row => `<div class="notification-item"><b>${safe(row.name)}</b><span>${row.units_sold} sold · ${money(row.sales)}</span></div>`).join('') : '<p class="field-hint">No best-selling products in this date range.</p>';
+  $('#analytics-breakdown').innerHTML = `<div class="form-row"><div><h3>Daily completed sales</h3>${daily}</div><div><h3>Top products</h3>${top}</div></div>`;
 }
 async function loadOrders() {
   const orders = await api(`/stores/${encodeURIComponent(tenant.slug)}/orders`);
   $('#order-count').textContent = orders.length; $('#orders-value').textContent = orders.length;
   $('#orders-list').innerHTML = orders.length ? orders.map(order => `<article class="order-row"><div><b>#${safe(order.order_number)} · ${safe(order.buyer_name)}</b><small>${safe(order.buyer_email)} · ${new Date(order.created_at).toLocaleString()}</small><small>${order.items.map(i => `${safe(i.name)} × ${i.quantity}`).join(', ')}</small></div><strong>${money(order.total)}</strong><select data-order-number="${safe(order.order_number)}"><option value="pending" ${order.status === 'pending' ? 'selected' : ''}>Pending</option>${['confirmed','packed','shipped','completed','cancelled'].map(s => `<option value="${s}" ${order.status === s ? 'selected' : ''}>${s[0].toUpperCase()+s.slice(1)}</option>`).join('')}</select></article>`).join('') : '<div class="empty-products"><b>No orders yet.</b>Orders customers place in your storefront appear here.</div>';
+}
+async function loadConversations() {
+  if (!tenant) return;
+  conversations = await api(`/stores/${encodeURIComponent(tenant.slug)}/conversations`);
+  const unreadTotal = conversations.reduce((sum, item) => sum + Number(item.unread_count || 0), 0);
+  $('#unread-messages').textContent = unreadTotal ? String(unreadTotal) : '';
+  $('#conversation-list').innerHTML = conversations.length ? conversations.map(row => `<button type="button" class="conversation ${row.id === activeConversationId ? 'active' : ''}" data-conversation-id="${row.id}"><span class="conversation-avatar apricot">${safe(row.customer_name.slice(0,2).toUpperCase())}</span><span><b>${safe(row.customer_name)}</b><small>${safe(row.last_message || `Order ${row.order_id}`)}</small></span>${row.unread_count ? `<em>${row.unread_count}</em>` : ''}</button>`).join('') : '<div class="empty-convo-hint">No customer conversations yet. Customers can contact you after placing an order.</div>';
+  if (activeConversationId && conversations.some(row => row.id === activeConversationId)) await loadConversationMessages();
+  else if (conversations.length) await selectConversation(conversations[0].id);
+  if (activeConversationId) {
+    const incoming = await api(`/stores/${encodeURIComponent(tenant.slug)}/conversations/${activeConversationId}/calls`);
+    const call = incoming.find(item => !handledCalls.has(item.call_id));
+    if (call && confirm(`Incoming ${call.media} call from your customer. Answer now?`)) answerIncomingCall(call);
+  }
+}
+async function selectConversation(id) {
+  activeConversationId = Number(id);
+  const row = conversations.find(item => item.id === activeConversationId);
+  if (!row) return;
+  $('#chat-customer').textContent = row.customer_name;
+  $('#chat-context').textContent = `${row.customer_email} · Order #${row.order_id}`;
+  $('#chat-avatar').textContent = row.customer_name.slice(0,2).toUpperCase();
+  $('#message-input').disabled = false; $('#send-message').disabled = false;
+  $('#chat-video').disabled = false; $('#chat-audio').disabled = false;
+  $('#conversation-list').querySelectorAll('[data-conversation-id]').forEach(el => el.classList.toggle('active', Number(el.dataset.conversationId) === activeConversationId));
+  await loadConversationMessages();
+}
+async function loadConversationMessages() {
+  if (!activeConversationId || !tenant) return;
+  const rows = await api(`/stores/${encodeURIComponent(tenant.slug)}/conversations/${activeConversationId}/messages`);
+  $('#chat-log').innerHTML = rows.map(row => `<div class="bubble ${row.sender === 'merchant' ? 'seller' : 'customer'}">${safe(row.body)}</div><small class="message-time">${new Date(row.created_at).toLocaleString()}</small>`).join('') || '<div class="empty-convo-hint">Send a reply to continue this conversation.</div>';
+  $('#chat-log').scrollTop = $('#chat-log').scrollHeight;
+}
+async function exportCsv(path, filename) {
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  const response = await fetch(`${API}${path}`, { headers });
+  if (!response.ok) throw new Error('Could not create the CSV export.');
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement('a'); link.href = url; link.download = filename; link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 function showOrdersError(message) { $('#orders-list').innerHTML = `<div class="empty-products"><b>Could not load orders.</b>${safe(message)}</div>`; }
 async function loadNotifications() {
@@ -333,20 +444,70 @@ $('#profile-menu').addEventListener('click', () => { if (confirm('Sign out of yo
 $('#notifications-btn').addEventListener('click', () => loadNotifications().then(showNotifications).catch(error => notify(error.message)));
 $('#notifications-close').addEventListener('click', () => $('#notifications-dialog').close());
 
-$('#send-message').addEventListener('click', () => { const input = $('#message-input'); const value = input.value.trim(); if (!value) return; const bubble = document.createElement('div'); bubble.className = 'bubble seller'; bubble.textContent = value; $('#chat-log').append(bubble); input.value = ''; $('#chat-log').scrollTop = $('#chat-log').scrollHeight; });
+$('#analytics-apply').addEventListener('click', () => loadAnalytics().catch(error => notify(error.message)));
+$('#analytics-export').addEventListener('click', () => {
+  const params = new URLSearchParams(); if ($('#analytics-start').value) params.set('start_date',$('#analytics-start').value); if ($('#analytics-end').value) params.set('end_date',$('#analytics-end').value);
+  const suffix = params.size ? `?${params}` : '';
+  exportCsv(`/stores/${encodeURIComponent(tenant.slug)}/exports/orders.csv${suffix}`, `${tenant.slug}-orders.csv`).catch(error => notify(error.message));
+});
+
+$('#products-export').addEventListener('click', () => exportCsv(`/stores/${encodeURIComponent(tenant.slug)}/exports/products.csv`, `${tenant.slug}-products.csv`).catch(error => notify(error.message)));
+$('#orders-export').addEventListener('click', () => exportCsv(`/stores/${encodeURIComponent(tenant.slug)}/exports/orders.csv`, `${tenant.slug}-orders.csv`).catch(error => notify(error.message)));
+$('#products-import').addEventListener('change', async event => {
+  const file = event.target.files[0]; event.target.value = ''; if (!file) return;
+  try {
+    const response = await fetch(`${API}/stores/${encodeURIComponent(tenant.slug)}/products/import.csv`, {method:'POST', headers:{Authorization:`Bearer ${token}`, 'Content-Type':'text/csv'}, body:file});
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || 'CSV import failed.');
+    await loadProducts(); render(); notify(`${data.imported} products imported.`);
+  } catch(error) { notify(error.message); }
+});
+
+$('#claim-domain').addEventListener('click', async () => {
+  try { const data = await api(`/stores/${encodeURIComponent(tenant.slug)}/domain`, {method:'POST', body:JSON.stringify({domain:$('#settings-form').elements.custom_domain.value})}); $('#domain-status').textContent = `Add TXT ${data.txt_record}.${data.domain} = ${data.verification_token}. Then choose Verify domain.`; notify('Verification record created.'); }
+  catch(error) { $('#domain-status').textContent = error.message; }
+});
+$('#verify-domain').addEventListener('click', async () => {
+  try { const data = await api(`/stores/${encodeURIComponent(tenant.slug)}/domain/verify`, {method:'POST'}); $('#domain-status').textContent = `${data.domain} is verified. Point it to your Cloudflare Pages project.`; tenant.custom_domain = data.domain; }
+  catch(error) { $('#domain-status').textContent = error.message; }
+});
+$('#remove-domain').addEventListener('click', async () => {
+  try { await api(`/stores/${encodeURIComponent(tenant.slug)}/domain`, {method:'DELETE'}); tenant.custom_domain = ''; $('#settings-form').elements.custom_domain.value = ''; $('#domain-status').textContent = 'Custom domain removed.'; }
+  catch(error) { $('#domain-status').textContent = error.message; }
+});
+
+$('#conversation-list').addEventListener('click', event => { const button = event.target.closest('[data-conversation-id]'); if (button) selectConversation(button.dataset.conversationId).catch(error => notify(error.message)); });
+$('#refresh-conversations').addEventListener('click', () => loadConversations().catch(error => notify(error.message)));
+$('#send-message').addEventListener('click', async () => { const input = $('#message-input'); const value = input.value.trim(); if (!value || !activeConversationId) return; try { await api(`/stores/${encodeURIComponent(tenant.slug)}/conversations/${activeConversationId}/messages`, {method:'POST', body:JSON.stringify({body:value})}); input.value = ''; await loadConversationMessages(); await loadConversations(); } catch(error) { notify(error.message); } });
 $('#message-input').addEventListener('keydown', event => { if (event.key === 'Enter') $('#send-message').click(); });
-$('#attach-photo').addEventListener('click', () => $('#chat-photo').click());
-$('#chat-photo').addEventListener('change', event => { const file = event.target.files[0]; if (!file) return; const reader = new FileReader(); reader.onload = () => { const bubble = document.createElement('div'); bubble.className = 'bubble seller'; bubble.innerHTML = `<img src="${reader.result}" alt="Photo attachment" style="display:block;max-width:180px;max-height:130px;border-radius:5px" />`; $('#chat-log').append(bubble); }; reader.readAsDataURL(file); event.target.value = ''; });
 $('#chat-video').addEventListener('click', () => showCall('video')); $('#chat-audio').addEventListener('click', () => showCall('audio'));
 $('#call-dialog').addEventListener('cancel', closeCall); $('#close-call').addEventListener('click', () => { closeCall(); $('#call-dialog').close(); });
 $('#call-stage').addEventListener('click', event => { if (event.target.id !== 'local-video' && !mediaStream) joinCall(); });
 $('#toggle-mic').addEventListener('click', () => { const track = mediaStream?.getAudioTracks()[0]; if (!track) return joinCall(); track.enabled = !track.enabled; $('#toggle-mic').classList.toggle('off', !track.enabled); });
 $('#toggle-camera').addEventListener('click', () => { const track = mediaStream?.getVideoTracks()[0]; if (!track) return joinCall(); track.enabled = !track.enabled; $('#toggle-camera').classList.toggle('off', !track.enabled); });
-$('#record-call').addEventListener('click', () => { if (!mediaStream) return joinCall(); if (recorder?.state === 'recording') return stopRecording(); if (!window.MediaRecorder) return notify('Call recording is not supported in this browser.'); try { const mimeType = ['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'].find(type => MediaRecorder.isTypeSupported(type)); recorder = new MediaRecorder(mediaStream, mimeType ? { mimeType } : undefined); recordingChunks = []; recorder.ondataavailable = e => { if (e.data.size) recordingChunks.push(e.data); }; recorder.start(500); $('#record-call').classList.add('recording'); $('#record-call span').textContent = 'Stop recording'; $('#recording-note').textContent = 'Recording is on. Make sure every participant has agreed.'; } catch { notify('The browser could not start recording.'); } });
+$('#record-call').addEventListener('click', async () => { if (!mediaStream) return notify('Join the call before starting a recording.'); if (recorder?.state === 'recording') return stopRecording(); if (!$('#record-consent').checked) return notify('Confirm your consent before recording.'); if (!remoteRecordingConsent) { if (!recordingConsentPending) { await sendCallSignal({type:'recording_request'}); recordingConsentPending=true; $('#recording-note').textContent='Waiting for the other participant to agree…'; } return; } if (!window.MediaRecorder) return notify('Call recording is not supported in this browser.'); try { const mimeType = ['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'].find(type => MediaRecorder.isTypeSupported(type)); recorder = new MediaRecorder(mediaStream, mimeType ? { mimeType } : undefined); recordingChunks = []; recorder.ondataavailable = e => { if (e.data.size) recordingChunks.push(e.data); }; recorder.start(500); sendCallSignal({type:'recording_started'}).catch(()=>{}); $('#record-call').classList.add('recording'); $('#record-call span').textContent = 'Stop recording'; $('#recording-note').textContent = 'Recording your local camera and microphone.'; } catch { notify('The browser could not start the recording.'); } });
 $('#end-call').addEventListener('click', () => { closeCall(); $('#call-dialog').close(); notify('Call ended.'); });
+
+setInterval(async () => {
+  if (!tenant || !activeConversationId || !$('#messages-view').classList.contains('active') || $('#call-dialog').open) return;
+  try {
+    const incoming = await api(`/stores/${encodeURIComponent(tenant.slug)}/conversations/${activeConversationId}/calls`);
+    const call = incoming.find(item => !handledCalls.has(item.call_id));
+    if (call && confirm(`Incoming ${call.media} call from your customer. Answer now?`)) answerIncomingCall(call);
+    else if (call) handledCalls.add(call.call_id);
+  } catch {}
+}, 2500);
 
 (async function start() {
   setAuthMode('login');
+  const host = location.hostname.toLowerCase();
+  const localHost = host === 'localhost' || host === '127.0.0.1' || host.endsWith('.pages.dev');
+  if (location.pathname === '/' && !localHost) {
+    try {
+      const response = await fetch(`${API}/domains/resolve?host=${encodeURIComponent(host)}`);
+      if (response.ok) { location.replace('/store.html'); return; }
+    } catch {}
+  }
   if (!token) { $('#auth-dialog').showModal(); return; }
   try { const user = await api('/auth/me'); $('#owner-email').textContent = user.email; await reloadStores(); if (tenant) await loadOrders().catch(() => {}); }
   catch (error) { if (!$('#auth-dialog').open) $('#auth-dialog').showModal(); if (!error.message.includes('Sign in')) $('#auth-error').textContent = error.message; }

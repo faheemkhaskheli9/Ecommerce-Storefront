@@ -43,7 +43,10 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 - Merchant store profile/settings, order list and status updates, and tenant-scoped in-app notifications.
 - Transactional order confirmation, merchant new-order, and customer status emails queued in a database outbox. A worker retries temporary SMTP errors with backoff; configure SMTP credentials to deliver them.
 - Store template/color themes plus editable search title/description and canonical metadata on public storefronts.
-- Merchant overview shows tenant-scoped completed sales and order totals; product and order analytics are aggregated from stored records; the health endpoint checks database connectivity.
+- Merchant overview shows tenant-scoped completed sales and order totals; date-filtered analytics include daily sales and top products. Merchants can import a validated CSV catalog and export products and orders.
+- Customers can open order-verified private conversations; merchants can reply from the inbox. WebRTC call signaling is exchanged through short-lived, tenant-scoped API records.
+- Merchants can claim custom domains using a DNS TXT challenge, verify ownership, and resolve the verified domain to its storefront. A sitemap endpoint lists public store URLs.
+- Sensitive merchant changes create tenant-scoped audit entries; API responses include security headers and private resources are marked no-store.
 - Responsive layout, Cloudflare Pages frontend build, Render Blueprint, and CI checks.
 
 ## Deployment
@@ -83,12 +86,26 @@ See [R2 presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-ur
 ## Known limits and next work
 
 - Product photos use R2 when configured, with local filesystem storage for development. Existing base64 product photos are removed by the migration and must be uploaded again.
-- Checkout currently supports cash on delivery only; online payment is not implemented. Tax and delivery are merchant-configured amounts; the platform does not determine legal tax obligations. Tax and delivery are merchant-configured amounts; the platform does not determine legal tax obligations.
+- Checkout currently supports cash on delivery only; online payment is not implemented. Tax and delivery are merchant-configured amounts; the platform does not determine legal tax obligations.
 - Transactional email depends on SMTP configuration and a running worker. Failed delivery attempts are retried up to eight times; messages are then marked failed for operator follow-up.
-- Password reset is available by email when SMTP and `PUBLIC_APP_URL` are configured. Email verification and team roles are not implemented yet.
-- Messaging and audio/video remain local demos; they do not connect customers and merchants. Real-time messaging, WebRTC signaling/TURN, and consent-governed private recording are not implemented.
-- Google AdSense is not enabled. Add it only to eligible platform-owned pages after account/site approval and privacy setup. Keep it off storefronts by default and away from checkout/account/payment flows.
-- Analytics currently show completed sales and order totals. Payment provider settlement and payout analytics are not included.
+- Email verification and team roles are not implemented. Accounts use the owner role only.
+- Customer messaging is currently tied to a verified order. Customers need the order number, checkout email, and phone number to start a conversation. Messages are text only; photo attachments and group conversations are not supported.
+- Calls use browser WebRTC with STUN signaling and require both participants to remain online. A production TURN service is not configured, so users behind restrictive NAT/firewalls may fail to connect. Call recordings are opt-in, require an explicit request and confirmation from the other participant, and save only the local user's camera/microphone input to that device; recordings are not uploaded.
+- Custom domains require the merchant to point the domain to the Cloudflare Pages project after DNS TXT ownership verification. Cloudflare Pages routing and TLS must be configured for the domain. The domain is not provisioned automatically.
+- Analytics count completed orders as sales and are not payment-settlement or payout reports. CSV export is tenant-scoped; product imports support up to 500 products and do not import images or variants.
+- Configure production `ENVIRONMENT=production`, a strong generated `MEDIA_SIGNING_KEY`, and explicit HTTPS `ALLOWED_ORIGINS`. The API refuses production startup if those settings are missing or unsafe.
+- Audit events and messages are retained until the store owner deletes the store; a configurable retention and export deletion workflow is future work.
+- Google AdSense is not enabled. Add it only to eligible platform-owned pages after account approval and privacy setup. Keep it off storefronts by default and away from checkout/account/payment flows.
+
+## Merchant data tools
+
+Product imports use UTF-8 CSV with a header row containing `name`, `price`, and `inventory`; optional columns are `description`, `category`, and `published`. Files are limited to 1 MB and 500 rows. Invalid files are rejected before any product is created. Exports are available from the Products and Orders pages; order exports accept optional `start_date` and `end_date` query parameters in `YYYY-MM-DD` format. Spreadsheet formula prefixes are escaped in exported text fields.
+
+## Customer messages and calls
+
+After checkout, choose **Message the shop** to create a private conversation. Keep the browser session open or use **Open my shop conversation** later from the same browser session. The merchant inbox is under **Messages**. Calls start from a selected conversation; the other participant must accept the call and grant device permissions. Recording asks both participants for consent and downloads the local media capture to the merchant's device.
+
+For custom domains, enter the domain in Store settings and request a verification token. Add a TXT record named `_marketday-challenge` with that token, verify it, then connect the domain to the Cloudflare Pages project. The domain root redirects to the storefront route after verification. The API exposes `/sitemap.xml`; the Pages build proxies the frontend sitemap path to this endpoint.
 
 ## Architecture
 
