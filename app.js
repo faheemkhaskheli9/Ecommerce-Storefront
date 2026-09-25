@@ -50,7 +50,9 @@ async function api(path, options = {}) {
 }
 function renderProducts(container, items, filter = '', merchant = false) {
   const matches = items.filter(p => `${p.name} ${p.category}`.toLowerCase().includes(filter.toLowerCase()));
-  container.innerHTML = matches.length ? matches.map(p => `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : `<div class="product-art art-tote"><span class="art-object"></span></div>`}</div><div class="product-details"><div class="product-name" title="${safe(p.name)}">${safe(p.name)}</div><div class="product-category">${safe(p.category)} · ${p.inventory} in stock</div><div class="product-price">${money(p.price)}</div>${merchant ? `<div class="product-actions"><button class="edit-product" data-product-id="${p.id}">Edit</button><button class="delete-product" data-product-id="${p.id}">Remove</button></div>` : ''}</div></article>`).join('') : `<div class="empty-products"><b>${filter ? 'No products match that search.' : 'Your shop is ready for its first product.'}</b>${filter ? 'Try another name or category.' : 'Add something you love to sell.'}</div>`;
+  const t = tenant?.low_stock_threshold || 0;
+  const isLow = p => t > 0 && (p.variants?.length ? p.variants.some(v => v.inventory < t) : p.inventory < t);
+  container.innerHTML = matches.length ? matches.map(p => `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : `<div class="product-art art-tote"><span class="art-object"></span></div>`}</div><div class="product-details"><div class="product-name" title="${safe(p.name)}">${safe(p.name)}</div><div class="product-category">${safe(p.category)} · ${p.inventory} in stock${merchant && isLow(p) ? ' · <b>Low stock</b>' : ''}</div><div class="product-price">${money(p.price)}</div>${merchant ? `<div class="product-actions"><button class="edit-product" data-product-id="${p.id}">Edit</button><button class="delete-product" data-product-id="${p.id}">Remove</button></div>` : ''}</div></article>`).join('') : `<div class="empty-products"><b>${filter ? 'No products match that search.' : 'Your shop is ready for its first product.'}</b>${filter ? 'Try another name or category.' : 'Add something you love to sell.'}</div>`;
 }
 function render() {
   if (!tenant) return;
@@ -65,7 +67,7 @@ function render() {
   $('#sales-value').textContent = '—';
   $('#product-currency').textContent = tenant.currency || 'USD';
   const settings = $('#settings-form');
-  if (settings) for (const [key, value] of Object.entries({name:tenant.name, slug:tenant.slug, description:tenant.description, currency:tenant.currency || 'USD', shipping_fee:tenant.shipping_fee || 0, tax_rate:tenant.tax_rate || 0, discount_code:tenant.discount_code || '', discount_percent:tenant.discount_percent || 0, seo_title:tenant.seo_title || '', seo_description:tenant.seo_description || ''})) settings.elements[key].value = value;
+  if (settings) for (const [key, value] of Object.entries({name:tenant.name, slug:tenant.slug, description:tenant.description, currency:tenant.currency || 'USD', shipping_fee:tenant.shipping_fee || 0, tax_rate:tenant.tax_rate || 0, discount_code:tenant.discount_code || '', discount_percent:tenant.discount_percent || 0, seo_title:tenant.seo_title || '', seo_description:tenant.seo_description || '', low_stock_threshold:tenant.low_stock_threshold || 0})) settings.elements[key].value = value;
   loadNotifications().catch(() => {});
   loadAnalytics().catch(() => {});
   $('#design-store-name').textContent = tenant.name;
@@ -394,7 +396,7 @@ $('#store-form [name="slug"]').addEventListener('input', event => { event.target
 $('#settings-form').addEventListener('submit', async event => {
   event.preventDefault(); const form = new FormData(event.currentTarget); const error = $('#settings-error'); error.textContent = '';
   try {
-    tenant = await api(`/stores/${encodeURIComponent(tenant.slug)}/settings`, {method:'PATCH', body:JSON.stringify({name:form.get('name'), slug:form.get('slug'), description:form.get('description'), currency:form.get('currency'), shipping_fee:Number(form.get('shipping_fee')), tax_rate:Number(form.get('tax_rate')), discount_code:form.get('discount_code').trim() || null, discount_percent:Number(form.get('discount_percent')), seo_title:form.get('seo_title'), seo_description:form.get('seo_description')})});
+    tenant = await api(`/stores/${encodeURIComponent(tenant.slug)}/settings`, {method:'PATCH', body:JSON.stringify({name:form.get('name'), slug:form.get('slug'), description:form.get('description'), currency:form.get('currency'), shipping_fee:Number(form.get('shipping_fee')), tax_rate:Number(form.get('tax_rate')), discount_code:form.get('discount_code').trim() || null, discount_percent:Number(form.get('discount_percent')), seo_title:form.get('seo_title'), seo_description:form.get('seo_description'), low_stock_threshold:Number(form.get('low_stock_threshold') || 0)})});
     stores = stores.map(s => s.id === tenant.id ? tenant : s); sessionStorage.setItem('marketday:active-store', tenant.slug); render(); notify('Store settings saved.');
   } catch (err) { error.textContent = err.message; }
 });

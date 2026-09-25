@@ -38,6 +38,7 @@ class Store(Base):
     seo_description: Mapped[str] = mapped_column(String(160), default="")
     custom_domain: Mapped[str | None] = mapped_column(String(253), nullable=True, unique=True)
     domain_verification_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    low_stock_threshold: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     owner: Mapped[User] = relationship(back_populates="stores")
     products: Mapped[list["Product"]] = relationship(back_populates="store", cascade="all, delete-orphan")

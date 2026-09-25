@@ -43,6 +43,7 @@ class CommerceSettingsUpdate(BaseModel):
     discount_percent: Decimal = Field(default=Decimal("0.00"), ge=0, le=100, max_digits=5, decimal_places=2)
     seo_title: str = Field(default="", max_length=70)
     seo_description: str = Field(default="", max_length=160)
+    low_stock_threshold: int | None = Field(default=None, ge=0, le=1000000)
 
 
 class ProductVariantInput(BaseModel):
