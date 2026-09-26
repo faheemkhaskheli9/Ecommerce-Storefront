@@ -135,12 +135,19 @@ function catalogParams() {
   if (category) params.set('category', category);
   if (sort !== 'newest') params.set('sort', sort);
   if ($('#shop-in-stock').checked) params.set('in_stock', 'true');
+  if ($('#shop-option').value) params.set('option', $('#shop-option').value);
+  // A blank or negative box means "no bound" rather than an invalid request the API would 422 on.
+  [['min_price', '#shop-min-price'], ['max_price', '#shop-max-price']].forEach(([key, selector]) => {
+    const value = Number($(selector).value);
+    if ($(selector).value.trim() && Number.isFinite(value) && value >= 0) params.set(key, String(value));
+  });
   return params;
 }
+const FILTER_KEYS = ['q', 'category', 'sort', 'in_stock', 'option', 'min_price', 'max_price'];
 function syncUrl() {
   // Rewrite only the filter keys so ?slug= (absent on custom domains) and utm_* survive.
   const params = new URLSearchParams(location.search);
-  ['q', 'category', 'sort', 'in_stock'].forEach(key => params.delete(key));
+  FILTER_KEYS.forEach(key => params.delete(key));
   catalogParams().forEach((value, key) => params.set(key, value));
   history.replaceState(null, '', `${location.pathname}${String(params) ? `?${params}` : ''}${location.hash}`);
 }
@@ -151,7 +158,13 @@ async function loadCatalog(more = false) {
   const gen = more ? catalogGen : ++catalogGen;
   params.set('limit', '24');
   if (more && catalogNext) Object.entries(catalogNext).forEach(([key, value]) => params.set(key, value));
-  const page = await request(`/stores/${encodeURIComponent(slug)}/catalog?${params}`);
+  $('#shop-products').setAttribute('aria-busy', 'true');
+  let page;
+  try {
+    page = await request(`/stores/${encodeURIComponent(slug)}/catalog?${params}`);
+  } finally {
+    if (gen === catalogGen) $('#shop-products').setAttribute('aria-busy', 'false');
+  }
   if (gen !== catalogGen) return;
   products = more ? products.concat(page.items) : page.items;
   page.items.forEach(p => known.set(p.id, p));
@@ -212,11 +225,16 @@ async function loadStore() {
   document.querySelector('meta[name="description"]').content = store.seo_description || store.description || `Shop ${store.name} on Marketday.`;
   let canonical = document.querySelector('link[rel="canonical"]'); if (!canonical) { canonical = document.createElement('link'); canonical.rel = 'canonical'; document.head.append(canonical); } canonical.href = location.href;
   (store.categories || []).forEach(category => $('#shop-category').append(new Option(category, category)));
+  (store.options || []).forEach(option => $('#shop-option').append(new Option(option, option)));
+  $('#shop-option').hidden = !(store.options || []).length;
+  const [low, high] = store.price_range || [];
+  if (low !== undefined) { $('#shop-min-price').placeholder = `Min ${Math.floor(Number(low))}`; $('#shop-max-price').placeholder = `Max ${Math.ceil(Number(high))}`; }
   const query = new URLSearchParams(location.search);
   $('#shop-search').value = query.get('q') || '';
   const pick = (select, value) => { if ([...select.options].some(option => option.value === value)) select.value = value; };
-  pick($('#shop-category'), query.get('category')); pick($('#shop-sort'), query.get('sort'));
+  pick($('#shop-category'), query.get('category')); pick($('#shop-sort'), query.get('sort')); pick($('#shop-option'), query.get('option'));
   $('#shop-in-stock').checked = query.get('in_stock') === 'true';
+  $('#shop-min-price').value = query.get('min_price') || ''; $('#shop-max-price').value = query.get('max_price') || '';
   // The bag can hold products that are not on the first catalog page, so look them up by id.
   // ponytail: one lookup of at most 200 ids (the API cap); lines past that are dropped, batch the lookup if bags ever get that big.
   const saved = JSON.parse(localStorage.getItem(cartKey()) || '[]');
@@ -303,8 +321,8 @@ $('#shop-products').addEventListener('click', async event => {
 });
 $('#saved-open').addEventListener('click', () => showSaved().catch(error => notify(error.message)));
 const reloadCatalog =() => loadCatalog().catch(error => notify(error.message));
-$('#shop-search').addEventListener('input', () => { $('#shop-more').hidden = true; clearTimeout(searchTimer); searchTimer = setTimeout(reloadCatalog, 250); });
-['#shop-category', '#shop-sort', '#shop-in-stock'].forEach(selector => $(selector).addEventListener('change', reloadCatalog));
+['#shop-search', '#shop-min-price', '#shop-max-price'].forEach(selector => $(selector).addEventListener('input', () => { $('#shop-more').hidden = true; clearTimeout(searchTimer); searchTimer = setTimeout(reloadCatalog, 250); }));
+['#shop-category', '#shop-sort', '#shop-in-stock', '#shop-option'].forEach(selector => $(selector).addEventListener('change', reloadCatalog));
 $('#shop-more').addEventListener('click', async event => {
   const button = event.currentTarget; button.disabled = true;
   try { await loadCatalog(true); } catch (error) { notify(error.message); } finally { button.disabled = false; }

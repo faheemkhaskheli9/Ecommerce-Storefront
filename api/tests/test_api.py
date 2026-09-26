@@ -3371,16 +3371,94 @@ def test_catalog_pagination_boundaries(client):
         assert client.get(path, params=params).status_code == 422, params
 
 
+def test_catalog_filters_by_price_range(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    cheap = add_product(client, owner, shop["slug"], name="cheap cup", price="5.00")
+    mid = add_product(client, owner, shop["slug"], name="mid mug", price="15.00")
+    dear = add_product(client, owner, shop["slug"], name="dear vase", price="50.00")
+    # A variant priced inside the range pulls the product in even though its base price sits outside.
+    tote = add_product(client, owner, shop["slug"], name="linen tote", price="99.00",
+                       variants=[{"name": "small", "price": "12.00", "inventory": 1}, {"name": "large", "inventory": 1}])
+    def ids(**params):
+        return {item["id"] for item in catalog(client, shop["slug"], **params)["items"]}
+
+    assert ids(min_price=10) == {mid["id"], dear["id"], tote["id"]}
+    assert ids(max_price=15) == {cheap["id"], mid["id"], tote["id"]}
+    assert ids(min_price=10, max_price=20) == {mid["id"], tote["id"]}
+    assert ids(min_price="5.00", max_price="5.00") == {cheap["id"]}
+    assert ids(min_price=200) == set() and catalog(client, shop["slug"], min_price=200)["total"] == 0
+    # Bounds combine with the other filters rather than replacing them.
+    assert ids(min_price=10, q="vase") == {dear["id"]}
+    path = f"/stores/{shop['slug']}/catalog"
+    for params in ({"min_price": -1}, {"max_price": -1}, {"min_price": 20, "max_price": 10}, {"min_price": "abc"}):
+        assert client.get(path, params=params).status_code == 422, params
+
+
+def test_catalog_filters_by_variant_option(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    shirt = add_product(client, owner, shop["slug"], name="cotton shirt", variants=[{"name": "Small", "inventory": 1}, {"name": "large", "inventory": 0}])
+    socks = add_product(client, owner, shop["slug"], name="wool socks", variants=[{"name": "large", "inventory": 2}])
+    add_product(client, owner, shop["slug"], name="plain cup")
+    add_product(client, owner, shop["slug"], name="hidden hat", published=False, variants=[{"name": "tiny", "inventory": 1}])
+    def ids(**params):
+        return {item["id"] for item in catalog(client, shop["slug"], **params)["items"]}
+
+    assert ids(option="small") == {shirt["id"]} and ids(option="SMALL") == {shirt["id"]}
+    assert ids(option="large") == {shirt["id"], socks["id"]}
+    assert ids(option="  large  ") == {shirt["id"], socks["id"]}
+    assert ids(option="") == {item["id"] for item in catalog(client, shop["slug"])["items"]}
+    assert ids(option="nosuch") == set()
+    # An option only offered by an unpublished product must not leak, nor list it.
+    assert ids(option="tiny") == set()
+    public = client.get(f"/stores/{shop['slug']}").json()
+    assert public["options"] == ["Small", "large"] and public["price_range"] == ["10.00", "10.00"]
+    # Sorted listings take the same filters.
+    assert [item["id"] for item in catalog(client, shop["slug"], option="large", sort="name")["items"]] == [shirt["id"], socks["id"]]
+
+
 def test_catalog_tenant_isolation(client):
     owner = merchant(client)
     stranger = merchant(client, "other@example.com")
     shop = store(client, owner)
     other_shop = store(client, stranger, "Other Goods", "other-goods")
     mine = add_product(client, owner, shop["slug"], name="linen tote")
-    theirs = add_product(client, stranger, other_shop["slug"], name="linen tote")
+    theirs = add_product(client, stranger, other_shop["slug"], name="linen tote", price="77.00",
+                         variants=[{"name": "unique-option", "inventory": 1}])
     assert [item["id"] for item in catalog(client, shop["slug"], ids=[mine["id"], theirs["id"]])["items"]] == [mine["id"]]
+    # Every discovery filter stays inside the tenant: the neighbour's price, option and name never match here.
+    for params in ({"min_price": 70}, {"option": "unique-option"}, {"q": "linen", "min_price": 70}):
+        assert catalog(client, shop["slug"], **params)["items"] == [], params
+    assert client.get(f"/stores/{shop['slug']}").json()["options"] == []
+    assert [item["id"] for item in catalog(client, other_shop["slug"], option="unique-option")["items"]] == [theirs["id"]]
     assert client.get("/stores/no-such-shop/catalog").status_code == 404
     assert client.get(f"/stores/{shop['slug']}/products").status_code == 401
+
+
+def test_catalog_page_query_count_is_flat_as_the_catalog_grows(client):
+    """A page must cost a fixed number of queries, or a large catalog degrades per row."""
+    owner = merchant(client)
+    shop = store(client, owner)
+    for n in range(40):
+        add_product(client, owner, shop["slug"], name=f"item {n}", price=f"{n + 1}.00",
+                    variants=[{"name": "small", "inventory": 1}, {"name": "large", "inventory": 1}])
+    from database import engine
+    from sqlalchemy import event
+    counts = []
+    def count(*args):
+        counts.append(1)
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        counts.clear()
+        catalog(client, shop["slug"], limit=5)
+        small = len(counts)
+        counts.clear()
+        catalog(client, shop["slug"], limit=40, min_price=2, option="large", sort="price", in_stock="true")
+        large = len(counts)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    assert small == large, f"{small} queries for 5 rows vs {large} for 40 — the page is querying per product"
 
 
 def test_catalog_ids_returns_cart_products_beyond_first_page(client):
