@@ -204,6 +204,7 @@ A deployment or support owner responsible for production configuration, uptime, 
 - Verified domains must resolve to the associated store slug.
 - Sitemap endpoint must list public store URLs.
 - Storefront pages must support merchant-defined SEO title, description, and canonical metadata.
+- A public product feed CSV must list published, photographed products for Meta Commerce Manager and Google Merchant Center scheduled feeds, with one row per variant and stock/pricing consistent with checkout.
 
 ### 7.12 Security and Tenant Isolation
 
@@ -273,7 +274,7 @@ Key endpoint groups:
 - Conversations/calls: `/stores/{slug}/conversations`, `/stores/{slug}/conversations/{conversation_id}/messages`, `/stores/{slug}/conversations/{conversation_id}/calls`.
 - Analytics: `/stores/{slug}/analytics`.
 - CSV: `/stores/{slug}/products/import.csv`, `/stores/{slug}/exports/products.csv`, `/stores/{slug}/exports/orders.csv`.
-- Operations: `/health`, `/sitemap.xml`.
+- Operations: `/health`, `/sitemap.xml`, `/stores/{slug}/feeds/meta.csv`.
 
 ## 12. Acceptance Criteria
 
@@ -288,6 +289,7 @@ Key endpoint groups:
 - CSV import/export works for valid inputs and escapes spreadsheet formulas in exported values.
 - Low-stock notifications trigger once on threshold crossing and re-arm after restock.
 - Custom domains remain unroutable until DNS TXT verification succeeds.
+- The product feed CSV includes only published products with a photo, and reports availability using the same stock rule as checkout.
 - Production build rejects unsafe non-HTTPS API origins except localhost.
 - CI checks pass: API tests, JavaScript syntax checks, frontend build, Alembic migration checks, and dependency audit.
 
@@ -335,5 +337,5 @@ Key endpoint groups:
 - TURN service and more reliable call infrastructure.
 - Automated custom-domain provisioning.
 - Customer accounts and saved order history.
-- Marketing integrations such as email campaigns or product feeds.
+- Marketing integrations such as email campaigns.
 

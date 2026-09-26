@@ -16,7 +16,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, Re
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy import func, select, text
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from database import SessionLocal, get_db
 from models import AuditLog, AuthAttempt, CallSignal, Conversation, EmailOutbox, EmailVerificationToken, LoginSession, Message, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
@@ -1416,13 +1416,40 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
     }
 
 
-def csv_response(filename: str, rows: list[list[object]]):
+def csv_text(rows: list[list[object]]) -> str:
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     for row in rows:
         writer.writerow([("'" + str(value) if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")) else value) for value in row])
-    return StreamingResponse(iter(["\ufeff" + output.getvalue()]), media_type="text/csv; charset=utf-8",
+    return output.getvalue()
+
+
+def csv_response(filename: str, rows: list[list[object]]):
+    return StreamingResponse(iter(["\ufeff" + csv_text(rows)]), media_type="text/csv; charset=utf-8",
                              headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"})
+
+
+@app.get("/stores/{slug}/feeds/meta.csv")
+def meta_product_feed(slug: str, db: Session = Depends(get_db)):
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    base = os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/")
+    currency = store.currency or "USD"
+    # Meta and Google reject items without image_link, so photo-less products are left out.
+    products = db.scalars(select(Product).options(selectinload(Product.variants))
+                          .where(Product.store_id == store.id, Product.published.is_(True), Product.image_key.is_not(None))
+                          .order_by(Product.id)).all()
+    rows = [["id", "item_group_id", "title", "description", "availability", "condition", "price", "link", "image_link", "brand"]]
+    for p in products:
+        link, image, description = storefront_url(store, base, p.id), media.public_url(p.image_key), p.description or p.name
+        # Same stock rule as checkout: variants carry their own stock, base inventory only counts without variants.
+        items = [(f"{p.id}-{v.id}", str(p.id), f"{p.name} - {v.name}", v.inventory, v.price if v.price is not None else p.price) for v in p.variants] \
+            or [(str(p.id), "", p.name, p.inventory, p.price)]
+        for item_id, group, title, stock, price in items:
+            rows.append([item_id, group, title, description, "in stock" if stock > 0 else "out of stock", "new",
+                         f"{price:.2f} {currency}", link, image, store.name])
+    return Response(content=csv_text(rows), media_type="text/csv; charset=utf-8", headers={"Cache-Control": "public, max-age=300"})
 
 
 @app.get("/stores/{slug}/exports/products.csv")
@@ -1529,6 +1556,12 @@ def missing_product_images(slug: str, user: User = Depends(current_user), db: Se
     store = owner_store(slug, user, db, "manage_products")
     rows = db.scalars(select(Product).where(Product.store_id == store.id, Product.image_key.is_(None)).order_by(Product.created_at.desc())).all()
     return [{"id": product.id, "name": product.name, "pending_image_url": product.pending_image_url} for product in rows]
+
+
+def storefront_url(store: Store, base: str, product_id: int | None = None) -> str:
+    if store.custom_domain and not store.domain_verification_token:
+        return f"https://{store.custom_domain}/store.html" + (f"?product={product_id}" if product_id else "")
+    return f"{base}/store.html?slug={store.slug}" + (f"&product={product_id}" if product_id else "")
 
 
 @app.get("/sitemap.xml")
