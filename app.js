@@ -229,6 +229,13 @@ function openProduct(product = null) {
   if (pendingImagePreview) URL.revokeObjectURL(pendingImagePreview);
   pendingImage = null; pendingImagePreview = ''; imageRemoved = false; editingProductId = product?.id || null; $('#product-form').reset(); populateCategories(product?.category || 'Other');
   $('#product-dialog-title').textContent = product ? 'Edit product' : 'Add a product';
+  $('#stock-history').hidden = true;
+  if (product) api(`/stores/${encodeURIComponent(tenant.slug)}/products/${product.id}/inventory-log`).then(rows => {
+    if (editingProductId !== product.id || !rows.length) return;
+    const variantName = id => (product.variants || []).find(v => v.id === id)?.name;
+    $('#stock-history').innerHTML = `<b>Stock history</b><ul>${rows.map(r => `<li>${safe(new Date(r.created_at).toLocaleString())} · ${safe(r.reason)} ${safe(r.change > 0 ? `+${r.change}` : r.change)} → ${safe(r.quantity)}${r.variant_id ? ` · ${safe(variantName(r.variant_id) || 'Removed option')}` : ''} · ${safe(r.actor_email || 'Shopper')}${r.order_number ? ` · #${safe(r.order_number)}` : ''}</li>`).join('')}</ul>`;
+    $('#stock-history').hidden = false;
+  }).catch(() => {});
   if (product) { for (const key of ['name','price','category','description','inventory']) $('#product-form').elements[key].value = product[key]; $('#product-form').elements.variants.value = (product.variants || []).map(v => [v.name, v.sku || '', v.price ?? '', v.inventory].join(' | ')).join('\n'); $('#image-preview').innerHTML = product.image_url ? `<img src="${safe(product.image_url)}" alt="Current product photo" />` : '<span>No product photo</span>'; $('#photo-remove').hidden = !product.image_url; }
   else { $('#product-form').elements.variants.value = ''; $('#image-preview').innerHTML = '<span>Image preview</span>'; $('#photo-remove').hidden = true; }
   $('#product-dialog').showModal();

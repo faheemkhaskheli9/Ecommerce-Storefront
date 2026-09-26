@@ -18,7 +18,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, joinedload
 
 from database import SessionLocal, get_db
-from models import AuditLog, AuthAttempt, CallSignal, Conversation, EmailOutbox, EmailVerificationToken, LoginSession, Message, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
+from models import AuditLog, AuthAttempt, CallSignal, Conversation, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
 from schemas import CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCreate, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate
 import media
 import uuid
@@ -79,6 +79,16 @@ def utcnow():
 def audit(db: Session, store: Store, actor: User | None, action: str, resource_type: str, resource_id) -> None:
     db.add(AuditLog(store_id=store.id, actor_user_id=actor.id if actor else None,
                     action=action, resource_type=resource_type, resource_id=str(resource_id)))
+
+
+def record_stock(db: Session, store_id: int, stocked: Product | ProductVariant, reason: str, change: int,
+                 actor: User | None = None, order_id: int | None = None) -> None:
+    """Appends an inventory ledger row; call after flush so ids exist. Zero changes are skipped."""
+    if change:
+        variant = stocked if isinstance(stocked, ProductVariant) else None
+        db.add(InventoryAdjustment(store_id=store_id, product_id=variant.product_id if variant else stocked.id,
+                                   variant_id=variant.id if variant else None, actor_user_id=actor.id if actor else None,
+                                   order_id=order_id, reason=reason, change=change, quantity=stocked.inventory))
 
 
 def hash_password(password: str) -> str:
@@ -648,6 +658,9 @@ def create_product(slug: str, data: ProductCreate, user: User = Depends(current_
     db.flush()
     for variant_data in data.variants:
         product.variants.append(ProductVariant(**variant_data.model_dump()))
+    db.flush()
+    for stocked in [product, *product.variants]:
+        record_stock(db, store.id, stocked, "create", stocked.inventory, user)
     audit(db, store, user, "product.created", "product", product.id)
     db.commit()
     db.refresh(product)
@@ -677,6 +690,10 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
                     setattr(variant, field, value)
             else:
                 product.variants.append(ProductVariant(**variant_data.model_dump()))
+    db.flush()
+    record_stock(db, store.id, product, "edit", product.inventory - before_product, user)
+    for variant in product.variants:
+        record_stock(db, store.id, variant, "edit", variant.inventory - before_variants.get(variant.id, 0), user)
     threshold = store.low_stock_threshold or 0
     low = [(f"{product.name} — {v.name}", v.inventory) for v in product.variants
            if v.id in before_variants and before_variants[v.id] >= threshold > v.inventory]
@@ -699,6 +716,21 @@ def delete_product(slug: str, product_id: int, user: User = Depends(current_user
     db.delete(product)
     db.commit()
     return Response(status_code=204)
+
+
+@app.get("/stores/{slug}/products/{product_id}/inventory-log")
+def product_inventory_log(slug: str, product_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db, "manage_products")
+    if not db.scalar(select(Product.id).where(Product.id == product_id, Product.store_id == store.id)):
+        raise HTTPException(404, "Product not found")
+    rows = db.execute(select(InventoryAdjustment, User.email, Order.order_number)
+                      .outerjoin(User, User.id == InventoryAdjustment.actor_user_id)
+                      .outerjoin(Order, Order.id == InventoryAdjustment.order_id)
+                      .where(InventoryAdjustment.store_id == store.id, InventoryAdjustment.product_id == product_id)
+                      .order_by(InventoryAdjustment.id.desc()).limit(100)).all()
+    return [{"id": row.id, "variant_id": row.variant_id, "reason": row.reason, "change": row.change, "quantity": row.quantity,
+             "actor_email": email, "order_number": order_number, "created_at": row.created_at.isoformat()}
+            for row, email, order_number in rows]
 
 
 @app.post("/stores/{slug}/orders", status_code=201)
@@ -764,6 +796,7 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
     order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone.strip(), delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="pending", payment_method="cash_on_delivery", payment_status="pending")
     threshold = store.low_stock_threshold or 0
     low = []
+    moved = []
     for (product_id, variant_id), quantity in quantities.items():
         product = by_id[product_id]
         variant = by_variant.get(variant_id) if variant_id is not None else None
@@ -772,10 +805,13 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
         stocked = variant or product
         before = stocked.inventory
         stocked.inventory -= quantity
+        moved.append((stocked, quantity))
         if before >= threshold > stocked.inventory:
             low.append((label, stocked.inventory))
     db.add(order)
     db.flush()
+    for stocked, quantity in moved:
+        record_stock(db, store.id, stocked, "order", -quantity, None, order.id)
     db.add(Notification(store_id=store.id, order_id=order.id, kind="new_order", title=f"New order #{order.order_number}", body=f"{order.buyer_name} placed an order for {store.currency} {total:.2f}."))
     queue_email(db, f"order:{order.order_number}:customer-confirmation", order.buyer_email,
                 f"Order {order.order_number} received",
@@ -828,8 +864,10 @@ def update_order_status(slug: str, order_number: str, status: str, user: User = 
         for item in order.items:
             if item.variant_id in by_variant:
                 by_variant[item.variant_id].inventory += item.quantity
+                record_stock(db, store.id, by_variant[item.variant_id], "cancel", item.quantity, user, order.id)
             elif item.variant_id is None and item.product_id in by_id:
                 by_id[item.product_id].inventory += item.quantity
+                record_stock(db, store.id, by_id[item.product_id], "cancel", item.quantity, user, order.id)
     changed = status != order.status
     order.status = status
     if status == "completed" and order.payment_method == "cash_on_delivery":
@@ -1369,6 +1407,8 @@ async def import_products(slug: str, request: Request, user: User = Depends(curr
     db.flush()
     for product in normalized:
         audit(db, store, user, "product.imported", "product", product.id)
+        for stocked in [product, *product.variants]:
+            record_stock(db, store.id, stocked, "import", stocked.inventory, user)
     db.commit()
     return {"imported": len(normalized), "pending_images": pending_images}
 

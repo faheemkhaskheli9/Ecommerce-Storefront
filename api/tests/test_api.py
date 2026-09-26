@@ -2,9 +2,12 @@ import media
 import json
 import main as api_main
 from datetime import datetime, timezone
-from models import AuthAttempt, EmailOutbox, Notification, Product
+import threading
+from concurrent.futures import ThreadPoolExecutor
+import pytest
+from models import AuthAttempt, EmailOutbox, InventoryAdjustment, Notification, Order, Product
 from sqlalchemy import func, select
-from conftest import merchant, product, store, verification_token, verify_email
+from conftest import TEST_DATABASE_URL, merchant, product, store, verification_token, verify_email
 
 
 def test_registration_login_and_shop_onboarding(client):
@@ -789,3 +792,131 @@ def test_order_cancellation_restock_does_not_fire_low_stock_alert(client):
     assert cancelled.status_code == 200, cancelled.text
     assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 5
     assert len(low_stock_alerts(client)[0]) == 1
+
+
+def inventory_log(client, headers, slug, product_id):
+    response = client.get(f"/stores/{slug}/products/{product_id}/inventory-log", headers=headers)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_inventory_log_records_create_order_cancel_and_edit(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=4)
+    number = buy(client, shop["slug"], item["id"], 3, 1)
+    assert client.patch(f"/stores/{shop['slug']}/orders/{number}?status=cancelled", headers=owner).status_code == 200
+    path = f"/stores/{shop['slug']}/products/{item['id']}"
+    body = {"name": "Linen tote", "price": "25.00", "inventory": 10, "category": "Accessories"}
+    assert client.put(path, headers=owner, json=body).status_code == 200
+    assert client.put(path, headers=owner, json={**body, "name": "Linen tote bag"}).status_code == 200
+    log = inventory_log(client, owner, shop["slug"], item["id"])
+    assert [row["reason"] for row in log] == ["edit", "cancel", "order", "create"]
+    assert [row["change"] for row in log] == [6, 3, -3, 4]
+    assert [row["quantity"] for row in log] == [10, 4, 1, 4]
+    assert log[2]["actor_email"] is None and log[2]["order_number"] == number
+    assert log[1]["order_number"] == number
+    assert {log[0]["actor_email"], log[1]["actor_email"], log[3]["actor_email"]} == {"owner@example.com"}
+
+
+def test_inventory_log_records_variant_and_import_stock(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    path = f"/stores/{shop['slug']}"
+    csv_body = "name,price,inventory,variants\nLinen Tote,29.50,0,Small|SKU-S||2\n"
+    assert client.post(f"{path}/products/import.csv", headers={**owner, "Content-Type": "text/csv"}, content=csv_body).status_code == 201
+    item = client.get(f"{path}/products", headers=owner).json()["items"][0]
+    small = item["variants"][0]
+    log = inventory_log(client, owner, shop["slug"], item["id"])
+    assert [(row["reason"], row["variant_id"], row["change"]) for row in log] == [("import", small["id"], 2)]
+    buy(client, shop["slug"], item["id"], 1, 1, small["id"])
+    latest = inventory_log(client, owner, shop["slug"], item["id"])[0]
+    assert (latest["reason"], latest["variant_id"], latest["change"], latest["quantity"]) == ("order", small["id"], -1, 1)
+
+
+def test_inventory_log_is_tenant_scoped(client):
+    owner = merchant(client)
+    stranger = merchant(client, "other@example.com")
+    shop = store(client, owner)
+    own = store(client, stranger, "Other Shop", "other-shop")
+    item = product(client, owner, shop["slug"])
+    assert client.get(f"/stores/{shop['slug']}/products/{item['id']}/inventory-log", headers=stranger).status_code == 404
+    assert client.get(f"/stores/{own['slug']}/products/{item['id']}/inventory-log", headers=stranger).status_code == 404
+
+
+@pytest.mark.skipif(not TEST_DATABASE_URL, reason="needs PostgreSQL row locks")
+def test_concurrent_orders_cannot_oversell_last_unit(client, monkeypatch):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=1)
+    # place_order calls secrets.token_hex (order number) after the stock check and before the decrement. Holding both requests
+    # there forces the race: without row locks both have read inventory=1 before either writes. With FOR UPDATE the second
+    # request is blocked on the lock and never arrives, so the first times out of the barrier and carries on.
+    barrier = threading.Barrier(2, timeout=2)
+    real_token_hex = api_main.secrets.token_hex
+
+    def token_hex_after_stock_read(nbytes=None):
+        try:
+            barrier.wait()
+        except threading.BrokenBarrierError:
+            pass
+        return real_token_hex(nbytes)
+
+    monkeypatch.setattr(api_main.secrets, "token_hex", token_hex_after_stock_read)
+
+    def order(n):
+        return client.post(f"/stores/{shop['slug']}/orders", json={"buyer_name": "Buyer Name", "buyer_email": f"race{n}@example.com",
+                                                                    "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]})
+
+    with ThreadPoolExecutor(2) as pool:
+        responses = list(pool.map(order, [1, 2]))
+    assert sorted(r.status_code for r in responses) == [201, 409]
+    assert next(r for r in responses if r.status_code == 409).json()["detail"].startswith("Not enough stock for")
+    with client.test_session_factory() as db:
+        assert db.get(Product, item["id"]).inventory == 0
+        assert db.scalar(select(func.count(Order.id))) == 1
+        orders = db.scalars(select(InventoryAdjustment).where(InventoryAdjustment.reason == "order")).all()
+        assert [(row.change, row.quantity) for row in orders] == [(-1, 0)]
+
+
+def test_inventory_log_records_variant_cancel_restock(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
+        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
+        "variants": [{"name": "Small", "inventory": 3}],
+    }).json()
+    small = created["variants"][0]
+    number = buy(client, shop["slug"], created["id"], 2, 1, variant_id=small["id"])
+    assert client.patch(f"/stores/{shop['slug']}/orders/{number}?status=cancelled", headers=owner).status_code == 200
+    log = inventory_log(client, owner, shop["slug"], created["id"])
+    cancel_row = next(row for row in log if row["reason"] == "cancel")
+    assert cancel_row["variant_id"] == small["id"]
+    assert cancel_row["change"] == 2
+    assert cancel_row["quantity"] == 3
+    assert cancel_row["order_number"] == number
+
+
+def test_inventory_log_requires_manage_products_permission(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    staff = merchant(client, "support@example.com")
+    assert client.post(f"/stores/{shop['slug']}/team", headers=owner, json={"email": "support@example.com", "role": "support"}).status_code == 201
+    verify_email(client, staff)
+    # "support" has manage_orders/manage_messages but not manage_products (ROLE_PERMISSIONS) -> tenant-scoped 404, same as a non-member.
+    assert client.get(f"/stores/{shop['slug']}/products/{item['id']}/inventory-log", headers=staff).status_code == 404
+
+
+def test_inventory_log_returns_newest_100_only(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=0)
+    path = f"/stores/{shop['slug']}/products/{item['id']}"
+    body = {"name": "Linen tote", "price": "25.00", "category": "Accessories"}
+    for inventory in range(1, 106):
+        assert client.put(path, headers=owner, json={**body, "inventory": inventory}).status_code == 200
+    log = inventory_log(client, owner, shop["slug"], item["id"])
+    assert len(log) == 100
+    assert [row["quantity"] for row in log] == list(range(105, 5, -1))
+    assert all(row["reason"] == "edit" and row["change"] == 1 for row in log)
