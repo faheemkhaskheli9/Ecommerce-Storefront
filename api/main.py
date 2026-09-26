@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import csv
 import io
+import ipaddress
 import json
 import urllib.parse
 import urllib.request
@@ -35,7 +36,8 @@ ROLE_PERMISSIONS = {
     "support": {"manage_orders", "manage_messages"},
 }
 # scope -> (max attempts, window seconds)
-AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900)}
+# ponytail: order-ip 10/h per IP can block shoppers sharing one CGNAT address; raise it or key per (store, ip) if that shows up
+AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900), "order-ip": (10, 3600), "discount-fail-ip": (30, 3600), "event-session": (60, 600), "event-ip": (300, 600)}
 if os.getenv("ENVIRONMENT", "development").lower() == "production":
     signing_key = os.getenv("MEDIA_SIGNING_KEY", "")
     if len(signing_key.encode()) < 32:
@@ -411,14 +413,18 @@ def public_store(slug: str, db: Session = Depends(get_db)):
 
 
 @app.post("/stores/{slug}/events", status_code=204)
-def record_storefront_event(slug: str, data: StorefrontEventCreate, db: Session = Depends(get_db)):
+def record_storefront_event(slug: str, data: StorefrontEventCreate, request: Request, db: Session = Depends(get_db)):
     store = db.scalar(select(Store).where(Store.slug == slug.lower()))
     if not store:
         raise HTTPException(404, "This store could not be found")
     if data.product_id and not db.scalar(select(Product.id).where(Product.id == data.product_id, Product.store_id == store.id, Product.published.is_(True))):
         raise HTTPException(422, "Product is unavailable")
+    try:
+        keys = [enforce_auth_limit(db, "event-session", data.session_id), enforce_auth_limit(db, "event-ip", ip_bucket(client_ip(request)))]
+    except HTTPException:
+        return Response(status_code=204)  # over budget: drop silently so beacons never error in the storefront
     db.add(StorefrontEvent(store_id=store.id, session_id=data.session_id, event_type=data.event_type, product_id=data.product_id))
-    db.commit()
+    record_auth_attempts(db, *keys)  # commits the event with its attempt rows
     return Response(status_code=204)
 
 
@@ -702,7 +708,7 @@ def delete_product(slug: str, product_id: int, user: User = Depends(current_user
 
 
 @app.post("/stores/{slug}/orders", status_code=201)
-def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
+def place_order(slug: str, data: OrderCreate, request: Request, db: Session = Depends(get_db)):
     store = db.scalar(select(Store).where(Store.slug == slug.lower()).with_for_update())
     if not store:
         raise HTTPException(404, "This store could not be found")
@@ -715,6 +721,12 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
             "total": float(previous.total), "currency": previous.currency,
                     "payment_method": previous.payment_method, "payment_status": previous.payment_status,
                     "message": "This order was already received."}
+    # after the replay return, so retries of a placed order are never blocked or counted
+    # no store-wide ceiling: a fixed one lets a few IPs (or a flash sale) lock every shopper out of a store
+    ip, busy = ip_bucket(client_ip(request)), "Too many orders from this connection. Try again later."
+    keys = [enforce_auth_limit(db, "order-ip", ip, busy)]
+    # only discount codes are secret; stock and product errors reveal nothing public, so they cost no budget
+    fail_key = enforce_auth_limit(db, "discount-fail-ip", ip, "Too many discount code attempts. Remove the code or try again later.") if data.discount_code else None
     quantities = {}
     for line in data.items:
         key = (line.product_id, line.variant_id)
@@ -755,6 +767,8 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
     discount = Decimal("0.00")
     if data.discount_code:
         if not store.discount_code or data.discount_code.strip().upper() != store.discount_code.upper():
+            db.rollback()  # release the row locks, then count the guess in a fresh commit
+            record_auth_attempts(db, fail_key)
             raise HTTPException(422, "That discount code is not valid")
         discount = (subtotal * Decimal(store.discount_percent) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     shipping = Decimal(store.shipping_fee or 0).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -787,7 +801,7 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
                 f"{order.buyer_name} placed a new order for {store.currency} {total:.2f}. Sign in to Marketday to review and fulfill it.",
                 store.id)
     alert_low_stock(db, store, owner_email or "", low, f"low-stock:order:{order.order_number}")
-    db.commit()
+    record_auth_attempts(db, *keys)  # records only placed orders, in the order's transaction
     db.refresh(order)
     return {"order_number": order.order_number, "status": order.status, "subtotal": float(order.subtotal), "shipping": float(order.shipping), "tax": float(order.tax), "discount": float(order.discount), "total": float(order.total), "currency": order.currency, "payment_method": order.payment_method, "payment_status": order.payment_status, "message": "Order received. Payment is due on delivery."}
 
@@ -865,18 +879,31 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+def ip_bucket(ip: str) -> str:
+    # an IPv6 client usually controls a whole /64, so per-address buckets would be free to rotate past
+    try:
+        addr = ipaddress.ip_address(ip)  # accepts a %zone suffix
+    except ValueError:
+        return ip
+    if addr.version == 4:
+        return str(addr)
+    if addr.ipv4_mapped:  # dual-stack hosts report IPv4 clients as ::ffff:a.b.c.d, which would all share one /64
+        return str(addr.ipv4_mapped)
+    return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+
+
 def throttle_digest(value: str) -> str:
     return hmac.new(os.getenv("MEDIA_SIGNING_KEY", "local-development-order-lookup-key").encode(), value.encode(), hashlib.sha256).hexdigest()
 
 
-def enforce_auth_limit(db: Session, scope: str, value: str) -> str:
+def enforce_auth_limit(db: Session, scope: str, value: str, message: str = "Too many attempts. Try again later.") -> str:
     """Raise 429 when the scope/value bucket is exhausted; return its key for record_auth_attempts."""
     # ponytail: count-then-insert is not atomic; concurrent bursts can overshoot by the concurrency level. Use SELECT ... FOR UPDATE / a counter row if that matters.
     limit, window = AUTH_RATE_LIMITS[scope]
     key = auth_key(scope, value)
     attempts = db.scalar(select(func.count(AuthAttempt.id)).where(AuthAttempt.key_hash == key, AuthAttempt.attempted_at >= utcnow() - timedelta(seconds=window))) or 0
     if attempts >= limit:
-        raise HTTPException(429, "Too many attempts. Try again later.", headers={"Retry-After": str(window)})
+        raise HTTPException(429, message, headers={"Retry-After": str(window)})
     return key
 
 
@@ -886,6 +913,7 @@ def auth_key(scope: str, value: str) -> str:
 
 def record_auth_attempts(db: Session, *keys: str) -> None:
     now = utcnow()
+    # ponytail: prunes on every login, order and storefront event; sample it (e.g. 1 in 100) or move it to a scheduled job if traffic grows
     db.query(AuthAttempt).filter(AuthAttempt.attempted_at < now - timedelta(days=1)).delete(synchronize_session=False)
     db.add_all(AuthAttempt(key_hash=key, attempted_at=now) for key in keys)
     db.commit()

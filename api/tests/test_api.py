@@ -2,7 +2,7 @@ import media
 import json
 import main as api_main
 from datetime import datetime, timezone
-from models import AuthAttempt, EmailOutbox, Notification, Product
+from models import AuthAttempt, EmailOutbox, Notification, Order, OrderItem, Product, StorefrontEvent
 from sqlalchemy import func, select
 from conftest import merchant, product, store, verification_token, verify_email
 
@@ -789,3 +789,165 @@ def test_order_cancellation_restock_does_not_fire_low_stock_alert(client):
     assert cancelled.status_code == 200, cancelled.text
     assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 5
     assert len(low_stock_alerts(client)[0]) == 1
+
+
+def order_payload(product_id, quantity=1, **extra):
+    return {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "delivery_address": "9 Main Street", "items": [{"product_id": product_id, "quantity": quantity}], **extra}
+
+
+def test_orders_are_rate_limited_per_ip_with_retry_after(client, monkeypatch):
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "order-ip", (2, 3600))
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    path = f"/stores/{shop['slug']}/orders"
+    assert client.post(path, json=order_payload(item["id"], 11)).status_code == 409  # failed orders cost no order-ip budget
+    buy(client, shop["slug"], item["id"], 1, 1)
+    buy(client, shop["slug"], item["id"], 1, 2)
+    limited = client.post(path, json=order_payload(item["id"]))
+    assert limited.status_code == 429 and limited.headers["retry-after"] == "3600"
+    assert limited.json()["detail"] == "Too many orders from this connection. Try again later."
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 8
+    monkeypatch.setattr(api_main, "client_ip", lambda request: "10.9.9.9")
+    assert client.post(path, json=order_payload(item["id"])).status_code == 201
+
+
+def test_many_orders_from_rotating_ips_are_not_blocked_store_wide(client, monkeypatch):
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "order-ip", (1, 3600))
+    rotating_ips(monkeypatch)
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=30)
+    for n in range(25):
+        buy(client, shop["slug"], item["id"], 1, n)
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 5
+
+
+def test_ipv6_clients_share_an_order_bucket_per_64(client, monkeypatch):
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "order-ip", (1, 3600))
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    path = f"/stores/{shop['slug']}/orders"
+    for ip, expected in [("2001:db8:1:2::1", 201), ("2001:db8:1:2:ffff::9", 429), ("2001:db8:1:3::1", 201), ("203.0.113.5", 201), ("203.0.113.6", 201),
+                         ("::ffff:198.51.100.1", 201), ("::ffff:198.51.100.2", 201), ("198.51.100.1", 429)]:
+        monkeypatch.setattr(api_main, "client_ip", lambda request, ip=ip: ip)
+        assert client.post(path, json=order_payload(item["id"])).status_code == expected, ip
+    assert api_main.ip_bucket("not-an-ip") == "not-an-ip"
+    assert api_main.ip_bucket("::ffff:1.2.3.4") == "1.2.3.4" != api_main.ip_bucket("::ffff:5.6.7.8")
+    assert api_main.ip_bucket("fe80::1%eth0") == "fe80::/64"
+
+
+def test_bad_discount_codes_are_limited_per_ip_without_blocking_plain_checkout(client, monkeypatch):
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "discount-fail-ip", (2, 3600))
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    path = f"/stores/{shop['slug']}/orders"
+    for n in range(3):
+        buy(client, shop["slug"], item["id"], 1, n)
+        assert client.post(path, json=order_payload(item["id"], 11, discount_code="GUESS0")).status_code == 409  # stock errors cost no discount budget
+    for code in ("GUESS1", "GUESS2"):
+        assert client.post(path, json=order_payload(item["id"], discount_code=code)).status_code == 422
+    limited = client.post(path, json=order_payload(item["id"], discount_code="GUESS3"))
+    assert limited.status_code == 429 and limited.json()["detail"] == "Too many discount code attempts. Remove the code or try again later."
+    assert client.post(path, json=order_payload(item["id"])).status_code == 201  # plain checkout from the same IP still works
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 6
+
+
+def test_failed_order_leaves_no_rows_and_no_stock_change(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=5)
+    models = (Order, OrderItem, Notification, EmailOutbox)
+    with client.test_session_factory() as db:
+        before = [db.scalar(select(func.count(model.id))) for model in models]
+    failed = client.post(f"/stores/{shop['slug']}/orders", json=order_payload(item["id"], discount_code="NOPE"))
+    assert failed.status_code == 422 and failed.json()["detail"] == "That discount code is not valid"
+    with client.test_session_factory() as db:
+        assert [db.scalar(select(func.count(model.id))) for model in models] == before
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 5
+
+
+def test_idempotent_order_replay_is_not_limited_or_counted(client, monkeypatch):
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "order-ip", (1, 3600))
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    path = f"/stores/{shop['slug']}/orders"
+    payload = order_payload(item["id"], idempotency_key="replay-key-0123456789")
+    first = client.post(path, json=payload)
+    assert first.status_code == 201, first.text
+    with client.test_session_factory() as db:
+        before = db.scalar(select(func.count(AuthAttempt.id)))
+    replay = client.post(path, json=payload)
+    assert replay.status_code == 201 and replay.json()["order_number"] == first.json()["order_number"]
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count(AuthAttempt.id))) == before
+    assert client.post(path, json=order_payload(item["id"])).status_code == 429
+
+
+def event_count(client):
+    with client.test_session_factory() as db:
+        return db.scalar(select(func.count(StorefrontEvent.id)))
+
+
+def test_storefront_events_over_session_limit_are_dropped_silently(client, monkeypatch):
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "event-session", (2, 600))
+    shop = store(client, merchant(client))
+    path = f"/stores/{shop['slug']}/events"
+    for _ in range(3):
+        assert client.post(path, json={"session_id": "session-aaaa", "event_type": "store_view"}).status_code == 204
+    assert event_count(client) == 2
+    assert client.post(path, json={"session_id": "session-bbbb", "event_type": "store_view"}).status_code == 204
+    assert event_count(client) == 3
+
+
+def test_storefront_events_over_ip_limit_are_dropped_silently(client, monkeypatch):
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "event-ip", (2, 600))
+    shop = store(client, merchant(client))
+    for index in range(3):
+        assert client.post(f"/stores/{shop['slug']}/events", json={"session_id": f"session-{index:04d}", "event_type": "store_view"}).status_code == 204
+    assert event_count(client) == 2
+
+
+def test_429d_order_leaves_no_order_row_no_stock_change_and_no_email(client, monkeypatch):
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "order-ip", (0, 3600))  # blocked before any order work starts
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=5)
+    blocked = client.post(f"/stores/{shop['slug']}/orders", json=order_payload(item["id"]))
+    assert blocked.status_code == 429
+    assert client.get(f"/stores/{shop['slug']}/orders", headers=owner).json()["total"] == 0
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 5
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count(EmailOutbox.id)).where(EmailOutbox.event_key.like("order:%"))) == 0
+
+
+def test_order_ip_ceiling_is_shared_across_different_stores(client, monkeypatch):
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "order-ip", (2, 3600))
+    owner_a = merchant(client, "owner-a@example.com")
+    shop_a = store(client, owner_a, name="Shop A", slug="shop-a")
+    item_a = product(client, owner_a, shop_a["slug"], inventory=10)
+    buy(client, shop_a["slug"], item_a["id"], 1, 1)
+    buy(client, shop_a["slug"], item_a["id"], 1, 2)
+    owner_b = merchant(client, "owner-b@example.com")
+    shop_b = store(client, owner_b, name="Shop B", slug="shop-b")
+    item_b = product(client, owner_b, shop_b["slug"], inventory=10)
+    limited = client.post(f"/stores/{shop_b['slug']}/orders", json=order_payload(item_b["id"]))
+    assert limited.status_code == 429
+    assert client.get(f"/stores/{shop_b['slug']}").json()["products"][0]["inventory"] == 10
+
+
+def test_storefront_event_errors_do_not_consume_session_or_ip_budget(client, monkeypatch):
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "event-session", (1, 600))
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "event-ip", (1, 600))
+    shop = store(client, merchant(client))
+    for _ in range(3):
+        assert client.post("/stores/no-such-store/events", json={"session_id": "session-cccc", "event_type": "store_view"}).status_code == 404
+    for _ in range(3):
+        unavailable = client.post(f"/stores/{shop['slug']}/events", json={"session_id": "session-cccc", "event_type": "product_view", "product_id": 999999})
+        assert unavailable.status_code == 422
+    assert event_count(client) == 0
+    assert client.post(f"/stores/{shop['slug']}/events", json={"session_id": "session-cccc", "event_type": "store_view"}).status_code == 204
+    assert event_count(client) == 1
