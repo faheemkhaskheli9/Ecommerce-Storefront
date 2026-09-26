@@ -3044,7 +3044,8 @@ def test_order_history_request_is_rate_limited_per_email_and_ip(client, monkeypa
 
 def test_product_share_page_has_escaped_meta_and_json_ld(client, monkeypatch):
     monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example")
-    owner = merchant(client); shop = store(client, owner)
+    owner = merchant(client)
+    shop = store(client, owner)
     name = 'Tote </script><script>alert(1)</script> "x"'
     item = product(client, owner, shop["slug"], name=name)
     response = client.get(f"/stores/{shop['slug']}/products/{item['id']}/share")
@@ -3061,8 +3062,10 @@ def test_product_share_page_has_escaped_meta_and_json_ld(client, monkeypatch):
 
 
 def test_product_share_page_404s_for_unpublished_and_foreign_products(client):
-    owner = merchant(client); shop = store(client, owner)
-    other = merchant(client, "other@example.com"); store(client, other, "Other Shop", "other-shop")
+    owner = merchant(client)
+    shop = store(client, owner)
+    other = merchant(client, "other@example.com")
+    store(client, other, "Other Shop", "other-shop")
     item = product(client, owner, shop["slug"], inventory=0)
     sold_out = client.get(f"/stores/{shop['slug']}/products/{item['id']}/share")
     assert sold_out.status_code == 200 and "OutOfStock" in sold_out.text
@@ -3074,8 +3077,10 @@ def test_product_share_page_404s_for_unpublished_and_foreign_products(client):
 
 def test_sitemap_lists_published_product_urls(client, monkeypatch):
     monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example")
-    owner = merchant(client); shop = store(client, owner)
-    shown = product(client, owner, shop["slug"]); hidden = product(client, owner, shop["slug"], name="Draft")
+    owner = merchant(client)
+    shop = store(client, owner)
+    shown = product(client, owner, shop["slug"])
+    hidden = product(client, owner, shop["slug"], name="Draft")
     body = {"name": "Draft", "price": "25.00", "inventory": 4, "category": "", "description": "", "published": False}
     assert client.put(f"/stores/{shop['slug']}/products/{hidden['id']}", headers=owner, json=body).status_code == 200
     xml = client.get("/sitemap.xml").text
@@ -3086,7 +3091,8 @@ def test_sitemap_lists_published_product_urls(client, monkeypatch):
 
 def test_product_share_page_uses_first_variant_price_in_offers_and_meta(client, monkeypatch):
     monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example")
-    owner = merchant(client); shop = store(client, owner)
+    owner = merchant(client)
+    shop = store(client, owner)
     created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
         "name": "Cotton shirt", "price": "25.00", "inventory": 0,
         "variants": [{"name": "Small", "price": "20.00", "inventory": 2}, {"name": "Large", "inventory": 1}],
@@ -3100,7 +3106,8 @@ def test_product_share_page_uses_first_variant_price_in_offers_and_meta(client, 
 
 def test_product_share_page_image_meta_is_absolute_url_with_summary_large_image(client, tmp_path, monkeypatch):
     monkeypatch.setattr(media, "LOCAL_MEDIA_ROOT", tmp_path)
-    owner = merchant(client); shop = store(client, owner)
+    owner = merchant(client)
+    shop = store(client, owner)
     ticket = client.post(f"/stores/{shop['slug']}/media/upload-url", headers=owner, json={"content_type": "image/jpeg", "size": 4}).json()
     assert client.put(ticket["upload_url"], content=b"jpeg", headers=ticket["upload_headers"]).status_code == 200
     created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Linen bag", "price": "12.00", "image_key": ticket["key"]})
@@ -3116,7 +3123,8 @@ def test_product_share_page_image_meta_is_absolute_url_with_summary_large_image(
 
 
 def test_product_share_page_without_image_uses_summary_card_and_no_image_meta(client):
-    owner = merchant(client); shop = store(client, owner)
+    owner = merchant(client)
+    shop = store(client, owner)
     item = product(client, owner, shop["slug"])
     body = client.get(f"/stores/{shop['slug']}/products/{item['id']}/share").text
     assert '<meta name="twitter:card" content="summary">' in body
@@ -3125,7 +3133,8 @@ def test_product_share_page_without_image_uses_summary_card_and_no_image_meta(cl
 
 def test_product_share_page_canonical_follows_domain_verification(client, monkeypatch):
     monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example")
-    owner = merchant(client); shop = store(client, owner)
+    owner = merchant(client)
+    shop = store(client, owner)
     item = product(client, owner, shop["slug"])
     with client.test_session_factory() as db:
         db.query(Store).filter(Store.id == shop["id"]).update({"custom_domain": "shop.example.com", "domain_verification_token": "pending-token"})
@@ -3141,7 +3150,8 @@ def test_product_share_page_canonical_follows_domain_verification(client, monkey
 
 def test_product_share_page_escapes_quotes_ampersand_and_angle_brackets_in_description(client, monkeypatch):
     monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example")
-    owner = merchant(client); shop = store(client, owner)
+    owner = merchant(client)
+    shop = store(client, owner)
     description = 'He said "wow" & <tote> works!\nSecond line'
     created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Linen tote", "price": "25.00", "description": description})
     assert created.status_code == 201, created.text
@@ -3154,7 +3164,8 @@ def test_product_share_page_escapes_quotes_ampersand_and_angle_brackets_in_descr
 def test_product_share_page_og_url_ignores_host_and_query_and_truncates_summary(client, monkeypatch):
     monkeypatch.setenv("API_PUBLIC_URL", "https://api.example/")
     monkeypatch.delenv("PUBLIC_APP_URL", raising=False)
-    owner = merchant(client); shop = store(client, owner)
+    owner = merchant(client)
+    shop = store(client, owner)
     description = "word " * 99 + "end"
     created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Linen tote", "price": "25.00", "description": description})
     assert created.status_code == 201, created.text
@@ -3171,14 +3182,16 @@ def test_product_share_page_og_url_ignores_host_and_query_and_truncates_summary(
 
 def test_sitemap_ignores_host_header_without_public_app_url(client, monkeypatch):
     monkeypatch.delenv("PUBLIC_APP_URL", raising=False)
-    owner = merchant(client); store(client, owner)
+    owner = merchant(client)
+    store(client, owner)
     xml = client.get("/sitemap.xml", headers={"Host": "evil.example"}).text
     assert "<loc>http://localhost:8788/store.html?slug=sunday-goods</loc>" in xml and "evil.example" not in xml
 
 
 def test_product_share_page_og_url_ignores_host_without_api_public_url(client, monkeypatch):
     monkeypatch.delenv("API_PUBLIC_URL", raising=False)
-    owner = merchant(client); shop = store(client, owner)
+    owner = merchant(client)
+    shop = store(client, owner)
     item = product(client, owner, shop["slug"])
     body = client.get(f"/stores/{shop['slug']}/products/{item['id']}/share", headers={"Host": "evil.example"}).text
     assert "evil.example" not in body and 'content="http://127.0.0.1:8000/stores/' in body
@@ -3186,7 +3199,8 @@ def test_product_share_page_og_url_ignores_host_without_api_public_url(client, m
 
 def test_sitemap_lists_store_without_published_products_once(client, monkeypatch):
     monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example")
-    owner = merchant(client); store(client, owner)
+    owner = merchant(client)
+    store(client, owner)
     xml = client.get("/sitemap.xml").text
     assert xml.count("<loc>https://shop.example/store.html?slug=sunday-goods</loc>") == 1 and "product=" not in xml
 
@@ -3224,7 +3238,9 @@ def test_catalog_filters_q_category_and_in_stock(client):
     scarf = add_product(client, owner, shop["slug"], name="wool scarf", description="soft linen blend", category="wear")
     shirt = add_product(client, owner, shop["slug"], name="cotton shirt", category="wear", inventory=0, variants=[{"name": "small", "inventory": 3}])
     add_product(client, owner, shop["slug"], name="clearance coat", category="clearance", published=False)
-    ids = lambda **params: {item["id"] for item in catalog(client, shop["slug"], **params)["items"]}
+    def ids(**params):
+        return {item["id"] for item in catalog(client, shop["slug"], **params)["items"]}
+
     assert ids(q="LINEN") == {tote["id"], scarf["id"]}
     assert ids(q="blend") == {scarf["id"]}
     assert ids(q="%") == set() and ids(q="_") == set()
@@ -3253,7 +3269,9 @@ def test_catalog_sorts_by_name_and_price(client):
     b = add_product(client, owner, shop["slug"], name="beta", price="5.00")
     a = add_product(client, owner, shop["slug"], name="alpha", price="9.00")
     b2 = add_product(client, owner, shop["slug"], name="beta", price="5.00")
-    order = lambda sort: [item["id"] for item in catalog(client, shop["slug"], sort=sort)["items"]]
+    def order(sort):
+        return [item["id"] for item in catalog(client, shop["slug"], sort=sort)["items"]]
+
     assert order("name") == [a["id"], b["id"], b2["id"]]
     assert order("price") == [b["id"], b2["id"], a["id"]]
     assert order("newest") == [b2["id"], a["id"], b["id"]]

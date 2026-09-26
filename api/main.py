@@ -1929,7 +1929,9 @@ def product_share_page(slug: str, product_id: int, request: Request, db: Session
           **({"image": [image]} if image else {}), "url": target,
           "offers": {"@type": "Offer", "price": price, "priceCurrency": store.currency,
                      "availability": f"https://schema.org/{'InStock' if in_stock else 'OutOfStock'}", "url": target}}
-    e = lambda value: escape(str(value), quote=True)
+    def e(value):
+        return escape(str(value), quote=True)
+
     title = f"{product.name} · {store.name}"
     summary = description if len(description) <= 200 else description[:200].rsplit(" ", 1)[0].rstrip() + "…"
     image_meta = f'<meta property="og:image" content="{e(image)}"><meta name="twitter:image" content="{e(image)}">' if image else ""
