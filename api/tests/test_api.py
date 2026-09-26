@@ -24,9 +24,9 @@ def test_public_catalog_and_tenant_isolation(client):
     stranger = merchant(client, "other@example.com")
     shop = store(client, owner)
     item = product(client, owner, shop["slug"])
-    public = client.get(f"/stores/{shop['slug']}")
+    public = client.get(f"/stores/{shop['slug']}/catalog")
     assert public.status_code == 200
-    assert public.json()["products"][0]["id"] == item["id"]
+    assert public.json()["items"][0]["id"] == item["id"]
     assert client.get(f"/stores/{shop['slug']}/products", headers=stranger).status_code == 404
     assert client.post(f"/stores/{shop['slug']}/products", headers=stranger, json={"name": "Stolen", "price": "1.00"}).status_code == 404
 
@@ -56,7 +56,7 @@ def test_customer_order_uses_database_price_and_updates_stock(client):
     assert result.status_code == 201, result.text
     assert result.json()["total"] == 39.9
     assert result.json()["payment_method"] == "cash_on_delivery"
-    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 1
+    assert client.get(f"/stores/{shop['slug']}/catalog").json()["items"][0]["inventory"] == 1
     headers = owner
     orders = client.get(f"/stores/{shop['slug']}/orders", headers=headers)
     assert orders.status_code == 200 and orders.json()["items"][0]["buyer_name"] == "Ayesha Malik"
@@ -117,7 +117,7 @@ def test_owner_can_advance_order_status_but_another_tenant_cannot(client):
     order = client.post(f"/stores/{shop['slug']}/orders", json=payload).json()
     assert client.patch(f"/stores/{shop['slug']}/orders/{order['order_number']}?status=confirmed", headers=headers).json()["status"] == "confirmed"
     assert client.patch(f"/stores/{shop['slug']}/orders/{order['order_number']}?status=cancelled", headers=headers).json()["status"] == "cancelled"
-    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 4
+    assert client.get(f"/stores/{shop['slug']}/catalog").json()["items"][0]["inventory"] == 4
     assert client.patch(f"/stores/{shop['slug']}/orders/{order['order_number']}?status=completed", headers=headers).status_code == 409
     stranger = merchant(client, "other@example.com")
     assert client.patch(f"/stores/{shop['slug']}/orders/{order['order_number']}?status=shipped", headers=stranger).status_code == 404
@@ -154,7 +154,7 @@ def test_checkout_calculates_discount_tax_shipping_and_notifications(client):
     assert result.json()["total"] == 199 and result.json()["currency"] == "PKR"
     duplicate = client.post(f"/stores/{shop['slug']}/orders", json=payload)
     assert duplicate.status_code == 201 and duplicate.json()["order_number"] == result.json()["order_number"]
-    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 2
+    assert client.get(f"/stores/{shop['slug']}/catalog").json()["items"][0]["inventory"] == 2
     assert client.get(f"/stores/{shop['slug']}/notifications", headers=owner).json()[0]["kind"] == "new_order"
     assert client.patch(f"/stores/{shop['slug']}/notifications/read", headers=owner).json()["marked_read"]
     assert client.get(f"/stores/{shop['slug']}/notifications", headers=owner).json()[0]["is_read"] is True
@@ -491,7 +491,7 @@ def test_product_variants_control_checkout_price_stock_and_cancellation(client):
     assert created.status_code == 201, created.text
     product_data = created.json()
     small, large = product_data["variants"]
-    public = client.get(f"/stores/{shop['slug']}").json()["products"][0]
+    public = client.get(f"/stores/{shop['slug']}/catalog").json()["items"][0]
     assert len(public["variants"]) == 2
     payload = {"buyer_name":"Buyer Name","buyer_email":"buyer@example.com","buyer_phone":"555-0100","delivery_address":"9 Main Street","items":[{"product_id":product_data["id"],"variant_id":small["id"],"quantity":2}]}
     order = client.post(f"/stores/{shop['slug']}/orders", json=payload)
@@ -775,7 +775,7 @@ def test_low_stock_alert_not_duplicated_on_idempotent_checkout_retry(client):
     assert retry.status_code == 201 and retry.json()["order_number"] == first.json()["order_number"]
     notes, emails = low_stock_alerts(client)
     assert len(notes) == 1 and len(emails) == 1
-    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 2
+    assert client.get(f"/stores/{shop['slug']}/catalog").json()["items"][0]["inventory"] == 2
 
 
 def test_order_cancellation_restock_does_not_fire_low_stock_alert(client):
@@ -787,5 +787,138 @@ def test_order_cancellation_restock_does_not_fire_low_stock_alert(client):
     assert len(low_stock_alerts(client)[0]) == 1
     cancelled = client.patch(f"/stores/{shop['slug']}/orders/{number}?status=cancelled", headers=owner)
     assert cancelled.status_code == 200, cancelled.text
-    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 5
+    assert client.get(f"/stores/{shop['slug']}/catalog").json()["items"][0]["inventory"] == 5
     assert len(low_stock_alerts(client)[0]) == 1
+
+
+def add_product(client, headers, slug, **fields):
+    response = client.post(f"/stores/{slug}/products", headers=headers, json={"price": "10.00", "inventory": 1, **fields})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def catalog(client, slug, **params):
+    response = client.get(f"/stores/{slug}/catalog", params=params)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_catalog_excludes_unpublished_and_strips_private_fields(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    shown = add_product(client, owner, shop["slug"], name="linen tote", category="bags", variants=[{"name": "small", "sku": "TOTE-S", "inventory": 2}])
+    add_product(client, owner, shop["slug"], name="draft scarf", category="drafts", published=False)
+    add_product(client, owner, shop["slug"], name="plain cup", category="")
+    body = catalog(client, shop["slug"])
+    assert [item["id"] for item in body["items"]][-1] == shown["id"] and body["total"] == 2
+    item = next(item for item in body["items"] if item["id"] == shown["id"])
+    assert "image_key" not in item and "pending_image_url" not in item and "sku" not in item["variants"][0]
+    public = client.get(f"/stores/{shop['slug']}").json()
+    assert "products" not in public and public["categories"] == ["bags"]
+
+
+def test_catalog_filters_q_category_and_in_stock(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    tote = add_product(client, owner, shop["slug"], name="linen tote", category="bags", inventory=0)
+    scarf = add_product(client, owner, shop["slug"], name="wool scarf", description="soft linen blend", category="wear")
+    shirt = add_product(client, owner, shop["slug"], name="cotton shirt", category="wear", inventory=0, variants=[{"name": "small", "inventory": 3}])
+    add_product(client, owner, shop["slug"], name="clearance coat", category="clearance", published=False)
+    ids = lambda **params: {item["id"] for item in catalog(client, shop["slug"], **params)["items"]}
+    assert ids(q="LINEN") == {tote["id"], scarf["id"]}
+    assert ids(q="blend") == {scarf["id"]}
+    assert ids(q="%") == set() and ids(q="_") == set()
+    assert ids(category="wear") == {scarf["id"], shirt["id"]} and ids(category="wea") == set()
+    assert ids(in_stock="true") == {scarf["id"], shirt["id"]}
+    assert ids(q="linen", in_stock="true", category="wear") == {scarf["id"]}
+    assert catalog(client, shop["slug"], q="linen")["total"] == 2
+    # "clearance" only exists on an unpublished product: the category filter must not leak it.
+    assert ids(category="clearance") == set() and catalog(client, shop["slug"], category="clearance")["total"] == 0
+    assert catalog(client, shop["slug"], category="wear")["total"] == 2
+
+
+def test_catalog_in_stock_ignores_base_inventory_when_variants_sold_out(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    # Checkout requires a variant once a product has any, so its base inventory can never sell.
+    socks = add_product(client, owner, shop["slug"], name="wool socks", inventory=5,
+                        variants=[{"name": "small", "inventory": 0}, {"name": "large", "inventory": 0}])
+    assert catalog(client, shop["slug"], in_stock="true")["items"] == []
+    assert [item["id"] for item in catalog(client, shop["slug"])["items"]] == [socks["id"]]
+
+
+def test_catalog_sorts_by_name_and_price(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    b = add_product(client, owner, shop["slug"], name="beta", price="5.00")
+    a = add_product(client, owner, shop["slug"], name="alpha", price="9.00")
+    b2 = add_product(client, owner, shop["slug"], name="beta", price="5.00")
+    order = lambda sort: [item["id"] for item in catalog(client, shop["slug"], sort=sort)["items"]]
+    assert order("name") == [a["id"], b["id"], b2["id"]]
+    assert order("price") == [b["id"], b2["id"], a["id"]]
+    assert order("newest") == [b2["id"], a["id"], b["id"]]
+
+
+def test_catalog_name_sort_is_case_insensitive(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    # Raw byte/ASCII order would put every uppercase letter before any lowercase one
+    # (e.g. "Banana" < "Zebra" < "apple"), so this only passes if the sort lowercases first.
+    zebra = add_product(client, owner, shop["slug"], name="Zebra print scarf")
+    apple = add_product(client, owner, shop["slug"], name="apple basket")
+    banana = add_product(client, owner, shop["slug"], name="Banana clip")
+    assert [item["id"] for item in catalog(client, shop["slug"], sort="name")["items"]] == [apple["id"], banana["id"], zebra["id"]]
+
+
+def test_catalog_pagination_boundaries(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    made = [add_product(client, owner, shop["slug"], name=f"item {n}", price=f"{n + 1}.00")["id"] for n in range(5)]
+    seen, before = [], None
+    while True:
+        page = catalog(client, shop["slug"], limit=2, **({"before_id": before} if before else {}))
+        seen += [item["id"] for item in page["items"]]
+        assert page["next_offset"] is None and page["total"] == 5
+        before = page["next_before_id"]
+        if before is None:
+            break
+    assert seen == made[::-1]
+    assert catalog(client, shop["slug"], limit=5)["next_before_id"] is None
+    seen, offset = [], 0
+    while offset is not None:
+        page = catalog(client, shop["slug"], sort="price", limit=2, offset=offset)
+        seen += [item["id"] for item in page["items"]]
+        assert page["next_before_id"] is None
+        offset = page["next_offset"]
+    assert seen == made
+    assert catalog(client, shop["slug"], sort="price", limit=5)["next_offset"] is None
+    path = f"/stores/{shop['slug']}/catalog"
+    for params in ({"offset": 2}, {"sort": "price", "before_id": 3}, {"sort": "name", "offset": 5001}, {"sort": "name", "offset": -1},
+                   {"limit": 0}, {"sort": "price", "limit": 0}, {"limit": 201}, {"sort": "price", "limit": 201}, {"sort": "name", "limit": 201},
+                   {"sort": "bogus"}, {"ids": list(range(1, 202))}):
+        assert client.get(path, params=params).status_code == 422, params
+
+
+def test_catalog_tenant_isolation(client):
+    owner = merchant(client)
+    stranger = merchant(client, "other@example.com")
+    shop = store(client, owner)
+    other_shop = store(client, stranger, "Other Goods", "other-goods")
+    mine = add_product(client, owner, shop["slug"], name="linen tote")
+    theirs = add_product(client, stranger, other_shop["slug"], name="linen tote")
+    assert [item["id"] for item in catalog(client, shop["slug"], ids=[mine["id"], theirs["id"]])["items"]] == [mine["id"]]
+    assert client.get("/stores/no-such-shop/catalog").status_code == 404
+    assert client.get(f"/stores/{shop['slug']}/products").status_code == 401
+
+
+def test_catalog_ids_returns_cart_products_beyond_first_page(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    made = [add_product(client, owner, shop["slug"], name=f"item {n}")["id"] for n in range(30)]
+    first_page = {item["id"] for item in catalog(client, shop["slug"], limit=24)["items"]}
+    wanted = [made[0], made[1], made[29]]
+    assert made[0] not in first_page
+    assert {item["id"] for item in catalog(client, shop["slug"], ids=wanted, limit=200)["items"]} == set(wanted)
+    # A bag line for a product the owner has since unpublished must not resolve.
+    hidden = add_product(client, owner, shop["slug"], name="retired item", published=False)
+    assert {item["id"] for item in catalog(client, shop["slug"], ids=[made[0], hidden["id"]], limit=200)["items"]} == {made[0]}

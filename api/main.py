@@ -11,11 +11,13 @@ import secrets
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response, Request
+from typing import Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import ValidationError
-from sqlalchemy import func, select, text
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from database import SessionLocal, get_db
 from models import AuditLog, AuthAttempt, CallSignal, Conversation, EmailOutbox, EmailVerificationToken, LoginSession, Message, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
@@ -143,7 +145,16 @@ def product_payload(product: Product):
             "variants": [{"id": v.id, "name": v.name, "sku": v.sku, "price": float(v.price) if v.price is not None else None, "inventory": v.inventory} for v in product.variants]}
 
 
-def store_payload(store: Store, include_products=False):
+def public_product_payload(product: Product):
+    result = product_payload(product)
+    result.pop("image_key", None)
+    result.pop("pending_image_url", None)
+    for variant in result["variants"]:
+        variant.pop("sku", None)
+    return result
+
+
+def store_payload(store: Store):
     result = {"id": store.id, "name": store.name, "slug": store.slug, "description": store.description,
               "template": store.template, "palette": store.palette, "currency": store.currency,
               "shipping_fee": float(store.shipping_fee or 0), "tax_rate": float(store.tax_rate or 0),
@@ -151,9 +162,6 @@ def store_payload(store: Store, include_products=False):
               "seo_title": store.seo_title or "", "seo_description": store.seo_description or "",
               "low_stock_threshold": store.low_stock_threshold or 0, "retention_days": store.retention_days or 0,
               "custom_domain": store.custom_domain or "", "domain_verified": bool(store.custom_domain and not store.domain_verification_token)}
-    if include_products:
-        result["products"] = [product_payload(p) for p in store.products if p.published]
-        result["categories"] = sorted({p.category for p in store.products if p.published})
     return result
 
 
@@ -396,17 +404,15 @@ def create_store(data: StoreCreate, user: User = Depends(current_user), db: Sess
 
 @app.get("/stores/{slug}")
 def public_store(slug: str, db: Session = Depends(get_db)):
-    store = db.scalars(select(Store).options(joinedload(Store.products)).where(Store.slug == slug.lower())).unique().first()
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
     if not store:
         raise HTTPException(404, "This store could not be found")
-    result = store_payload(store, include_products=True)
+    result = store_payload(store)
     result.pop("discount_code", None)
     result.pop("low_stock_threshold", None)
-    for item in result["products"]:
-        item.pop("image_key", None)
-        item.pop("pending_image_url", None)
-        for variant in item.get("variants", []):
-            variant.pop("sku", None)
+    # Products are paged through /stores/{slug}/catalog; only the filter options ride along here.
+    result["categories"] = list(db.scalars(select(Product.category).distinct().where(
+        Product.store_id == store.id, Product.published.is_(True), Product.category != "").order_by(Product.category)))
     return result
 
 
@@ -601,6 +607,51 @@ def store_products(slug: str, limit: int = PAGE_LIMIT_DEFAULT, before_id: int | 
     products, next_id = keyset_page(db, select(Product).where(Product.store_id == store.id), Product.id, limit, before_id)
     total = db.scalar(select(func.count(Product.id)).where(Product.store_id == store.id))
     return {"items": [product_payload(product) for product in products], "next_before_id": next_id, "total": int(total)}
+
+
+CATALOG_OFFSET_MAX = 5000
+
+
+@app.get("/stores/{slug}/catalog")
+def public_catalog(slug: str, q: str = Query("", max_length=100), category: str | None = Query(None, max_length=80), in_stock: bool = False,
+                   sort: Literal["newest", "name", "price"] = "newest", before_id: int | None = None, offset: int = 0,
+                   limit: int = PAGE_LIMIT_DEFAULT, ids: list[int] | None = Query(None), db: Session = Depends(get_db)):
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    conditions = [Product.store_id == store.id, Product.published.is_(True)]
+    if q.strip():
+        conditions.append(or_(Product.name.icontains(q.strip(), autoescape=True), Product.description.icontains(q.strip(), autoescape=True)))
+    if category:
+        conditions.append(Product.category == category)
+    if in_stock:
+        # Checkout requires a variant when a product has any, so base inventory only counts for variant-less products.
+        conditions.append(or_(and_(~Product.variants.any(), Product.inventory > 0), Product.variants.any(ProductVariant.inventory > 0)))
+    if ids is not None:
+        if len(ids) > PAGE_LIMIT_MAX:
+            raise HTTPException(422, f"Request at most {PAGE_LIMIT_MAX} ids")
+        conditions.append(Product.id.in_(ids))
+    stmt = select(Product).options(selectinload(Product.variants)).where(*conditions)
+    total = db.scalar(select(func.count(Product.id)).where(*conditions))
+    next_offset = None
+    if sort == "newest":
+        if offset:
+            raise HTTPException(422, "Use before_id to page the newest listing")
+        products, next_id = keyset_page(db, stmt, Product.id, limit, before_id)
+    else:
+        # ponytail: offset paging for name/price, capped at CATALOG_OFFSET_MAX; switch to a (col, id) keyset cursor if deep paging matters.
+        if before_id is not None:
+            raise HTTPException(422, "Use offset to page a sorted listing")
+        if not 0 <= offset <= CATALOG_OFFSET_MAX:
+            raise HTTPException(422, f"offset must be between 0 and {CATALOG_OFFSET_MAX}")
+        if not 1 <= limit <= PAGE_LIMIT_MAX:
+            raise HTTPException(422, f"limit must be between 1 and {PAGE_LIMIT_MAX}")
+        # ponytail: price sort uses the base price while cards show the first variant's price; sort by min variant price if that confuses shoppers.
+        column = func.lower(Product.name) if sort == "name" else Product.price
+        rows = db.scalars(stmt.order_by(column, Product.id).offset(offset).limit(limit + 1)).all()
+        products, next_id = rows[:limit], None
+        next_offset = offset + limit if len(rows) > limit else None
+    return {"items": [public_product_payload(product) for product in products], "next_before_id": next_id, "next_offset": next_offset, "total": int(total)}
 
 
 @app.post("/stores/{slug}/media/upload-url")
