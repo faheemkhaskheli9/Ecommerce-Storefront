@@ -19,7 +19,6 @@ The product is currently optimized for early sellers who need a fast path from a
 - Online card, wallet, or bank payment processing.
 - Marketplace-wide product discovery across multiple merchants.
 - Automatic shipping labels, carrier integrations, payouts, refunds, or settlement reports.
-- Merchant team roles, staff permissions, or email verification.
 - Automatic custom-domain DNS provisioning.
 - Native mobile apps.
 - Full CRM, marketing automation, or abandoned-cart recovery.
@@ -227,9 +226,12 @@ A deployment or support owner responsible for production configuration, uptime, 
 
 Core persisted entities:
 
-- `User`: merchant account identity and password hash.
+- `User`: merchant account identity, password hash, and email verification time.
 - `LoginSession`: revocable auth session.
 - `PasswordResetToken`: one-time password reset credential.
+- `EmailVerificationToken`: one-time email verification credential.
+- `StoreMember`: team invite and role for a store; a role applies only once the invited account's email is verified.
+- `AuthAttempt`: HMAC-digested rate-limit record for sign-in, registration, reset, and verification requests.
 - `Store`: tenant/store profile, design, commerce settings, SEO settings, domain settings, and low-stock threshold.
 - `Product`: store-scoped catalog item.
 - `ProductVariant`: product option with optional SKU, price override, and inventory.
@@ -239,9 +241,10 @@ Core persisted entities:
 - `EmailOutbox`: queued transactional email.
 - `OrderLookupAttempt`: rate-limiting record for customer tracking.
 - `Conversation`: private customer-merchant thread tied to an order.
-- `Message`: text message in a conversation.
+- `Message`: text message in a conversation, with an optional attachment key (API only; no UI yet).
 - `CallSignal`: short-lived WebRTC signaling payload.
 - `AuditLog`: tenant-scoped record of sensitive actions.
+- `StorefrontEvent`: anonymous storefront funnel event (store view, product view, cart add, checkout start/complete) keyed by a browser session id.
 
 ## 10. Technical Architecture
 
@@ -315,11 +318,11 @@ Key endpoint groups:
 
 ### Near-Term Enhancements
 
-- Email verification for merchant accounts.
-- Merchant team roles and staff permissions.
-- Better import tooling, including image import and variant import.
-- Configurable retention/export/delete workflows for messages and audit logs.
-- Improved analytics with conversion funnel and abandoned cart signals.
+- Shipped: email verification for merchant accounts; merchant team roles and staff permissions; CSV variant import and image URL capture; per-store retention period for messages and audit logs; funnel event collection and API totals.
+- Show the conversion funnel in the dashboard and count completed orders from order records.
+- Import images from captured URLs into R2 (today they are listed as missing images for re-upload).
+- Retention export before delete, and scheduled retention instead of a manual apply.
+- Abandoned cart signals.
 
 ### Future Enhancements
 
