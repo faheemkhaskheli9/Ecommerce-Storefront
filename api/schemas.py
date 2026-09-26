@@ -43,6 +43,8 @@ class CommerceSettingsUpdate(BaseModel):
     discount_percent: Decimal = Field(default=Decimal("0.00"), ge=0, le=100, max_digits=5, decimal_places=2)
     seo_title: str = Field(default="", max_length=70)
     seo_description: str = Field(default="", max_length=160)
+    low_stock_threshold: int | None = Field(default=None, ge=0, le=1000000)
+    retention_days: int | None = Field(default=None, ge=0, le=3650)
 
 
 class ProductVariantInput(BaseModel):
@@ -60,6 +62,7 @@ class ProductCreate(BaseModel):
     price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
     inventory: int = Field(default=0, ge=0, le=1000000)
     image_key: str | None = Field(default=None, max_length=180)
+    pending_image_url: str | None = Field(default=None, max_length=500)
     published: bool = True
     variants: list[ProductVariantInput] = Field(default_factory=list, max_length=30)
 
@@ -88,6 +91,7 @@ class ProductUpdate(BaseModel):
     price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
     inventory: int = Field(default=0, ge=0, le=1000000)
     image_key: str | None = Field(default=None, max_length=180)
+    pending_image_url: str | None = Field(default=None, max_length=500)
     published: bool = True
     variants: list[ProductVariantInput] | None = Field(default=None, max_length=30)
 
@@ -130,3 +134,29 @@ class ConversationStart(BaseModel):
 
 class MessageCreate(BaseModel):
     body: str = Field(min_length=1, max_length=2000)
+    attachment_key: str | None = Field(default=None, max_length=180)
+    attachment_name: str | None = Field(default=None, max_length=160)
+    attachment_type: str | None = Field(default=None, max_length=60)
+
+
+class EmailVerificationConfirm(BaseModel):
+    token: str = Field(min_length=32, max_length=128)
+
+
+class StoreMemberCreate(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    role: str = Field(pattern=r"^(manager|fulfillment|support)$")
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        value = value.strip().lower()
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+            raise ValueError("Enter a valid email address")
+        return value
+
+
+class StorefrontEventCreate(BaseModel):
+    session_id: str = Field(min_length=8, max_length=80, pattern=r"^[A-Za-z0-9_.:-]+$")
+    event_type: str = Field(pattern=r"^(store_view|product_view|cart_add|checkout_start|checkout_complete)$")
+    product_id: int | None = Field(default=None, gt=0)

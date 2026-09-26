@@ -1,8 +1,9 @@
 import media
 import json
 import main as api_main
-from models import EmailOutbox
-from sqlalchemy import select
+from datetime import datetime, timezone
+from models import AuthAttempt, EmailOutbox, Product
+from sqlalchemy import func, select
 from conftest import merchant, product, store
 
 
@@ -58,7 +59,7 @@ def test_customer_order_uses_database_price_and_updates_stock(client):
     assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 1
     headers = owner
     orders = client.get(f"/stores/{shop['slug']}/orders", headers=headers)
-    assert orders.status_code == 200 and orders.json()[0]["buyer_name"] == "Ayesha Malik"
+    assert orders.status_code == 200 and orders.json()["items"][0]["buyer_name"] == "Ayesha Malik"
 
 
 def test_order_rejects_out_of_stock_and_products_cannot_cross_stores(client):
@@ -264,6 +265,137 @@ def test_customer_order_lookup_is_rate_limited(client):
     assert limited.headers["retry-after"] == "900"
 
 
+def test_login_is_rate_limited_per_email_and_ip_without_leaking_existence(client, monkeypatch):
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "login-ip", (100, 900))  # isolate the per-email-per-ip bucket
+    merchant(client)
+    for email in ("owner@example.com", "missing@example.com"):
+        for _ in range(10):
+            assert client.post("/auth/login", json={"email": email, "password": "wrong-password-00"}).status_code == 401
+    limited = client.post("/auth/login", json={"email": "owner@example.com", "password": "correct-horse-30"})
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"] == "900"
+    assert client.post("/auth/login", json={"email": "MISSING@example.com", "password": "wrong-password-00"}).status_code == 429
+
+
+def test_login_ip_limit_spans_emails(client):
+    for index in range(20):
+        assert client.post("/auth/login", json={"email": f"nobody{index}@example.com", "password": "wrong-password-00"}).status_code == 401
+    assert client.post("/auth/login", json={"email": "fresh@example.com", "password": "wrong-password-00"}).status_code == 429
+
+
+def test_successful_login_does_not_consume_and_resets_email_budget(client):
+    merchant(client)
+    for attempt in [("wrong-password-00", 401)] * 9 + [("correct-horse-30", 200)] + [("wrong-password-00", 401)] * 9:
+        password, expected = attempt
+        assert client.post("/auth/login", json={"email": "owner@example.com", "password": password}).status_code == expected
+
+
+def test_register_is_rate_limited_per_ip(client):
+    for index in range(10):
+        merchant(client, f"owner{index}@example.com")
+    limited = client.post("/auth/register", json={"email": "late@example.com", "password": "correct-horse-30"})
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"] == "3600"
+
+
+def test_password_reset_request_is_rate_limited_before_lookup(client):
+    merchant(client)
+    for index in range(10):
+        email = "owner@example.com" if index % 2 else f"missing{index}@example.com"
+        assert client.post("/auth/password-reset/request", json={"email": email}).status_code == 200
+    for email in ("owner@example.com", "missing@example.com"):
+        assert client.post("/auth/password-reset/request", json={"email": email}).status_code == 429
+
+
+def test_client_ip_prefers_trusted_headers_only_in_production(monkeypatch):
+    from starlette.requests import Request
+
+    def request(*headers):
+        return Request({"type": "http", "headers": [(name.encode(), value.encode()) for name, value in headers], "client": ("10.0.0.1", 1234)})
+
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    assert api_main.client_ip(request(("cf-connecting-ip", " 9.9.9.9 "), ("x-forwarded-for", "6.6.6.6, 1.2.3.4"))) == "9.9.9.9"
+    assert api_main.client_ip(request(("x-forwarded-for", "6.6.6.6, 1.2.3.4"))) == "1.2.3.4"
+    assert api_main.client_ip(request()) == "10.0.0.1"
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.delenv("RENDER", raising=False)
+    assert api_main.client_ip(request(("cf-connecting-ip", "9.9.9.9"), ("x-forwarded-for", "6.6.6.6"))) == "10.0.0.1"
+    monkeypatch.delenv("ENVIRONMENT")
+    monkeypatch.setenv("RENDER", "true")  # a Render deploy missing ENVIRONMENT must still see real client IPs
+    assert api_main.client_ip(request(("cf-connecting-ip", "9.9.9.9"))) == "9.9.9.9"
+    assert api_main.client_ip(request(("x-forwarded-for", "6.6.6.6, 1.2.3.4"))) == "1.2.3.4"
+
+
+def test_attacker_elsewhere_cannot_lock_owner_out(client, monkeypatch):
+    merchant(client)
+    monkeypatch.setattr(api_main, "client_ip", lambda request: "10.0.0.1")
+    for _ in range(10):
+        assert client.post("/auth/login", json={"email": "owner@example.com", "password": "wrong-password-00"}).status_code == 401
+    assert client.post("/auth/login", json={"email": "owner@example.com", "password": "correct-horse-30"}).status_code == 429
+    monkeypatch.setattr(api_main, "client_ip", lambda request: "10.0.0.2")
+    assert client.post("/auth/login", json={"email": "owner@example.com", "password": "correct-horse-30"}).status_code == 200
+
+
+def rotating_ips(monkeypatch):
+    counter = iter(range(1, 10_000))
+    monkeypatch.setattr(api_main, "client_ip", lambda request: f"10.1.0.{next(counter)}")
+
+
+def test_login_email_ceiling_stops_distributed_spraying(client, monkeypatch):
+    merchant(client)
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "login-email", (3, 900))
+    rotating_ips(monkeypatch)
+    for _ in range(3):
+        assert client.post("/auth/login", json={"email": "owner@example.com", "password": "wrong-password-00"}).status_code == 401
+    assert client.post("/auth/login", json={"email": "owner@example.com", "password": "correct-horse-30"}).status_code == 429
+
+
+def test_password_reset_clears_login_email_ceiling(client, monkeypatch):
+    merchant(client)
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "login-email", (3, 900))
+    rotating_ips(monkeypatch)
+    for _ in range(3):
+        client.post("/auth/login", json={"email": "owner@example.com", "password": "wrong-password-00"})
+    assert client.post("/auth/login", json={"email": "owner@example.com", "password": "correct-horse-30"}).status_code == 429
+    assert client.post("/auth/password-reset/request", json={"email": "owner@example.com"}).status_code == 200
+    with client.test_session_factory() as db:
+        message = db.scalar(select(EmailOutbox).where(EmailOutbox.recipient == "owner@example.com", EmailOutbox.event_key.like("password-reset:%")))
+        token = message.body.split("token=", 1)[1].split()[0]
+    assert client.post("/auth/password-reset/confirm", json={"token": token, "new_password": "new-secure-password-44"}).status_code == 204
+    assert client.post("/auth/login", json={"email": "owner@example.com", "password": "new-secure-password-44"}).status_code == 200
+
+
+def test_email_verification_request_is_rate_limited_per_user(client):
+    headers = merchant(client)
+    for _ in range(5):
+        assert client.post("/auth/email-verification/request", headers=headers).status_code == 200
+    assert client.post("/auth/email-verification/request", headers=headers).status_code == 429
+
+
+def test_rate_limited_login_records_no_attempt(client):
+    merchant(client)
+    for _ in range(10):
+        client.post("/auth/login", json={"email": "owner@example.com", "password": "wrong-password-00"})
+    with client.test_session_factory() as db:
+        before = db.scalar(select(func.count(AuthAttempt.id)))
+    assert client.post("/auth/login", json={"email": "owner@example.com", "password": "wrong-password-00"}).status_code == 429
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count(AuthAttempt.id))) == before
+
+
+def test_order_lookup_buckets_follow_forwarded_ip_in_production(client, monkeypatch):
+    owner = merchant(client)
+    shop = store(client, owner)
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    path = f"/stores/{shop['slug']}/orders/track"
+    params = {"order_number": "MISSING1", "email": "buyer@example.com", "phone": "555"}
+    for _ in range(10):
+        assert client.get(path, params=params, headers={"X-Forwarded-For": "7.7.7.7"}).status_code == 404
+    assert client.get(path, params=params, headers={"X-Forwarded-For": "7.7.7.7"}).status_code == 429
+    assert client.get(path, params=params, headers={"X-Forwarded-For": "8.8.8.8"}).status_code == 404
+
+
 def test_private_order_conversation_and_call_signaling_are_tenant_scoped(client):
     owner = merchant(client)
     stranger = merchant(client, "stranger@example.com")
@@ -312,7 +444,7 @@ def test_csv_import_export_and_security_headers(client):
                        content="name,price,inventory\n=HYPERLINK(\"https://bad\"),10,1\n").status_code == 201
     exported = client.get(f"{path}/exports/products.csv", headers=owner).text
     assert "'=HYPERLINK" in exported
-    item = client.get(f"{path}/products", headers=owner).json()[0]
+    item = client.get(f"{path}/products", headers=owner).json()["items"][0]
     order = client.post(f"{path}/orders", json={"buyer_name":"Buyer Name","buyer_email":"buyer@example.com",
                               "buyer_phone":"555-0100","delivery_address":"9 Main Street",
                               "items":[{"product_id":item["id"],"quantity":1}]}).json()
@@ -368,9 +500,67 @@ def test_product_variants_control_checkout_price_stock_and_cancellation(client):
     exhausted = client.post(f"/stores/{shop['slug']}/orders", json={**payload,"buyer_email":"other@example.com","buyer_phone":"555-0101"})
     assert exhausted.status_code == 409
     assert client.patch(f"/stores/{shop['slug']}/orders/{order.json()['order_number']}?status=cancelled", headers=owner).status_code == 200
-    refreshed = client.get(f"/stores/{shop['slug']}/products", headers=owner).json()[0]
+    refreshed = client.get(f"/stores/{shop['slug']}/products", headers=owner).json()["items"][0]
     assert next(v for v in refreshed["variants"] if v["id"] == small["id"])["inventory"] == 2
     missing_choice = client.post(f"/stores/{shop['slug']}/orders", json={"buyer_name":"Buyer Name","buyer_email":"last@example.com","delivery_address":"9 Main Street","items":[{"product_id":product_data["id"],"quantity":1}]})
     assert missing_choice.status_code == 422
     invalid_variant = client.post(f"/stores/{shop['slug']}/orders", json={"buyer_name":"Buyer Name","buyer_email":"last@example.com","delivery_address":"9 Main Street","items":[{"product_id":product_data["id"],"variant_id":99999,"quantity":1}]})
     assert invalid_variant.status_code == 422
+
+
+def test_merchant_orders_are_paged_newest_first_by_id_cursor(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    path = f"/stores/{shop['slug']}"
+    tote = product(client, owner, shop["slug"], inventory=10)
+    mug = product(client, owner, shop["slug"], name="Clay mug", inventory=10)
+    placed = []
+    for n, items in enumerate([[tote], [tote, mug], [tote]]):
+        created = client.post(f"{path}/orders", json={"buyer_name": "Buyer Name", "buyer_email": f"buyer{n}@example.com", "delivery_address": "9 Main Street",
+                                                     "items": [{"product_id": item["id"], "quantity": 1} for item in items]})
+        assert created.status_code == 201, created.text
+        placed.append(created.json()["order_number"])
+    first = client.get(f"{path}/orders?limit=2", headers=owner).json()
+    assert [o["order_number"] for o in first["items"]] == [placed[2], placed[1]]
+    assert first["total"] == 3 and first["next_before_id"] is not None
+    assert len(first["items"][1]["items"]) == 2  # joinedload collection is not cut by LIMIT
+    second = client.get(f"{path}/orders?limit=2&before_id={first['next_before_id']}", headers=owner).json()
+    assert [o["order_number"] for o in second["items"]] == [placed[0]] and second["next_before_id"] is None
+
+
+def test_list_limit_and_cursor_are_validated(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    for endpoint in ("products", "orders"):
+        path = f"/stores/{shop['slug']}/{endpoint}"
+        assert client.get(f"{path}?limit=0", headers=owner).status_code == 422
+        assert client.get(f"{path}?limit=201", headers=owner).status_code == 422
+        assert client.get(f"{path}?before_id=0", headers=owner).status_code == 422
+        assert client.get(f"{path}?limit=200", headers=owner).status_code == 200
+
+
+def test_product_pages_do_not_skip_rows_with_identical_created_at(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    ids = {product(client, owner, shop["slug"], name=f"Item {n}")["id"] for n in range(3)}
+    with client.test_session_factory() as db:
+        db.query(Product).filter(Product.id.in_(ids)).update({Product.created_at: datetime(2026, 1, 1, tzinfo=timezone.utc)}, synchronize_session=False)
+        db.commit()
+    seen, cursor = [], ""
+    for _ in range(3):
+        page = client.get(f"/stores/{shop['slug']}/products?limit=1{cursor}", headers=owner).json()
+        seen += [p["id"] for p in page["items"]]
+        cursor = f"&before_id={page['next_before_id']}" if page["next_before_id"] else ""
+    assert sorted(seen) == sorted(ids) and page["next_before_id"] is None
+
+
+def test_default_page_is_bounded_but_csv_export_is_complete(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    path = f"/stores/{shop['slug']}"
+    csv_body = "name,price,inventory\n" + "".join(f"Item {n},5.00,1\n" for n in range(60))
+    assert client.post(f"{path}/products/import.csv", headers={**owner, "Content-Type": "text/csv"}, content=csv_body).status_code == 201
+    page = client.get(f"{path}/products", headers=owner).json()
+    assert len(page["items"]) == 50 and page["total"] == 60 and page["next_before_id"] is not None
+    exported = client.get(f"{path}/exports/products.csv", headers=owner).text
+    assert len([line for line in exported.splitlines() if line.strip()]) == 61
