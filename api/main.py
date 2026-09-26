@@ -13,7 +13,8 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from html import escape
 from pydantic import ValidationError
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
@@ -1751,13 +1752,59 @@ def storefront_url(store: Store, base: str, product_id: int | None = None) -> st
     return f"{base}/store.html?slug={store.slug}" + (f"&product={product_id}" if product_id else "")
 
 
+def json_for_script(value) -> str:
+    """JSON that cannot close or open markup when embedded inside a <script> element."""
+    return json.dumps(value).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
 @app.get("/sitemap.xml")
 def sitemap(request: Request, db: Session = Depends(get_db)):
-    from html import escape
-    stores = db.scalars(select(Store).order_by(Store.slug)).all()
-    base = os.getenv("PUBLIC_APP_URL", str(request.base_url)).rstrip("/")
-    urls = [f"https://{store.custom_domain}/store.html" if store.custom_domain and not store.domain_verification_token
-            else f"{base}/store.html?slug={store.slug}" for store in stores]
+    # ponytail: one sitemap capped by the protocol at 50k URLs; switch to a sitemap index paged per store past that.
+    rows = db.execute(select(Store.slug, Store.custom_domain, Store.domain_verification_token, Product.id)
+                      .outerjoin(Product, (Product.store_id == Store.id) & Product.published.is_(True))
+                      .order_by(Store.slug, Product.id)).all()
+    base = os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/")
+    urls = []
+    for i, row in enumerate(rows):  # rows are (store, product|None) sorted by slug; the store URL leads each group
+        if not i or rows[i - 1].slug != row.slug:
+            urls.append(storefront_url(row, base))
+        if row.id:
+            urls.append(storefront_url(row, base, row.id))
     xml = '<?xml version="1.0" encoding="UTF-8"?>' + '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(
         f"<url><loc>{escape(url)}</loc></url>" for url in urls) + "</urlset>"
     return Response(content=xml, media_type="application/xml", headers={"Cache-Control": "public, max-age=300"})
+
+
+@app.get("/stores/{slug}/products/{product_id}/share", response_class=HTMLResponse)
+def product_share_page(slug: str, product_id: int, request: Request, db: Session = Depends(get_db)):
+    """Static preview page for link crawlers (WhatsApp/Facebook run no JS); browsers are redirected to the storefront."""
+    product = db.scalar(select(Product).join(Store).where(Store.slug == slug.lower(), Product.id == product_id, Product.published.is_(True)))
+    if not product:
+        raise HTTPException(404, "Product not found")
+    store = product.store
+    target = storefront_url(store, os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/"), product.id)
+    # Config origin + path only: request.url is http:// behind the proxy and echoes fbclid/utm, splitting OG objects.
+    share = os.getenv("API_PUBLIC_URL", "http://127.0.0.1:8000").rstrip("/") + request.url.path  # never the Host header: this page is publicly cached
+    image = media.public_url(product.image_key) if product.image_key else None
+    variants = product.variants
+    in_stock = any(v.inventory > 0 for v in variants) if variants else product.inventory > 0
+    # Mirrors the storefront card: first variant's price when set, else the product price.
+    price = f"{variants[0].price if variants and variants[0].price is not None else product.price:.2f}"
+    description = product.description or f"{product.name} from {store.name}"
+    ld = {"@context": "https://schema.org", "@type": "Product", "name": product.name, "description": description,
+          **({"image": [image]} if image else {}), "url": target,
+          "offers": {"@type": "Offer", "price": price, "priceCurrency": store.currency,
+                     "availability": f"https://schema.org/{'InStock' if in_stock else 'OutOfStock'}", "url": target}}
+    e = lambda value: escape(str(value), quote=True)
+    title = f"{product.name} · {store.name}"
+    summary = description if len(description) <= 200 else description[:200].rsplit(" ", 1)[0].rstrip() + "…"
+    image_meta = f'<meta property="og:image" content="{e(image)}"><meta name="twitter:image" content="{e(image)}">' if image else ""
+    html = (f'<!doctype html><html><head><meta charset="utf-8"><title>{e(title)}</title>'
+            f'<meta name="description" content="{e(summary)}"><meta property="og:type" content="product">'
+            f'<meta property="og:title" content="{e(title)}"><meta property="og:description" content="{e(summary)}">'
+            f'<meta property="og:url" content="{e(share)}">{image_meta}'
+            f'<meta property="product:price:amount" content="{e(price)}"><meta property="product:price:currency" content="{e(store.currency)}">'
+            f'<meta name="twitter:card" content="{"summary_large_image" if image else "summary"}"><meta name="twitter:title" content="{e(title)}">'
+            f'<link rel="canonical" href="{e(target)}"><script type="application/ld+json">{json_for_script(ld)}</script></head>'
+            f'<body><script>location.replace({json_for_script(target)})</script><a href="{e(target)}">View {e(product.name)}</a></body></html>')
+    return HTMLResponse(html, headers={"Cache-Control": "public, max-age=300"})

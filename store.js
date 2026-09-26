@@ -4,6 +4,7 @@ let slug = new URLSearchParams(location.search).get('slug');
 // The emailed order-history token rides in the fragment (never sent to servers); strip it before loadStore copies the URL.
 const historyToken = new URLSearchParams(location.hash.slice(1)).get('history');
 if (historyToken) window.history.replaceState(null, '', location.pathname + location.search);
+const productParam = Number(new URLSearchParams(location.search).get('product')) || null;
 let store = null;
 let products = [];
 let cart = [];
@@ -87,14 +88,15 @@ async function request(path, options = {}) {
 function saveCart() { localStorage.setItem(cartKey(), JSON.stringify(cart)); updateBag(); if (localStorage.getItem(cartTokenKey()) || $('#checkout-form').elements.cart_reminder_consent.checked) syncRecoveryCart(); }
 function updateBag() { $('#bag-count').textContent = cart.reduce((sum, item) => sum + item.quantity, 0); }
 function renderProducts(filter = '') {
-  const visible = products.filter(p => `${p.name} ${p.category}`.toLowerCase().includes(filter.toLowerCase()));
-  $('#shop-products').innerHTML = visible.length ? visible.map(p => {
+  const focused = !filter && products.find(p => p.id === productParam);
+  const visible = focused ? [focused] : products.filter(p => `${p.name} ${p.category}`.toLowerCase().includes(filter.toLowerCase()));
+  $('#shop-products').innerHTML = (focused ? `<a class="view-all" href="${new URLSearchParams(location.search).has('slug') ? `store.html?slug=${encodeURIComponent(slug)}` : 'store.html'}">View all products</a>` : '') + (visible.length ? visible.map(p => {
     const variants = p.variants || [];
     const firstStock = variants.length ? variants[0].inventory : p.inventory;
     const choices = variants.length ? `<label class="variant-choice">Option<select data-variant-for="${p.id}">${variants.map(v => `<option value="${v.id}" data-stock="${v.inventory}">${safe(v.name)} · ${money(v.price ?? p.price)} · ${v.inventory} left</option>`).join('')}</select></label>` : '';
     const soldOut = variants.length ? variants.every(v => v.inventory < 1) : p.inventory < 1;
-    return `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${firstStock < 5 && firstStock > 0 ? ` · only ${firstStock} left` : ''}</div><div class="product-price">${money(variants[0]?.price ?? p.price)}</div>${choices}<button class="buy-button" data-add="${p.id}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Sold out' : 'Add to bag'}</button></div></article>`;
-  }).join('') : '<div class="shop-error"><b>No products found.</b>Try another search or check back soon.</div>';
+    return `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${firstStock < 5 && firstStock > 0 ? ` · only ${firstStock} left` : ''}</div><div class="product-price">${money(variants[0]?.price ?? p.price)}</div>${choices}<button class="buy-button" data-add="${p.id}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Sold out' : 'Add to bag'}</button><button type="button" class="share-button" data-share="${p.id}">Share</button></div></article>`;
+  }).join('') : '<div class="shop-error"><b>No products found.</b>Try another search or check back soon.</div>');
 }
 function renderCart() {
   const lines = cart.map(row => {
@@ -128,6 +130,16 @@ async function loadStore() {
   document.title = store.seo_title || `${store.name} · Marketday`;
   document.querySelector('meta[name="description"]').content = store.seo_description || store.description || `Shop ${store.name} on Marketday.`;
   let canonical = document.querySelector('link[rel="canonical"]'); if (!canonical) { canonical = document.createElement('link'); canonical.rel = 'canonical'; document.head.append(canonical); } canonical.href = location.href;
+  const focused = products.find(p => p.id === productParam);
+  if (focused) {
+    const price = focused.variants?.[0]?.price ?? focused.price, inStock = focused.variants?.length ? focused.variants.some(v => v.inventory > 0) : focused.inventory > 0;
+    document.title = `${focused.name} · ${store.name}`;
+    document.querySelector('meta[name="description"]').content = focused.description || `${focused.name} from ${store.name}`;
+    const ld = document.createElement('script'); ld.type = 'application/ld+json';
+    ld.textContent = JSON.stringify({'@context':'https://schema.org', '@type':'Product', name:focused.name, description:focused.description || `${focused.name} from ${store.name}`, ...(focused.image_url ? {image:[focused.image_url]} : {}), url:location.href,
+      offers:{'@type':'Offer', price:Number(price).toFixed(2), priceCurrency:store.currency, availability:`https://schema.org/${inStock ? 'InStock' : 'OutOfStock'}`, url:location.href}});
+    document.head.append(ld);
+  }
   cart = JSON.parse(localStorage.getItem(cartKey()) || '[]').filter(line => products.some(p => p.id === line.product_id));
   // Restore consent so unticking after a reload still withdraws the saved bag.
   $('#checkout-form').elements.cart_reminder_consent.checked = Boolean(localStorage.getItem(cartTokenKey()) && localStorage.getItem(cartConsentKey()));
@@ -163,7 +175,17 @@ $('#customer-chat-form').addEventListener('submit', async event => {
   catch(error) { notify(error.message); }
 });
 $('#customer-chat-dialog').addEventListener('close', () => {});
-$('#shop-products').addEventListener('click', event => {
+$('#shop-products').addEventListener('click', async event => {
+  const share = event.target.closest('[data-share]');
+  if (share) {
+    const item = products.find(p => p.id === Number(share.dataset.share)); if (!item) return;
+    const url = `${API}/stores/${encodeURIComponent(slug)}/products/${item.id}/share`;
+    try {
+      if (navigator.share) await navigator.share({url, title: item.name});
+      else { await navigator.clipboard.writeText(url); notify('Link copied.'); }
+    } catch (error) { if (error.name !== 'AbortError') notify('Could not share this product.'); }
+    return;
+  }
   const button = event.target.closest('[data-add]'); if (!button) return;
   const id = Number(button.dataset.add); const product = products.find(p => p.id === id); if (!product) return;
   const selector = document.querySelector(`[data-variant-for="${id}"]`);
