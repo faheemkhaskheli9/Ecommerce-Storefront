@@ -1,8 +1,10 @@
+import csv
+import io
 import media
 import json
 import main as api_main
 from datetime import datetime, timezone
-from models import AuthAttempt, EmailOutbox, Notification, Product
+from models import AuthAttempt, EmailOutbox, Notification, Product, Store
 from sqlalchemy import func, select
 from conftest import merchant, product, store, verification_token, verify_email
 
@@ -927,3 +929,171 @@ def test_inviting_verified_account_is_active_immediately(client):
     assert invited.status_code == 201, invited.text
     assert invited.json()["active"] is True
     assert client.get(f"/stores/{shop['slug']}/products", headers=staff).status_code == 200
+
+
+def set_image(client, product_id, key="products/1/tote.jpg", **fields):
+    """Attaches a photo key (and any other column values) directly, skipping the upload flow."""
+    with client.test_session_factory() as db:
+        item = db.get(Product, product_id)
+        for name, value in {"image_key": key, **fields}.items():
+            setattr(item, name, value)
+        db.commit()
+
+
+def feed(client, slug):
+    response = client.get(f"/stores/{slug}/feeds/meta.csv")
+    assert response.status_code == 200, response.text
+    return list(csv.DictReader(io.StringIO(response.text)))
+
+
+def test_meta_feed_is_public_scoped_and_hides_private_fields(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
+        "name": "Linen tote", "price": "25.00", "inventory": 3, "variants": [{"name": "Blue", "sku": "SECRET-SKU-1", "inventory": 2}]}).json()
+    set_image(client, item["id"], pending_image_url="https://private.example.com/raw.jpg")
+    other = merchant(client, "other@example.com")
+    other_shop = store(client, other, "Other Goods", "other-goods")
+    set_image(client, product(client, other, other_shop["slug"], name="Foreign lamp")["id"])
+    assert client.get("/stores/no-such-store/feeds/meta.csv").status_code == 404
+    response = client.get(f"/stores/{shop['slug']}/feeds/meta.csv")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/csv")
+    assert response.headers["cache-control"] == "public, max-age=300"
+    assert "content-disposition" not in response.headers
+    reader = csv.DictReader(io.StringIO(response.text))
+    assert reader.fieldnames == ["id", "item_group_id", "title", "description", "availability", "condition", "price", "link", "image_link", "brand"]
+    rows = list(reader)
+    assert len(rows) == 1 and rows[0]["brand"] == "Sunday Goods" and rows[0]["condition"] == "new"
+    assert "SECRET-SKU-1" not in response.text and "private.example.com" not in response.text and "Foreign lamp" not in response.text
+
+
+def test_meta_feed_excludes_unpublished_and_imageless_products(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    shown = product(client, owner, shop["slug"], name="Shown tote")
+    hidden = product(client, owner, shop["slug"], name="Hidden tote")
+    product(client, owner, shop["slug"], name="Photoless tote")
+    set_image(client, shown["id"])
+    set_image(client, hidden["id"], published=False)
+    assert [row["title"] for row in feed(client, shop["slug"])] == ["Shown tote"]
+
+
+def test_meta_feed_variant_rows_share_group_and_follow_checkout_stock(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
+        "name": "Cotton shirt", "price": "25.00", "inventory": 5,
+        "variants": [{"name": "Small", "price": "20.00", "inventory": 0}, {"name": "Large", "inventory": 1}]}).json()
+    pid = created["id"]
+    small, large = created["variants"]
+    set_image(client, pid)
+    rows = {row["id"]: row for row in feed(client, shop["slug"])}
+    assert set(rows) == {f"{pid}-{small['id']}", f"{pid}-{large['id']}"}
+    assert all(row["item_group_id"] == str(pid) for row in rows.values())
+    small_row, large_row = rows[f"{pid}-{small['id']}"], rows[f"{pid}-{large['id']}"]
+    assert (small_row["title"], small_row["availability"], small_row["price"]) == ("Cotton shirt - Small", "out of stock", "20.00 USD")
+    assert (large_row["availability"], large_row["price"]) == ("in stock", "25.00 USD")
+
+
+def test_meta_feed_simple_product_row_and_currency(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    settings = {"currency": "PKR", "shipping_fee": "0.00", "tax_rate": "0.00", "discount_percent": "0.00"}
+    assert client.patch(f"/stores/{shop['slug']}/settings", headers=owner, json=settings).status_code == 200
+    item = product(client, owner, shop["slug"], inventory=0)
+    set_image(client, item["id"])
+    [row] = feed(client, shop["slug"])
+    assert (row["id"], row["item_group_id"], row["availability"], row["price"]) == (str(item["id"]), "", "out of stock", "25.00 PKR")
+    assert row["description"] == "Linen tote"  # falls back to the name when there is no description
+
+
+def test_meta_feed_escapes_formula_text(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    set_image(client, product(client, owner, shop["slug"], name='=HYPERLINK("https://bad")')["id"])
+    assert feed(client, shop["slug"])[0]["title"].startswith("'=")
+
+
+def test_meta_feed_links_use_verified_custom_domain(client, monkeypatch):
+    monkeypatch.setenv("PUBLIC_APP_URL", "https://app.example.com/")
+    owner = merchant(client)
+    shop = store(client, owner)
+    pid = product(client, owner, shop["slug"])["id"]
+    set_image(client, pid, key="products/1/tote.jpg")
+    row = feed(client, shop["slug"])[0]
+    assert row["link"] == f"https://app.example.com/store.html?slug={shop['slug']}&product={pid}"
+    assert row["image_link"] == media.public_url("products/1/tote.jpg")
+
+    def set_domain(token):
+        with client.test_session_factory() as db:
+            record = db.scalar(select(Store).where(Store.slug == shop["slug"]))
+            record.custom_domain, record.domain_verification_token = "shop.example.com", token
+            db.commit()
+    set_domain("pending-token")
+    assert feed(client, shop["slug"])[0]["link"] == f"https://app.example.com/store.html?slug={shop['slug']}&product={pid}"
+    set_domain(None)
+    assert feed(client, shop["slug"])[0]["link"] == f"https://shop.example.com/store.html?product={pid}"
+
+
+def test_meta_feed_slug_lookup_is_case_insensitive(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    set_image(client, product(client, owner, shop["slug"])["id"])
+    response = client.get(f"/stores/{shop['slug'].upper()}/feeds/meta.csv")
+    assert response.status_code == 200
+    assert len(list(csv.DictReader(io.StringIO(response.text)))) == 1
+
+
+def test_meta_feed_with_no_eligible_products_returns_header_only(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    product(client, owner, shop["slug"])  # never given an image_key, so it stays ineligible
+    response = client.get(f"/stores/{shop['slug']}/feeds/meta.csv")
+    assert response.status_code == 200
+    assert response.text.strip().splitlines() == ["id,item_group_id,title,description,availability,condition,price,link,image_link,brand"]
+    assert list(csv.DictReader(io.StringIO(response.text))) == []
+
+
+def test_meta_feed_description_with_commas_quotes_and_newlines_round_trips(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    response = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
+        "name": "Linen tote", "price": "25.00", "inventory": 3,
+        "description": 'Soft, durable "linen", with straps\nHand wash only'})
+    assert response.status_code == 201, response.text
+    set_image(client, response.json()["id"])
+    [row] = feed(client, shop["slug"])
+    assert row["description"] == 'Soft, durable "linen", with straps\nHand wash only'
+
+
+def test_meta_feed_variant_stock_ignores_zero_base_inventory(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
+        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
+        "variants": [{"name": "Large", "inventory": 1}]}).json()
+    set_image(client, created["id"])
+    [row] = feed(client, shop["slug"])
+    assert row["availability"] == "in stock"  # variant's own stock counts even though the base product shows 0
+
+
+def test_meta_feed_drops_product_after_it_is_deleted(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    set_image(client, item["id"])
+    assert len(feed(client, shop["slug"])) == 1
+    assert client.delete(f"/stores/{shop['slug']}/products/{item['id']}", headers=owner).status_code == 204
+    assert feed(client, shop["slug"]) == []
+
+
+def test_export_products_csv_has_bom_attachment_and_no_store_after_refactor(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    product(client, owner, shop["slug"])
+    response = client.get(f"/stores/{shop['slug']}/exports/products.csv", headers=owner)
+    assert response.status_code == 200
+    assert response.text.startswith("\ufeff")
+    assert response.headers["content-disposition"] == f'attachment; filename="{shop["slug"]}-products.csv"'
+    assert response.headers["cache-control"] == "no-store"

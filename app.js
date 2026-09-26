@@ -73,6 +73,7 @@ function render() {
   $('#products-more').hidden = !productsNext;
   $('#sales-value').textContent = '—'; $('#orders-value').textContent = '—';
   $('#product-currency').textContent = tenant.currency || 'USD';
+  $('#feed-url').textContent = `${API}/stores/${encodeURIComponent(tenant.slug)}/feeds/meta.csv`;
   const settings = $('#settings-form');
   if (settings) for (const [key, value] of Object.entries({name:tenant.name, slug:tenant.slug, description:tenant.description, currency:tenant.currency || 'USD', shipping_fee:tenant.shipping_fee || 0, tax_rate:tenant.tax_rate || 0, discount_code:tenant.discount_code || '', discount_percent:tenant.discount_percent || 0, seo_title:tenant.seo_title || '', seo_description:tenant.seo_description || '', low_stock_threshold:tenant.low_stock_threshold || 0, retention_days:tenant.retention_days || 0})) if (settings.elements[key]) settings.elements[key].value = value;
   loadNotifications().catch(() => {});
@@ -487,6 +488,7 @@ $('#orders-list').addEventListener('change', async event => { const select = eve
 $('#visit-store').addEventListener('click', () => { if (!tenant) return; window.open(`store.html?slug=${encodeURIComponent(tenant.slug)}`, '_blank', 'noopener'); });
 $('#shop-products').addEventListener('click', () => $('#storefront-products').scrollIntoView({ behavior: 'smooth' }));
 $('#copy-url').addEventListener('click', async () => { const url = new URL('store.html', location.href); url.searchParams.set('slug', tenant.slug); try { await navigator.clipboard.writeText(url.toString()); notify('Store link copied.'); } catch { notify(url.toString()); } });
+$('#copy-feed').addEventListener('click', async () => { const url = $('#feed-url').textContent; try { await navigator.clipboard.writeText(url); notify('Feed link copied.'); } catch { notify(url); } });
 $('#storefront-products').addEventListener('click', event => { if (event.target.closest('.product-card')) notify('Open the public storefront to place an order.'); });
 $('#help-btn').addEventListener('click', () => notify('Help center is coming soon.')); $('#edit-story').addEventListener('click', () => notify('Store story editing is coming soon.'));
 $('#profile-menu').addEventListener('click', () => { if (confirm('Sign out of your merchant account?')) logout(); });

@@ -47,6 +47,7 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 - Merchant overview shows tenant-scoped completed sales and order totals; date-filtered analytics include daily sales and top products. Merchants can import a validated CSV catalog and export products and orders.
 - Customers can open order-verified private conversations; merchants can reply from the inbox. WebRTC call signaling is exchanged through short-lived, tenant-scoped API records.
 - Merchants can claim custom domains using a DNS TXT challenge, verify ownership, and resolve the verified domain to its storefront. A sitemap endpoint lists public store URLs.
+- A public product feed CSV (`/stores/{slug}/feeds/meta.csv`) lists published, photographed products for Meta Commerce Manager and Google Merchant Center scheduled feeds; Store settings shows the feed URL with a copy button.
 - Sensitive merchant changes create tenant-scoped audit entries; API responses include security headers and private resources are marked no-store.
 - Responsive layout, Cloudflare Pages frontend build, Render Blueprint, and CI checks.
 
@@ -109,7 +110,7 @@ Product imports use UTF-8 CSV with a header row containing `name`, `price`, and 
 
 After checkout, choose **Message the shop** to create a private conversation. Keep the browser session open or use **Open my shop conversation** later from the same browser session. The merchant inbox is under **Messages**. Calls start from a selected conversation; the other participant must accept the call and grant device permissions. Recording asks both participants for consent and downloads the local media capture to the merchant's device.
 
-For custom domains, enter the domain in Store settings and request a verification token. Add a TXT record named `_marketday-challenge` with that token, verify it, then connect the domain to the Cloudflare Pages project. The domain root redirects to the storefront route after verification. The API exposes `/sitemap.xml`; the Pages build proxies the frontend sitemap path to this endpoint.
+For custom domains, enter the domain in Store settings and request a verification token. Add a TXT record named `_marketday-challenge` with that token, verify it, then connect the domain to the Cloudflare Pages project. The domain root redirects to the storefront route after verification. The API exposes `/sitemap.xml`; the Pages build proxies the frontend sitemap path to this endpoint. Store settings also shows the product feed URL (`/stores/{slug}/feeds/meta.csv`) for registering as a scheduled feed in Meta Commerce Manager or Google Merchant Center; changing the store slug changes this URL and any registered feed must be updated to match.
 
 ## Architecture
 
