@@ -13,7 +13,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - run: node --check app.js && node --check store.js
+      - run: node --check app.js && node --check store.js && node --check sw.js
       - run: python scripts/build_frontend.py
         env:
           MARKETDAY_API_URL: https://api.example.invalid

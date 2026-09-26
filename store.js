@@ -87,7 +87,7 @@ async function request(path, options = {}) {
   if (options.body && !(options.body instanceof FormData)) headers.set('Content-Type', 'application/json');
   if (customerConversation?.token) headers.set('X-Conversation-Token', customerConversation.token);
   let response;
-  try { response = await fetch(`${API}${path}`, {...options, headers}); } catch { throw new Error('Could not reach this shop. Please try again later.'); }
+  try { response = await fetch(`${API}${path}`, {...options, headers}); } catch { throw new Error(navigator.onLine === false ? 'You are offline, so nothing was sent. Reconnect and try again.' : 'Could not reach this shop. Please try again later.'); }
   const body = await response.json().catch(() => ({}));
   if (!response.ok) { const d = body.detail; throw new Error(Array.isArray(d) ? (d[0]?.msg || 'Check the form and try again.') : (d || 'Could not complete your request.')); }
   return body;
@@ -465,4 +465,5 @@ if (unsubscribeToken) {
     .then(() => showResult('Bag reminders are stopped for this email at all Marketday shops.')).catch(error => showResult(error.message));
   history.replaceState(null, '', location.pathname + location.search);
 }
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 if (!unsubscribeToken || slug) loadStore().then(() => historyToken && showOrderHistory(historyToken)).catch(error => { document.title = 'Store unavailable · Marketday'; $('#shop-name').textContent = 'Shop unavailable'; $('#shop-description').textContent = error.message; $('#shop-products').innerHTML = `<div class="shop-error"><b>We could not open this shop.</b>${safe(error.message)}</div>`; });

@@ -3,6 +3,7 @@ const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const API = window.API_BASE_URL || 'http://127.0.0.1:8000';
 const TOKEN_KEY = 'marketday:session-token';
 let token = sessionStorage.getItem(TOKEN_KEY) || '';
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 let stores = [];
 let tenant = null;
 let products = [];
