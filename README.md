@@ -40,6 +40,7 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 - Per-shop catalog management, create/edit/remove products, merchant-defined categories, per-option SKU/price/stock, webcam/file photo capture, and previews.
 - Public shop page with catalog search, a browser-persisted cart, and buyer order tracking by order number, email, and phone.
 - Cash-on-delivery checkout with configured USD/PKR currency, product options, delivery fees, tax rates, and discount codes. The server validates the code and computes all totals from stored settings and product prices.
+- Checkout requires a phone number, normalized on save. Cash-on-delivery orders start as "unconfirmed": merchants confirm or reject them (a WhatsApp link pre-fills the confirmation message), and stores can set an auto-cancel window that cancels and restocks orders left unconfirmed.
 - Merchant store profile/settings, order list and status updates, tenant-scoped in-app notifications, and low-stock alerts (notification + email) when an item's stock drops below the store's alert level.
 - Transactional order confirmation, merchant new-order, and customer status emails queued in a database outbox. A worker retries temporary SMTP errors with backoff; configure SMTP credentials to deliver them.
 - Store template/color themes plus editable search title/description and canonical metadata on public storefronts.
@@ -57,7 +58,7 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 2. Render provisions the FastAPI web service and PostgreSQL database. Keep the generated database connection string private.
 3. Set `PUBLIC_APP_URL` to the public frontend origin for password-reset links. Set `ALLOWED_ORIGINS` to the exact frontend origin, for example `https://your-pages-project.pages.dev`. Add your custom frontend domain as another comma-separated origin if you use one.
 4. Set `PUBLIC_APP_URL` to the public frontend origin so password-reset links point to the deployed app. Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_FROM_EMAIL` on the API and email worker. Use SMTP credentials from a transactional email provider. Do not put these credentials in frontend settings.
-5. Wait for the migration pre-deploy command to succeed, then verify `https://<api-service>.onrender.com/health` returns `{"status":"ok","database":"ready"}`. The email worker must be running for queued transactional mail to be sent.
+5. Wait for the migration pre-deploy command to succeed, then verify `https://<api-service>.onrender.com/health` returns `{"status":"ok","database":"ready"}`. The email worker must be running for queued transactional mail to be sent. It also runs the unconfirmed-order auto-cancel sweep every 60 seconds, so auto-cancel does not happen without the worker.
 
 ### Cloudflare Pages frontend
 

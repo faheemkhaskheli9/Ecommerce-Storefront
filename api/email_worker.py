@@ -11,6 +11,7 @@ from database import SessionLocal
 from models import EmailOutbox
 
 MAX_ATTEMPTS = 8
+SWEEP_SECONDS = 60
 
 
 def send_email(recipient: str, subject: str, body: str) -> None:
@@ -66,8 +67,24 @@ def deliver_one() -> bool:
         return True
 
 
+def sweep_unconfirmed_orders() -> int:
+    # Imported lazily: importing main runs its production config checks, so if ENVIRONMENT=production is ever
+    # set on the worker it also needs MEDIA_SIGNING_KEY and ALLOWED_ORIGINS.
+    from main import cancel_stale_unconfirmed_orders
+    with SessionLocal() as db:
+        return cancel_stale_unconfirmed_orders(db)
+
+
 def main() -> None:
+    last_sweep = 0.0
     while True:
+        if time.monotonic() - last_sweep >= SWEEP_SECONDS:
+            try:
+                sweep_unconfirmed_orders()
+            except Exception as error:
+                # Type only, matching the outbox errors: no order data or credentials in logs.
+                print(f"Unconfirmed order sweep failed: {type(error).__name__}", flush=True)
+            last_sweep = time.monotonic()
         if not deliver_one():
             time.sleep(10)
 
