@@ -248,7 +248,8 @@ Core persisted entities:
 - `Message`: text message in a conversation, with an optional attachment key (API only; no UI yet).
 - `CallSignal`: short-lived WebRTC signaling payload.
 - `AuditLog`: tenant-scoped record of sensitive actions.
-- `StorefrontEvent`: anonymous storefront funnel event (store view, product view, cart add, checkout start/complete) keyed by a browser session id.
+- `StorefrontEvent`: anonymous storefront funnel event (store view, product view, search, cart add, checkout start/complete) keyed by a per-tab browser session id.
+  The session id is a UUID minted in `sessionStorage`, never tied to an account, order or IP, and no search term or checkout field is stored. Rows are deleted by the store's retention period, and a store can set `analytics_enabled` to false to stop collection.
 - `AbandonedCart`: consented bag snapshot (no prices) kept for one reminder email per store per shopper.
 - `CartReminderSuppression`: canonical-email hash that opted out of cart reminders at every store, kept permanently.
 - `CartReminderLog`: per-canonical-email record used to cap reminders to one per inbox per week.
@@ -327,8 +328,8 @@ Key endpoint groups:
 
 ### Near-Term Enhancements
 
-- Shipped: email verification for merchant accounts; merchant team roles and staff permissions, with an owner-only Team section in Store settings; CSV variant import and image URL capture; per-store retention period for messages and audit logs; funnel event collection and API totals.
-- Show the conversion funnel in the dashboard and count completed orders from order records.
+- Shipped: email verification for merchant accounts; merchant team roles and staff permissions, with an owner-only Team section in Store settings; CSV variant import and image URL capture; per-store retention period for messages, audit logs and analytics events; funnel event collection and API totals;
+  the conversion funnel, most-viewed products, bag-to-order and checkout completion rates in the dashboard, counting completed orders from order records; and a per-store analytics off switch.
 - Import images from captured URLs into R2 (today they are listed as missing images for re-upload).
 - Retention export before delete, and scheduled retention instead of a manual apply.
 

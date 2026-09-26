@@ -212,6 +212,7 @@ def store_payload(store: Store):
               "discount_code": store.discount_code, "discount_percent": float(store.discount_percent or 0),
               "seo_title": store.seo_title or "", "seo_description": store.seo_description or "",
               "low_stock_threshold": store.low_stock_threshold or 0, "retention_days": store.retention_days or 0,
+              "analytics_enabled": bool(store.analytics_enabled),
               "unconfirmed_cancel_hours": store.unconfirmed_cancel_hours or 0,
               "custom_domain": store.custom_domain or "", "domain_verified": bool(store.custom_domain and not store.domain_verification_token),
               "advance_mode": store.advance_mode or "off", "advance_value": float(store.advance_value or 0),
@@ -501,6 +502,8 @@ def public_store(slug: str, db: Session = Depends(get_db)):
 @app.post("/stores/{slug}/events", status_code=204)
 def record_storefront_event(slug: str, data: StorefrontEventCreate, request: Request, db: Session = Depends(get_db)):
     store = public_store_or_404(slug, db)
+    if not store.analytics_enabled:
+        return Response(status_code=204)  # collection is off for this shop: store nothing, not even a rate-limit row
     if data.product_id and not db.scalar(select(Product.id).where(Product.id == data.product_id, Product.store_id == store.id, Product.published.is_(True))):
         raise HTTPException(422, "Product is unavailable")
     try:
@@ -1401,14 +1404,16 @@ def merchant_audit_logs(slug: str, user: User = Depends(current_user), db: Sessi
 def apply_retention_policy(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db, "view_operations")
     if not store.retention_days:
-        return {"deleted_messages": 0, "deleted_audit_logs": 0, "retention_days": 0}
+        return {"deleted_messages": 0, "deleted_audit_logs": 0, "deleted_events": 0, "retention_days": 0}
     cutoff = utcnow() - timedelta(days=store.retention_days)
     conversation_ids = select(Conversation.id).where(Conversation.store_id == store.id)
     deleted_messages = db.query(Message).filter(Message.conversation_id.in_(conversation_ids), Message.created_at < cutoff).delete(synchronize_session=False)
     deleted_audit = db.query(AuditLog).filter(AuditLog.store_id == store.id, AuditLog.created_at < cutoff).delete(synchronize_session=False)
+    deleted_events = db.query(StorefrontEvent).filter(StorefrontEvent.store_id == store.id, StorefrontEvent.created_at < cutoff).delete(synchronize_session=False)
     audit(db, store, user, "retention.applied", "store", store.id)
     db.commit()
-    return {"deleted_messages": deleted_messages, "deleted_audit_logs": deleted_audit, "retention_days": store.retention_days}
+    return {"deleted_messages": deleted_messages, "deleted_audit_logs": deleted_audit, "deleted_events": deleted_events,
+            "retention_days": store.retention_days}
 
 
 @app.get("/stores/{slug}/email-outbox")
@@ -2076,8 +2081,17 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
         select(StorefrontEvent.event_type, func.count(StorefrontEvent.id)).where(*event_filters).group_by(StorefrontEvent.event_type)
     ).all())
     store_views = int(event_counts.get("store_view", 0))
+    cart_adds = int(event_counts.get("cart_add", 0))
     checkout_starts = int(event_counts.get("checkout_start", 0))
     checkout_completes = int(order_count)  # orders are server truth; the checkout_complete event is client-reported
+    top_viewed = db.execute(
+        select(Product.name, func.count(StorefrontEvent.id).label("views"))
+        .join(Product, Product.id == StorefrontEvent.product_id)
+        .where(*event_filters, StorefrontEvent.event_type == "product_view")
+        .group_by(Product.id, Product.name)
+        .order_by(func.count(StorefrontEvent.id).desc(), Product.name)
+        .limit(5)
+    ).all()
     return {
         "currency": store.currency,
         "order_count": int(order_count),
@@ -2088,12 +2102,16 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
             for name, units, product_sales in top_products
         ],
         "daily_sales": [{"date": str(day), "sales": float(amount)} for day, amount in daily_sales],
+        "analytics_enabled": bool(store.analytics_enabled),
+        "top_viewed_products": [{"name": name, "views": int(views)} for name, views in top_viewed],
         "funnel": {
             "store_views": store_views,
             "product_views": int(event_counts.get("product_view", 0)),
-            "cart_adds": int(event_counts.get("cart_add", 0)),
+            "searches": int(event_counts.get("search", 0)),
+            "cart_adds": cart_adds,
             "checkout_starts": checkout_starts,
             "checkout_completes": checkout_completes,
+            "cart_conversion_rate": round(checkout_completes / cart_adds, 4) if cart_adds else 0,
             "checkout_completion_rate": round(checkout_completes / checkout_starts, 4) if checkout_starts else 0,
             "store_conversion_rate": round(checkout_completes / store_views, 4) if store_views else 0,
             "recovered_orders": int(recovered),

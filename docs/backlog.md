@@ -8,7 +8,7 @@ ordered queue autonomous sessions pull from — one item per run, top first.
 - [x] #40 [P1] Add verified product ratings and reviews with moderation
 - [x] #41 [P1] Add wishlists and saved products
 - [x] #42 [P1] Scale catalog discovery with search, sorting, filtering, and pagination
-- [ ] #43 [P1] Add storefront conversion funnel analytics
+- [x] #43 [P1] Add storefront conversion funnel analytics
 - [ ] #39 [P1] Add order cancellation, returns, and refund workflow
 
 Blocked / deferred:
