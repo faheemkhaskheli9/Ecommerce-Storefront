@@ -80,3 +80,7 @@ services:
         sync: false
       - key: SMTP_STARTTLS
         value: "true"
+      - key: PUBLIC_APP_URL
+        sync: false
+      - key: ENVIRONMENT
+        value: production

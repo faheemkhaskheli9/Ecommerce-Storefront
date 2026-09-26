@@ -22,7 +22,7 @@ The product is currently optimized for early sellers who need a fast path from a
 - Merchant team roles, staff permissions, or email verification.
 - Automatic custom-domain DNS provisioning.
 - Native mobile apps.
-- Full CRM, marketing automation, or abandoned-cart recovery.
+- Full CRM or marketing automation beyond the single consent-based abandoned-cart reminder email.
 
 ## 4. Target Users
 
@@ -242,6 +242,10 @@ Core persisted entities:
 - `Message`: text message in a conversation.
 - `CallSignal`: short-lived WebRTC signaling payload.
 - `AuditLog`: tenant-scoped record of sensitive actions.
+- `AbandonedCart`: consented bag snapshot (no prices) kept for one reminder email per store per shopper.
+- `CartReminderSuppression`: canonical-email hash that opted out of cart reminders at every store, kept permanently.
+- `CartReminderLog`: per-canonical-email record used to cap reminders to one per inbox per week.
+- `CartUnsubscribeToken`: hash of an emailed unsubscribe token, kept after its store or bag is gone so the link keeps working.
 
 ## 10. Technical Architecture
 
@@ -319,7 +323,7 @@ Key endpoint groups:
 - Merchant team roles and staff permissions.
 - Better import tooling, including image import and variant import.
 - Configurable retention/export/delete workflows for messages and audit logs.
-- Improved analytics with conversion funnel and abandoned cart signals.
+- Improved analytics with conversion funnel signals beyond the current recovered-order count.
 
 ### Future Enhancements
 

@@ -41,6 +41,34 @@ function nextOrderKey() {
   }
   return key;
 }
+const cartTokenKey = () => `marketday:cart-token:${slug}`;
+const cartConsentKey = () => `marketday:cart-consent:${slug}`;
+function cartToken() {
+  let token = localStorage.getItem(cartTokenKey());
+  if (!token) {
+    token = crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    localStorage.setItem(cartTokenKey(), token);
+  }
+  return token;
+}
+function syncRecoveryCart(event) {
+  if (!slug) return;
+  const form = $('#checkout-form'), consent = form.elements.cart_reminder_consent.checked, email = form.elements.buyer_email;
+  const items = cart.map(({ product_id, variant_id, quantity }) => ({ product_id, variant_id: variant_id || null, quantity }));
+  const existing = localStorage.getItem(cartTokenKey()), cleared = event?.target === email && !email.value.trim();
+  const path = `/stores/${encodeURIComponent(slug)}/carts`;
+  if (consent && items.length && !cleared && email.value && email.checkValidity()) {
+    localStorage.setItem(cartConsentKey(), '1');
+    request(path, { method: 'POST', body: JSON.stringify({ consent: true, email: email.value.trim(), cart_token: cartToken(), items }) }).catch(() => {});
+  } else if (existing && (!consent || !items.length || cleared)) { // withdrawn, emptied bag, or cleared email
+    // The token is kept until the server confirms, so the next bag change retries a failed withdrawal.
+    // The email, when known, also withdraws a bag first saved from another device.
+    const known = !cleared && email.value && email.checkValidity() ? email.value.trim() : undefined;
+    request(path, { method: 'POST', body: JSON.stringify({ consent: false, cart_token: existing, email: known }) })
+      .then(() => { localStorage.removeItem(cartTokenKey()); localStorage.removeItem(cartConsentKey()); })
+      .catch(() => notify('We could not stop your bag reminder. Please try again.'));
+  }
+}
 function safe(value) { const span = document.createElement('span'); span.textContent = value ?? ''; return span.innerHTML; }
 function notify(message) { const toast = $('#toast'); toast.textContent = message; toast.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2500); }
 async function request(path, options = {}) {
@@ -53,7 +81,7 @@ async function request(path, options = {}) {
   if (!response.ok) throw new Error(body.detail || 'Could not complete your request.');
   return body;
 }
-function saveCart() { localStorage.setItem(cartKey(), JSON.stringify(cart)); updateBag(); }
+function saveCart() { localStorage.setItem(cartKey(), JSON.stringify(cart)); updateBag(); if (localStorage.getItem(cartTokenKey()) || $('#checkout-form').elements.cart_reminder_consent.checked) syncRecoveryCart(); }
 function updateBag() { $('#bag-count').textContent = cart.reduce((sum, item) => sum + item.quantity, 0); }
 function renderProducts(filter = '') {
   const visible = products.filter(p => `${p.name} ${p.category}`.toLowerCase().includes(filter.toLowerCase()));
@@ -98,6 +126,8 @@ async function loadStore() {
   document.querySelector('meta[name="description"]').content = store.seo_description || store.description || `Shop ${store.name} on Marketday.`;
   let canonical = document.querySelector('link[rel="canonical"]'); if (!canonical) { canonical = document.createElement('link'); canonical.rel = 'canonical'; document.head.append(canonical); } canonical.href = location.href;
   cart = JSON.parse(localStorage.getItem(cartKey()) || '[]').filter(line => products.some(p => p.id === line.product_id));
+  // Restore consent so unticking after a reload still withdraws the saved bag.
+  $('#checkout-form').elements.cart_reminder_consent.checked = Boolean(localStorage.getItem(cartTokenKey()) && localStorage.getItem(cartConsentKey()));
   saveCart(); renderProducts();
   recordEvent('store_view');
 }
@@ -150,16 +180,18 @@ $('#cart-lines').addEventListener('click', event => { const button = event.targe
 $('#checkout-form').addEventListener('submit', async event => {
   event.preventDefault(); $('#checkout-error').textContent = '';
   const form = new FormData(event.currentTarget);
-  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), discount_code: form.get('discount_code').trim() || null, idempotency_key: nextOrderKey(), items: cart.map(({ product_id, variant_id, quantity }) => ({ product_id, variant_id: variant_id || null, quantity })) };
+  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), discount_code: form.get('discount_code').trim() || null, idempotency_key: nextOrderKey(), cart_token: localStorage.getItem(cartTokenKey()), items: cart.map(({ product_id, variant_id, quantity }) => ({ product_id, variant_id: variant_id || null, quantity })) };
   const button = $('#checkout-form button[type="submit"]'); button.disabled = true;
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     lastOrder = {...payload, order_number:result.order_number};
     recordEvent('checkout_complete');
-    cart = []; sessionStorage.removeItem(orderKey()); saveCart(); $('#checkout-dialog').close(); $('#confirmation-message').textContent = `Order ${result.order_number} was placed for ${money(result.total)}. Pay cash when your order is delivered.`; $('#confirmation-dialog').showModal();
+    cart = []; sessionStorage.removeItem(orderKey()); localStorage.removeItem(cartTokenKey()); localStorage.removeItem(cartConsentKey()); saveCart(); $('#checkout-dialog').close(); $('#confirmation-message').textContent = `Order ${result.order_number} was placed for ${money(result.total)}. Pay cash when your order is delivered.`; $('#confirmation-dialog').showModal();
     request(`/stores/${encodeURIComponent(slug)}`).then(updated => { store = updated; products = store.products || []; renderProducts($('#shop-search').value); }).catch(() => {});
   } catch (error) { $('#checkout-error').textContent = error.message; } finally { button.disabled = false; }
 });
+$('#checkout-form').elements.cart_reminder_consent.addEventListener('change', syncRecoveryCart);
+$('#checkout-form').elements.buyer_email.addEventListener('change', syncRecoveryCart);
 $('#confirmation-close').addEventListener('click', () => $('#confirmation-dialog').close());
 
 $('#tracking-form').addEventListener('submit', async event => {
@@ -246,4 +278,14 @@ $('#customer-call-video').addEventListener('click',()=>joinCustomerCall('video')
 $('#customer-chat-dialog').addEventListener('close',()=>endCustomerCall());
 setInterval(pollIncomingCustomerCall,2500);
 
-loadStore().catch(error => { document.title = 'Store unavailable · Marketday'; $('#shop-name').textContent = 'Shop unavailable'; $('#shop-description').textContent = error.message; $('#shop-products').innerHTML = `<div class="shop-error"><b>We could not open this shop.</b>${safe(error.message)}</div>`; });
+// Read from the fragment, which never reaches server logs or a Referer header.
+const unsubscribeToken = new URLSearchParams(location.hash.slice(1)).get('cart_unsubscribe');
+if (unsubscribeToken) {
+  // Handled before and apart from the store, so the link works after a rename or deletion. The emailed link only opens the page;
+  // deleting needs this POST, so mail scanners that prefetch links cannot unsubscribe.
+  const showResult = message => { notify(message); if (!slug) { $('#shop-name').textContent = 'Marketday'; $('#shop-description').textContent = message; } };
+  request('/carts/unsubscribe', { method: 'POST', body: JSON.stringify({ token: unsubscribeToken }) })
+    .then(() => showResult('Bag reminders are stopped for this email at all Marketday shops.')).catch(error => showResult(error.message));
+  history.replaceState(null, '', location.pathname + location.search);
+}
+if (!unsubscribeToken || slug) loadStore().catch(error => { document.title = 'Store unavailable · Marketday'; $('#shop-name').textContent = 'Shop unavailable'; $('#shop-description').textContent = error.message; $('#shop-products').innerHTML = `<div class="shop-error"><b>We could not open this shop.</b>${safe(error.message)}</div>`; });

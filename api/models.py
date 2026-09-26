@@ -105,6 +105,7 @@ class Order(Base):
     payment_provider: Mapped[str | None] = mapped_column(String(40), nullable=True)
     payment_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    recovered_from_reminder: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     store: Mapped[Store] = relationship(back_populates="orders")
     items: Mapped[list["OrderItem"]] = relationship(back_populates="order", cascade="all, delete-orphan")
@@ -243,6 +244,47 @@ class CallSignal(Base):
     sender: Mapped[str] = mapped_column(String(12))
     payload: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
+
+
+class AbandonedCart(Base):
+    """Consented bag snapshot for one reminder email; the raw cart and unsubscribe tokens are never stored."""
+    __tablename__ = "abandoned_carts"
+    # One row per canonical shopper email per store, so fresh cart tokens or +tag aliases cannot queue repeat reminders to one inbox.
+    __table_args__ = (UniqueConstraint("store_id", "cart_token_hash"), UniqueConstraint("store_id", "email_canon_hash"))
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
+    cart_token_hash: Mapped[str] = mapped_column(String(64))
+    email: Mapped[str] = mapped_column(String(254))  # literal address, used for delivery only
+    email_canon_hash: Mapped[str] = mapped_column(String(64))
+    items: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
+    reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    recovered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class CartReminderSuppression(Base):
+    """sha256 of a canonical email that unsubscribed from cart reminders; honoured in every store."""
+    __tablename__ = "cart_reminder_suppressions"
+    email_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+class CartReminderLog(Base):
+    """One row per queued cart reminder, keyed by canonical email hash, for the cross-store weekly dedupe."""
+    __tablename__ = "cart_reminder_logs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    email_canon_hash: Mapped[str] = mapped_column(String(64), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+class CartUnsubscribeToken(Base):
+    """Hash of an emailed unsubscribe token; kept after the bag and even the store are deleted so old links keep working."""
+    __tablename__ = "cart_unsubscribe_tokens"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    store_id: Mapped[int | None] = mapped_column(ForeignKey("stores.id", ondelete="SET NULL"), nullable=True)
+    email_canon_hash: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 
 class StorefrontEvent(Base):

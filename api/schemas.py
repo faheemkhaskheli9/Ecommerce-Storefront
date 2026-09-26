@@ -81,6 +81,29 @@ class OrderCreate(BaseModel):
     items: list[OrderLine] = Field(min_length=1, max_length=30)
     discount_code: str | None = Field(default=None, max_length=32)
     idempotency_key: str | None = Field(default=None, min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    cart_token: str | None = Field(default=None, min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class CartSave(BaseModel):
+    # email/items are optional so consent=false can always withdraw (empty bag, cleared field); save_cart requires them otherwise.
+    email: str | None = Field(default=None, min_length=5, max_length=254)
+    consent: bool
+    cart_token: str = Field(min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    items: list[OrderLine] = Field(default_factory=list, max_length=30)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip().lower()
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+            raise ValueError("Enter a valid email address")
+        return value
+
+
+class CartUnsubscribe(BaseModel):
+    token: str = Field(min_length=32, max_length=128)
 
 
 class ProductUpdate(BaseModel):
