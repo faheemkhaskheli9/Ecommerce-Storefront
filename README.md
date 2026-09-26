@@ -101,7 +101,7 @@ See [R2 presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-ur
 
 ## Merchant data tools
 
-Product imports use UTF-8 CSV with a header row containing `name`, `price`, and `inventory`; optional columns are `description`, `category`, and `published`. Files are limited to 1 MB and 500 rows. Invalid files are rejected before any product is created. Exports are available from the Products and Orders pages; order exports accept optional `start_date` and `end_date` query parameters in `YYYY-MM-DD` format. Spreadsheet formula prefixes are escaped in exported text fields.
+Product imports use UTF-8 CSV with a header row containing `name`, `price`, and `inventory`; optional columns are `description`, `category`, and `published`. Files are limited to 1 MB and 500 rows. Invalid files are rejected before any product is created. Exports are available from the Products and Orders pages; order exports accept optional `start_date` and `end_date` query parameters in `YYYY-MM-DD` format. Spreadsheet formula prefixes are escaped in exported text fields. Merchant product and order lists return 50 rows per page (`limit` up to 200, cursor `before_id`); CSV exports always contain every row.
 
 ## Customer messages and calls
 

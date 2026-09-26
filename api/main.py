@@ -563,11 +563,28 @@ def mark_notifications_read(slug: str, user: User = Depends(current_user), db: S
     return {"marked_read": True}
 
 
+PAGE_LIMIT_DEFAULT = 50
+PAGE_LIMIT_MAX = 200
+
+
+def keyset_page(db: Session, stmt, id_column, limit: int, before_id: int | None) -> tuple[list, int | None]:
+    # Newest-first by primary key: unique and monotonic, so rows sharing a created_at are never skipped between pages.
+    if not 1 <= limit <= PAGE_LIMIT_MAX:
+        raise HTTPException(422, f"limit must be between 1 and {PAGE_LIMIT_MAX}")
+    if before_id is not None and before_id < 1:
+        raise HTTPException(422, "before_id must be a positive id")
+    if before_id is not None:
+        stmt = stmt.where(id_column < before_id)
+    rows = db.scalars(stmt.order_by(id_column.desc()).limit(limit + 1)).unique().all()
+    return rows[:limit], (rows[limit - 1].id if len(rows) > limit else None)
+
+
 @app.get("/stores/{slug}/products")
-def store_products(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def store_products(slug: str, limit: int = PAGE_LIMIT_DEFAULT, before_id: int | None = None, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db)
-    products = db.scalars(select(Product).where(Product.store_id == store.id).order_by(Product.created_at.desc())).all()
-    return [product_payload(product) for product in products]
+    products, next_id = keyset_page(db, select(Product).where(Product.store_id == store.id), Product.id, limit, before_id)
+    total = db.scalar(select(func.count(Product.id)).where(Product.store_id == store.id))
+    return {"items": [product_payload(product) for product in products], "next_before_id": next_id, "total": int(total)}
 
 
 @app.post("/stores/{slug}/media/upload-url")
@@ -748,14 +765,16 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
 
 
 @app.get("/stores/{slug}/orders")
-def merchant_orders(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def merchant_orders(slug: str, limit: int = PAGE_LIMIT_DEFAULT, before_id: int | None = None, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db, "manage_orders")
-    orders = db.scalars(select(Order).options(joinedload(Order.items)).where(Order.store_id == store.id).order_by(Order.created_at.desc())).unique().all()
-    return [{"order_number": order.order_number, "buyer_name": order.buyer_name, "buyer_email": order.buyer_email,
+    orders, next_id = keyset_page(db, select(Order).options(joinedload(Order.items)).where(Order.store_id == store.id), Order.id, limit, before_id)
+    total = db.scalar(select(func.count(Order.id)).where(Order.store_id == store.id))
+    return {"items": [{"order_number": order.order_number, "buyer_name": order.buyer_name, "buyer_email": order.buyer_email,
              "address": order.delivery_address, "status": order.status, "total": float(order.total), "currency": order.currency,
              "payment_method": order.payment_method, "payment_status": order.payment_status,
              "created_at": order.created_at.isoformat(),
-             "items": [{"name": item.product_name, "quantity": item.quantity, "unit_price": float(item.unit_price)} for item in order.items]} for order in orders]
+             "items": [{"name": item.product_name, "quantity": item.quantity, "unit_price": float(item.unit_price)} for item in order.items]} for order in orders],
+            "next_before_id": next_id, "total": int(total)}
 
 
 @app.patch("/stores/{slug}/orders/{order_number}")
