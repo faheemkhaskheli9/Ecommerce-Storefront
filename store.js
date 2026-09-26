@@ -1,6 +1,9 @@
 const $ = selector => document.querySelector(selector);
 const API = window.API_BASE_URL || 'http://127.0.0.1:8000';
 let slug = new URLSearchParams(location.search).get('slug');
+// The emailed order-history token rides in the fragment (never sent to servers); strip it before loadStore copies the URL.
+const historyToken = new URLSearchParams(location.hash.slice(1)).get('history');
+if (historyToken) window.history.replaceState(null, '', location.pathname + location.search);
 let store = null;
 let products = [];
 let cart = [];
@@ -30,7 +33,7 @@ async function callIceServers() {
   try { return (await request('/config/calls')).ice_servers || [{urls:'stun:stun.l.google.com:19302'}]; }
   catch { return [{urls:'stun:stun.l.google.com:19302'}]; }
 }
-const money = value => new Intl.NumberFormat(undefined, { style: 'currency', currency: store?.currency || 'USD', maximumFractionDigits: 2 }).format(Number(value || 0));
+const money = (value, currency) => new Intl.NumberFormat(undefined, { style: 'currency', currency: currency || store?.currency || 'USD', maximumFractionDigits: 2 }).format(Number(value || 0));
 const cartKey = () => `marketday:cart:${slug}`;
 const orderKey = () => `marketday:order-key:${slug}`;
 function nextOrderKey() {
@@ -177,13 +180,31 @@ $('#tracking-form').addEventListener('submit', async event => {
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders/track?${query}`);
     const resultNode = $('#tracking-result');
-    resultNode.textContent = `Order ${result.order_number} · ${result.status} · ${money(result.total)} · ${new Date(result.created_at).toLocaleDateString()}`;
+    resultNode.textContent = `Order ${result.order_number} · ${result.status} · ${money(result.total, result.currency)} · ${new Date(result.created_at).toLocaleDateString()}`;
   } catch (error) {
     $('#tracking-error').textContent = error.message;
   } finally {
     button.disabled = false;
   }
 });
+$('#history-request').addEventListener('click', async event => {
+  const input = $('#tracking-form [name="email"]'), button = event.currentTarget;
+  if (!input.reportValidity()) return;
+  button.disabled = true;
+  try {
+    const result = await request(`/stores/${encodeURIComponent(slug)}/order-history/request`, { method: 'POST', body: JSON.stringify({ email: input.value.trim() }) });
+    notify(result.message);
+  } catch (error) { notify(error.message); }
+  finally { button.disabled = false; }
+});
+async function showOrderHistory(token) {
+  const node = $('#history-result');
+  try {
+    const { orders } = await request(`/stores/${encodeURIComponent(slug)}/order-history`, { method: 'POST', body: JSON.stringify({ token }) });
+    node.innerHTML = `<h3>Your orders</h3>${orders.length ? orders.map(o => `<div class="cart-line"><span><b>Order ${safe(o.order_number)}</b> · ${safe(new Date(o.created_at).toLocaleDateString())} · ${safe(o.status)}<br><small>${o.items.map(i => `${safe(i.name)} × ${safe(i.quantity)}`).join(', ')}</small></span><span>${safe(money(o.total, o.currency))}</span></div>`).join('') : '<div class="empty-products">No orders found.</div>'}`;
+  } catch (error) { $('#tracking-error').textContent = error.message; }
+  $('#tracking-form').scrollIntoView({ behavior: 'smooth' });
+}
 
 function customerCallSignal(payload) {
   return request(`/stores/${encodeURIComponent(slug)}/conversations/${customerConversation.id}/calls/${customerCallId}/signals`, {method:'POST', body:JSON.stringify(payload)});
@@ -246,4 +267,4 @@ $('#customer-call-video').addEventListener('click',()=>joinCustomerCall('video')
 $('#customer-chat-dialog').addEventListener('close',()=>endCustomerCall());
 setInterval(pollIncomingCustomerCall,2500);
 
-loadStore().catch(error => { document.title = 'Store unavailable · Marketday'; $('#shop-name').textContent = 'Shop unavailable'; $('#shop-description').textContent = error.message; $('#shop-products').innerHTML = `<div class="shop-error"><b>We could not open this shop.</b>${safe(error.message)}</div>`; });
+loadStore().then(() => historyToken && showOrderHistory(historyToken)).catch(error => { document.title = 'Store unavailable · Marketday'; $('#shop-name').textContent = 'Shop unavailable'; $('#shop-description').textContent = error.message; $('#shop-products').innerHTML = `<div class="shop-error"><b>We could not open this shop.</b>${safe(error.message)}</div>`; });

@@ -38,7 +38,7 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 
 - Merchant registration, sign-in, 30-day revocable sessions, email-based one-time password reset, shop creation, and multiple shops per account.
 - Per-shop catalog management, create/edit/remove products, merchant-defined categories, per-option SKU/price/stock, webcam/file photo capture, and previews.
-- Public shop page with catalog search, a browser-persisted cart, and buyer order tracking by order number, email, and phone.
+- Public shop page with catalog search, a browser-persisted cart, and buyer order tracking by order number, email, and phone. Buyers can also ask for an emailed link (valid 30 minutes, store-scoped) that lists all their orders at that shop; the request always gets the same response whether or not orders exist, and is rate limited per email and IP.
 - Cash-on-delivery checkout with configured USD/PKR currency, product options, delivery fees, tax rates, and discount codes. The server validates the code and computes all totals from stored settings and product prices.
 - Merchant store profile/settings, order list and status updates, tenant-scoped in-app notifications, and low-stock alerts (notification + email) when an item's stock drops below the store's alert level.
 - Transactional order confirmation, merchant new-order, and customer status emails queued in a database outbox. A worker retries temporary SMTP errors with backoff; configure SMTP credentials to deliver them.

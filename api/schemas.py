@@ -120,6 +120,14 @@ class PasswordResetRequest(BaseModel):
         return value
 
 
+class OrderHistoryRequest(PasswordResetRequest):
+    pass
+
+
+class OrderHistoryExchange(BaseModel):
+    token: str = Field(min_length=32, max_length=128)
+
+
 class PasswordResetConfirm(BaseModel):
     token: str = Field(min_length=32, max_length=128)
     new_password: str = Field(min_length=10, max_length=128)
