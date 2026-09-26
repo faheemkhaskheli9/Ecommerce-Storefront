@@ -39,7 +39,7 @@ function notify(message) {
   const toast = $('#toast'); toast.textContent = message; toast.classList.add('show');
   clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2600);
 }
-function safe(value) { const el = document.createElement('span'); el.textContent = value ?? ''; return el.innerHTML; }
+function safe(value) { const el = document.createElement('span'); el.textContent = value ?? ''; return el.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
 async function api(path, options = {}) {
   const headers = new Headers(options.headers || {});
   if (token) headers.set('Authorization', `Bearer ${token}`);

@@ -41,7 +41,7 @@ function nextOrderKey() {
   }
   return key;
 }
-function safe(value) { const span = document.createElement('span'); span.textContent = value ?? ''; return span.innerHTML; }
+function safe(value) { const span = document.createElement('span'); span.textContent = value ?? ''; return span.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
 function notify(message) { const toast = $('#toast'); toast.textContent = message; toast.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2500); }
 async function request(path, options = {}) {
   const headers = new Headers(options.headers || {});
