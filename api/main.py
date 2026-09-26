@@ -25,8 +25,8 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from database import SessionLocal, get_db
 from email_worker import cancel_cart_reminders, cart_reminder_key, email_hash
-from models import AbandonedCart, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Review, Store, StoreMember, StorefrontEvent, User
-from schemas import CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCancelRequest, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, ReviewCreate, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, normalize_phone, strip_controls
+from models import AbandonedCart, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, Customer, CustomerAddress, CustomerToken, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Review, Store, StoreMember, StorefrontEvent, User
+from schemas import CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, CustomerAddressInput, CustomerRegister, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCancelRequest, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, ReviewCreate, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, normalize_phone, strip_controls
 import media
 import uuid
 
@@ -53,7 +53,10 @@ PAYMENT_TRANSITIONS = {"pending": {"partially_paid", "paid"}, "partially_paid": 
 PAYMENT_CORRECTIONS = {"paid": {"partially_paid", "pending"}, "partially_paid": {"pending"}}
 # scope -> (max attempts, window seconds)
 # ponytail: order-ip 10/h per IP can block shoppers sharing one CGNAT address; raise it or key per (store, ip) if that shows up
-AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900), "order-ip": (10, 3600), "discount-fail-ip": (30, 3600), "event-session": (60, 600), "event-ip": (300, 600), "cart-ip": (30, 900), "cart-new-email-ip": (5, 86400), "history-ip": (10, 900), "history-email": (5, 900)}
+AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900), "order-ip": (10, 3600), "discount-fail-ip": (30, 3600), "event-session": (60, 600), "event-ip": (300, 600), "cart-ip": (30, 900), "cart-new-email-ip": (5, 86400), "history-ip": (10, 900), "history-email": (5, 900),
+                    # Customer buckets are keyed per store so a busy storefront can never lock the merchant out of their own login.
+                    "cust-register-ip": (10, 3600), "cust-login-ip": (20, 900), "cust-login-email-ip": (10, 900),
+                    "cust-verify": (5, 900), "cust-reset-ip": (10, 900), "cust-reset-email": (5, 900)}
 
 
 def check_production_config():
@@ -1615,15 +1618,284 @@ def order_history(slug: str, data: OrderHistoryExchange, db: Session = Depends(g
     expires = token.expires_at.replace(tzinfo=timezone.utc) if token and token.expires_at.tzinfo is None else (token.expires_at if token else None)
     if not token or token.store_id != store.id or expires <= utcnow():
         raise HTTPException(400, "This order history link is invalid or expired. Request a new one.")
+    return buyer_order_history(db, store.id, token.email)
+
+
+def buyer_order_history(db: Session, store_id: int, email: str) -> dict:
+    """Every order a buyer email has placed at one store. Tenant scoping is the store_id filter."""
     # ponytail: capped at 100 newest, paginate if repeat buyers exceed it
     orders = db.scalars(select(Order).options(joinedload(Order.items))
-                        .where(Order.store_id == store.id, Order.buyer_email == token.email)
+                        .where(Order.store_id == store_id, Order.buyer_email == email)
                         .order_by(Order.created_at.desc()).limit(100)).unique().all()
     return {"orders": [{"order_number": o.order_number, "created_at": o.created_at.isoformat(), "status": o.status, "payment_status": o.payment_status,
                         "currency": o.currency, "subtotal": float(o.subtotal), "shipping": float(o.shipping), "tax": float(o.tax),
-                        "discount": float(o.discount), "total": float(o.total),
+                        # No buyer name/email/phone/address: the emailed history link is weaker auth than a password.
+                        "discount": float(o.discount), "total": float(o.total), "courier": o.courier, "tracking_number": o.tracking_number,
                         "items": [{"name": i.product_name, "quantity": i.quantity, "unit_price": float(i.unit_price)} for i in o.items]}
                        for o in orders]}
+
+
+# --- Buyer accounts (optional; guest checkout and the emailed history link both keep working) ---
+
+def as_utc(value: datetime | None) -> datetime | None:
+    """SQLite hands back naive datetimes; compare everything in UTC."""
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def public_store_or_404(slug: str, db: Session) -> Store:
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    return store
+
+
+def customer_payload(customer: Customer) -> dict:
+    return {"id": customer.id, "email": customer.email, "name": customer.name,
+            "email_verified": bool(customer.email_verified_at)}
+
+
+def issue_customer_session(db: Session, customer: Customer) -> str:
+    raw_token = secrets.token_urlsafe(32)
+    db.add(CustomerToken(token_hash=token_digest(raw_token), customer_id=customer.id, purpose="session",
+                         expires_at=utcnow() + timedelta(days=SESSION_DAYS)))
+    return raw_token
+
+
+def spend_customer_token(db: Session, raw_token: str, purpose: str, store: Store) -> Customer:
+    """Consumes a single-use verify/reset token and returns its owner, or 400 for anything off."""
+    invalid = HTTPException(400, "This link is invalid or expired. Request a new one.")
+    token = db.get(CustomerToken, token_digest(raw_token))
+    if not token or token.purpose != purpose or token.used_at or as_utc(token.expires_at) <= utcnow():
+        raise invalid
+    customer = db.get(Customer, token.customer_id)
+    if not customer or customer.store_id != store.id:
+        raise invalid
+    token.used_at = utcnow()
+    return customer
+
+
+def current_customer(store: Store, authorization: str | None, db: Session, require_verified: bool = False) -> Customer:
+    expired = HTTPException(401, "Your session expired. Sign in again.")
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Sign in to continue")
+    token = db.get(CustomerToken, token_digest(authorization[7:].strip()))
+    if not token or token.purpose != "session" or as_utc(token.expires_at) <= utcnow():
+        raise expired
+    customer = db.get(Customer, token.customer_id)
+    # A token from another shop is treated as no session at all, so one store's account never reads another's.
+    if not customer or customer.store_id != store.id:
+        raise expired
+    if require_verified and not customer.email_verified_at:
+        raise HTTPException(403, "Confirm your email address first - check your inbox for the link we sent.")
+    return customer
+
+
+def queue_customer_verification(db: Session, store: Store, customer: Customer) -> None:
+    raw_token = secrets.token_urlsafe(32)
+    db.query(CustomerToken).filter(CustomerToken.customer_id == customer.id, CustomerToken.purpose == "verify",
+                                  CustomerToken.used_at.is_(None)).update({CustomerToken.used_at: utcnow()})
+    db.add(CustomerToken(token_hash=token_digest(raw_token), customer_id=customer.id, purpose="verify",
+                         expires_at=utcnow() + timedelta(hours=24)))
+    app_url = os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/")
+    # No store_id: a live sign-in link must not be readable from (or resendable out of) the merchant's outbox.
+    queue_email(db, f"customer-verify:{customer.id}:{token_digest(raw_token)[:32]}", customer.email,
+                f"Confirm your email for {store.name}",
+                f"Confirm your email to see your orders at {store.name} within 24 hours: "
+                f"{app_url}/store.html?slug={store.slug}#customer_verify={raw_token}")
+
+
+@app.post("/stores/{slug}/customers/register", status_code=201)
+def customer_register(slug: str, data: CustomerRegister, request: Request, response: Response, db: Session = Depends(get_db)):
+    store = public_store_or_404(slug, db)
+    record_auth_attempts(db, enforce_auth_limit(db, "cust-register-ip", f"{store.id}|{client_ip(request)}"))
+    if db.scalar(select(Customer.id).where(Customer.store_id == store.id, Customer.email == data.email)):
+        raise HTTPException(409, "An account with this email already exists at this shop")
+    customer = Customer(store_id=store.id, email=data.email, password_hash=hash_password(data.password),
+                        name=strip_controls(data.name).strip())
+    db.add(customer)
+    db.flush()
+    raw_token = issue_customer_session(db, customer)
+    queue_customer_verification(db, store, customer)
+    db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {"token": raw_token, "customer": customer_payload(customer)}
+
+
+@app.post("/stores/{slug}/customers/login")
+def customer_login(slug: str, data: Credentials, request: Request, response: Response, db: Session = Depends(get_db)):
+    store = public_store_or_404(slug, db)
+    ip = client_ip(request)
+    keys = [enforce_auth_limit(db, "cust-login-ip", f"{store.id}|{ip}"),
+            enforce_auth_limit(db, "cust-login-email-ip", f"{store.id}|{data.email}|{ip}")]
+    customer = db.scalar(select(Customer).where(Customer.store_id == store.id, Customer.email == data.email))
+    if not customer or not verify_password(data.password, customer.password_hash):
+        record_auth_attempts(db, *keys)
+        raise HTTPException(401, "Email or password is incorrect")
+    db.query(AuthAttempt).filter(AuthAttempt.key_hash == keys[1]).delete(synchronize_session=False)
+    raw_token = issue_customer_session(db, customer)
+    db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {"token": raw_token, "customer": customer_payload(customer)}
+
+
+@app.post("/stores/{slug}/customers/logout", status_code=204)
+def customer_logout(slug: str, authorization: str | None = Header(default=None), db: Session = Depends(get_db)):
+    if authorization and authorization.startswith("Bearer "):
+        db.query(CustomerToken).filter(CustomerToken.token_hash == token_digest(authorization[7:].strip()),
+                                       CustomerToken.purpose == "session").delete()
+        db.commit()
+    return Response(status_code=204)
+
+
+@app.get("/stores/{slug}/customers/me")
+def customer_me(slug: str, authorization: str | None = Header(default=None), db: Session = Depends(get_db)):
+    store = public_store_or_404(slug, db)
+    return customer_payload(current_customer(store, authorization, db))
+
+
+@app.post("/stores/{slug}/customers/email-verification/request", status_code=202)
+def customer_request_verification(slug: str, authorization: str | None = Header(default=None), db: Session = Depends(get_db)):
+    store = public_store_or_404(slug, db)
+    customer = current_customer(store, authorization, db)
+    if not customer.email_verified_at:
+        record_auth_attempts(db, enforce_auth_limit(db, "cust-verify", str(customer.id)))
+        queue_customer_verification(db, store, customer)
+        db.commit()
+    return {"message": "Check your inbox for a link to confirm your email address."}
+
+
+@app.post("/stores/{slug}/customers/email-verification/confirm")
+def customer_confirm_verification(slug: str, data: EmailVerificationConfirm, db: Session = Depends(get_db)):
+    store = public_store_or_404(slug, db)
+    customer = spend_customer_token(db, data.token, "verify", store)
+    customer.email_verified_at = customer.email_verified_at or utcnow()
+    # The link proved control of the address, so past guest orders placed with it are now this account's.
+    claimed = db.scalar(select(func.count(Order.id)).where(Order.store_id == store.id, Order.buyer_email == customer.email)) or 0
+    db.commit()
+    return {"customer": customer_payload(customer), "claimed_orders": int(claimed)}
+
+
+@app.post("/stores/{slug}/customers/password-reset/request", status_code=202)
+def customer_request_password_reset(slug: str, data: PasswordResetRequest, request: Request, db: Session = Depends(get_db)):
+    """Queue a one-time reset link without revealing whether the email has an account at this shop."""
+    store = public_store_or_404(slug, db)
+    record_auth_attempts(db, enforce_auth_limit(db, "cust-reset-ip", f"{store.id}|{ip_bucket(client_ip(request))}"),
+                         enforce_auth_limit(db, "cust-reset-email", f"{store.id}|{data.email}"))
+    generic = {"message": "If an account exists for that email, a reset link will be sent."}
+    customer = db.scalar(select(Customer).where(Customer.store_id == store.id, Customer.email == data.email))
+    if not customer:
+        return generic
+    raw_token = secrets.token_urlsafe(32)
+    db.query(CustomerToken).filter(CustomerToken.customer_id == customer.id, CustomerToken.purpose == "reset",
+                                  CustomerToken.used_at.is_(None)).update({CustomerToken.used_at: utcnow()})
+    db.add(CustomerToken(token_hash=token_digest(raw_token), customer_id=customer.id, purpose="reset",
+                         expires_at=utcnow() + timedelta(minutes=30)))
+    app_url = os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/")
+    queue_email(db, f"customer-reset:{customer.id}:{token_digest(raw_token)[:32]}", customer.email,
+                f"Reset your password for {store.name}",
+                f"Reset your {store.name} password within 30 minutes: "
+                f"{app_url}/store.html?slug={store.slug}#customer_reset={raw_token}")
+    db.commit()
+    return generic
+
+
+@app.post("/stores/{slug}/customers/password-reset/confirm", status_code=204)
+def customer_confirm_password_reset(slug: str, data: PasswordResetConfirm, db: Session = Depends(get_db)):
+    store = public_store_or_404(slug, db)
+    customer = spend_customer_token(db, data.token, "reset", store)
+    customer.password_hash = hash_password(data.new_password)
+    customer.email_verified_at = customer.email_verified_at or utcnow()  # the reset link proved control of the address
+    # Revoke every session: a reset is also how a buyer kicks out whoever had their old password.
+    db.query(CustomerToken).filter(CustomerToken.customer_id == customer.id, CustomerToken.purpose == "session").delete()
+    db.commit()
+    return Response(status_code=204)
+
+
+@app.get("/stores/{slug}/customers/orders")
+def customer_orders(slug: str, authorization: str | None = Header(default=None), db: Session = Depends(get_db)):
+    store = public_store_or_404(slug, db)
+    customer = current_customer(store, authorization, db, require_verified=True)
+    return buyer_order_history(db, store.id, customer.email)
+
+
+def address_payload(address: CustomerAddress) -> dict:
+    return {"id": address.id, "label": address.label, "recipient_name": address.recipient_name,
+            "phone": address.phone, "address": address.address, "is_default": address.is_default}
+
+
+def owned_address(db: Session, customer: Customer, address_id: int) -> CustomerAddress:
+    address = db.get(CustomerAddress, address_id)
+    if not address or address.customer_id != customer.id:
+        raise HTTPException(404, "That saved address could not be found")
+    return address
+
+
+def clear_other_defaults(db: Session, customer: Customer, keep: CustomerAddress) -> None:
+    """Exactly one default per customer; clear the others."""
+    db.query(CustomerAddress).filter(CustomerAddress.customer_id == customer.id,
+                                     CustomerAddress.id != keep.id).update({CustomerAddress.is_default: False})
+
+
+@app.get("/stores/{slug}/customers/addresses")
+def list_customer_addresses(slug: str, authorization: str | None = Header(default=None), db: Session = Depends(get_db)):
+    store = public_store_or_404(slug, db)
+    customer = current_customer(store, authorization, db)
+    return {"addresses": [address_payload(a) for a in customer.addresses]}
+
+
+@app.post("/stores/{slug}/customers/addresses", status_code=201)
+def create_customer_address(slug: str, data: CustomerAddressInput, authorization: str | None = Header(default=None),
+                            db: Session = Depends(get_db)):
+    store = public_store_or_404(slug, db)
+    customer = current_customer(store, authorization, db)
+    if len(customer.addresses) >= 10:
+        raise HTTPException(409, "You can save up to 10 addresses. Delete one first.")
+    address = CustomerAddress(customer_id=customer.id, label=data.label, recipient_name=data.recipient_name,
+                              phone=data.phone, address=data.address,
+                              is_default=data.is_default or not customer.addresses)
+    db.add(address)
+    db.flush()
+    if address.is_default:
+        clear_other_defaults(db, customer, address)
+    db.commit()
+    return address_payload(address)
+
+
+@app.put("/stores/{slug}/customers/addresses/{address_id}")
+def update_customer_address(slug: str, address_id: int, data: CustomerAddressInput,
+                            authorization: str | None = Header(default=None), db: Session = Depends(get_db)):
+    store = public_store_or_404(slug, db)
+    customer = current_customer(store, authorization, db)
+    address = owned_address(db, customer, address_id)
+    address.label, address.recipient_name = data.label, data.recipient_name
+    address.phone, address.address = data.phone, data.address
+    # The last remaining address stays the default; unsetting the only one would leave checkout nothing to prefill.
+    address.is_default = data.is_default or len(customer.addresses) == 1
+    if address.is_default:
+        clear_other_defaults(db, customer, address)
+    db.commit()
+    return address_payload(address)
+
+
+@app.delete("/stores/{slug}/customers/addresses/{address_id}", status_code=204)
+def delete_customer_address(slug: str, address_id: int, authorization: str | None = Header(default=None),
+                            db: Session = Depends(get_db)):
+    store = public_store_or_404(slug, db)
+    customer = current_customer(store, authorization, db)
+    address = owned_address(db, customer, address_id)
+    was_default = address.is_default
+    db.delete(address)
+    db.flush()
+    if was_default:
+        promoted = db.scalar(select(CustomerAddress).where(CustomerAddress.customer_id == customer.id).order_by(CustomerAddress.id))
+        if promoted:
+            promoted.is_default = True
+    db.commit()
+    return Response(status_code=204)
+
+
 @app.post("/stores/{slug}/reviews", status_code=201)
 def submit_review(slug: str, data: ReviewCreate, request: Request, db: Session = Depends(get_db)):
     store = db.scalar(select(Store).where(Store.slug == slug.lower()))

@@ -223,6 +223,31 @@ class EmailVerificationConfirm(BaseModel):
     token: str = Field(min_length=32, max_length=128)
 
 
+class CustomerRegister(Credentials):
+    name: str = Field(default="", max_length=120)
+
+
+class CustomerAddressInput(BaseModel):
+    label: str = Field(default="", max_length=40)
+    recipient_name: str = Field(min_length=2, max_length=120)
+    phone: str = Field(min_length=7, max_length=40)
+    address: str = Field(min_length=5, max_length=500)
+    is_default: bool = False
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, value: str) -> str:
+        value = normalize_phone(value)
+        if not re.fullmatch(r"\+?\d{7,15}", value):
+            raise ValueError("Enter a valid phone number with 7-15 digits")
+        return value
+
+    @field_validator("label", "recipient_name", "address")
+    @classmethod
+    def clean_text(cls, value: str) -> str:
+        return strip_controls(value, keep="\n").strip()
+
+
 class StoreMemberCreate(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     role: str = Field(pattern=r"^(manager|fulfillment|support)$")

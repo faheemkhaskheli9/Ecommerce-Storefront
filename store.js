@@ -1,9 +1,12 @@
 const $ = selector => document.querySelector(selector);
 const API = window.API_BASE_URL || 'http://127.0.0.1:8000';
 let slug = new URLSearchParams(location.search).get('slug');
-// The emailed order-history token rides in the fragment (never sent to servers); strip it before loadStore copies the URL.
-const historyToken = new URLSearchParams(location.hash.slice(1)).get('history');
-if (historyToken) window.history.replaceState(null, '', location.pathname + location.search);
+// Emailed tokens ride in the fragment (never sent to servers); strip it before loadStore copies the URL.
+const emailedTokens = new URLSearchParams(location.hash.slice(1));
+const historyToken = emailedTokens.get('history');
+const verifyToken = emailedTokens.get('customer_verify');
+const resetToken = emailedTokens.get('customer_reset');
+if (historyToken || verifyToken || resetToken) window.history.replaceState(null, '', location.pathname + location.search);
 const productParam = Number(new URLSearchParams(location.search).get('product')) || null;
 let store = null;
 let products = [];
@@ -86,13 +89,14 @@ async function request(path, options = {}) {
   const headers = new Headers(options.headers || {});
   if (options.body && !(options.body instanceof FormData)) headers.set('Content-Type', 'application/json');
   if (customerConversation?.token) headers.set('X-Conversation-Token', customerConversation.token);
+  if (customerToken()) headers.set('Authorization', `Bearer ${customerToken()}`);
   let response;
   try { response = await fetch(`${API}${path}`, {...options, headers}); } catch { throw new Error(navigator.onLine === false ? 'You are offline, so nothing was sent. Reconnect and try again.' : 'Could not reach this shop. Please try again later.'); }
   const body = await response.json().catch(() => ({}));
   if (!response.ok) { const d = body.detail; throw new Error(Array.isArray(d) ? (d[0]?.msg || 'Check the form and try again.') : (d || 'Could not complete your request.')); }
   return body;
 }
-// ponytail: guest favorites live in this browser only; sync to an account once customer accounts (#37) exist.
+// ponytail: favorites live in this browser only; buyer accounts exist now, so syncing them is #41.
 const savedKey = () => `marketday:saved:${slug}`;
 let favorites = new Set();
 let savedItems = null; // null = showing the catalog, array = showing the saved list
@@ -300,7 +304,7 @@ document.addEventListener('toggle', async event => {
     list.innerHTML = page.items.map(r => `<p>${stars(r.rating)} <b>${safe(r.display_name)}</b> ${safe(r.text)}</p>`).join('');
   } catch (error) { delete details.dataset.loaded; list.textContent = error.message; }
 }, true);
-$('#bag-open').addEventListener('click', () => { renderCart(); $('#checkout-error').textContent = ''; $('#checkout-dialog').showModal(); if (cart.length) recordEvent('checkout_start'); });
+$('#bag-open').addEventListener('click', () => { renderCart(); $('#checkout-error').textContent = ''; prefillCheckout(); $('#checkout-dialog').showModal(); if (cart.length) recordEvent('checkout_start'); });
 $('#checkout-close').addEventListener('click', () => $('#checkout-dialog').close());
 $('#cart-lines').addEventListener('click', event => { const button = event.target.closest('[data-remove]'); if (!button) return; cart = cart.filter(line => !(line.product_id === Number(button.dataset.remove) && String(line.variant_id || '') === button.dataset.variant)); saveCart(); renderCart(); });
 $('#checkout-form').addEventListener('submit', async event => {
@@ -370,9 +374,13 @@ async function showOrderHistory(token) {
   const node = $('#history-result');
   try {
     const { orders } = await request(`/stores/${encodeURIComponent(slug)}/order-history`, { method: 'POST', body: JSON.stringify({ token }) });
-    node.innerHTML = `<h3>Your orders</h3>${orders.length ? orders.map(o => `<div class="cart-line"><span><b>Order ${safe(o.order_number)}</b> · ${safe(new Date(o.created_at).toLocaleDateString())} · ${safe(statusLabel(o.status))}<br><small>${o.items.map(i => `${safe(i.name)} × ${safe(i.quantity)}`).join(', ')}</small></span><span>${safe(money(o.total, o.currency))}</span></div>`).join('') : '<div class="empty-products">No orders found.</div>'}`;
+    node.innerHTML = `<h3>Your orders</h3>${orderListHtml(orders)}`;
   } catch (error) { $('#tracking-error').textContent = error.message; }
   $('#tracking-form').scrollIntoView({ behavior: 'smooth' });
+}
+function orderListHtml(orders) {
+  if (!orders.length) return '<div class="empty-products">No orders found.</div>';
+  return orders.map(o => `<div class="cart-line"><span><b>Order ${safe(o.order_number)}</b> · ${safe(new Date(o.created_at).toLocaleDateString())} · ${safe(statusLabel(o.status))}${o.courier || o.tracking_number ? ` · ${safe([o.courier, o.tracking_number].filter(Boolean).join(' '))}` : ''}<br><small>${o.items.map(i => `${safe(i.name)} × ${safe(i.quantity)}`).join(', ')}</small></span><span>${safe(money(o.total, o.currency))}</span></div>`).join('');
 }
 $('#tracking-result').addEventListener('submit', async event => {
   const form = event.target.closest('.review-form'); if (!form || !trackingCreds) return;
@@ -393,6 +401,159 @@ $('#tracking-result').addEventListener('submit', async event => {
     form.replaceWith(Object.assign(document.createElement('p'), {textContent:'Thanks - your review will appear once the shop approves it.'}));
   } catch (error) { form.querySelector('small[role="status"]').textContent = error.message; button.disabled = false; }
 });
+
+// --- Buyer accounts: optional, so guest checkout and the emailed history link both keep working ---
+const customerTokenKey = () => `marketday:customer:${slug}`;
+function customerToken() { return slug ? localStorage.getItem(customerTokenKey()) : null; }
+let customer = null;
+let addresses = [];
+let registering = false;
+let editingAddress = null;
+const accountApi = (path, options) => request(`/stores/${encodeURIComponent(slug)}/customers${path}`, options);
+function renderAccount() {
+  $('#account-guest').hidden = !!customer;
+  $('#account-signed-in').hidden = !customer;
+  $('#account-open').textContent = customer ? 'Account ✓' : 'Account';
+  if (!customer) return;
+  $('#account-title').textContent = 'Your account';
+  $('#account-who').textContent = `Signed in as ${customer.email}${customer.name ? ` (${customer.name})` : ''}.`;
+  $('#account-unverified').hidden = customer.email_verified;
+}
+async function loadAccount() {
+  if (!customerToken()) { customer = null; addresses = []; renderAccount(); return; }
+  try { customer = await accountApi('/me'); }
+  catch { localStorage.removeItem(customerTokenKey()); customer = null; }
+  renderAccount();
+  if (!customer) return;
+  await Promise.all([loadAccountOrders(), loadAddresses()]);
+}
+async function loadAccountOrders() {
+  const node = $('#account-orders');
+  if (!customer.email_verified) { node.textContent = 'Your orders appear here once you confirm your email address.'; return; }
+  try { node.innerHTML = orderListHtml((await accountApi('/orders')).orders); }
+  catch (error) { node.textContent = error.message; }
+}
+async function loadAddresses() {
+  try { addresses = (await accountApi('/addresses')).addresses; } catch { addresses = []; }
+  $('#account-addresses').innerHTML = addresses.length
+    ? addresses.map(a => `<div class="cart-line"><span><b>${safe(a.label || a.recipient_name)}</b>${a.is_default ? ' · default' : ''}<br><small>${safe(a.recipient_name)} · ${safe(a.phone)}<br>${safe(a.address)}</small></span><span><button type="button" class="button secondary" data-edit="${a.id}">Edit</button> <button type="button" class="button secondary" data-remove="${a.id}">Delete</button></span></div>`).join('')
+    : '<div class="empty-products">No saved addresses yet.</div>';
+}
+function prefillCheckout() {
+  const form = $('#checkout-form'), preferred = addresses.find(a => a.is_default) || addresses[0];
+  if (customer && !form.elements.buyer_email.value) form.elements.buyer_email.value = customer.email;
+  if (!preferred) return;
+  if (!form.elements.buyer_name.value) form.elements.buyer_name.value = preferred.recipient_name;
+  if (!form.elements.buyer_phone.value) form.elements.buyer_phone.value = preferred.phone;
+  if (!form.elements.delivery_address.value) form.elements.delivery_address.value = preferred.address;
+}
+$('#account-open').addEventListener('click', () => { $('#account-error').textContent = ''; $('#account-dialog').showModal(); });
+$('#account-close').addEventListener('click', () => $('#account-dialog').close());
+$('#account-toggle').addEventListener('click', () => {
+  registering = !registering;
+  $('#account-title').textContent = registering ? 'Create an account' : 'Sign in';
+  $('#account-submit').textContent = registering ? 'Create account' : 'Sign in';
+  $('#account-toggle').textContent = registering ? 'I already have an account' : 'Create an account';
+  $('#account-name-field').hidden = !registering;
+  $('#account-form').elements.password.autocomplete = registering ? 'new-password' : 'current-password';
+});
+$('#account-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const data = new FormData(event.target), button = $('#account-submit');
+  $('#account-error').textContent = ''; button.disabled = true;
+  try {
+    const body = { email: String(data.get('email')).trim(), password: String(data.get('password')) };
+    if (registering) body.name = String(data.get('name') || '').trim();
+    const result = await accountApi(registering ? '/register' : '/login', { method: 'POST', body: JSON.stringify(body) });
+    localStorage.setItem(customerTokenKey(), result.token);
+    event.target.reset();
+    await loadAccount();
+    notify(registering ? 'Account created - check your email for the confirmation link.' : 'Signed in.');
+  } catch (error) { $('#account-error').textContent = error.message; }
+  finally { button.disabled = false; }
+});
+$('#account-forgot').addEventListener('click', async () => {
+  const input = $('#account-form').elements.email;
+  if (!input.reportValidity()) return;
+  try { notify((await accountApi('/password-reset/request', { method: 'POST', body: JSON.stringify({ email: input.value.trim() }) })).message); }
+  catch (error) { $('#account-error').textContent = error.message; }
+});
+$('#account-reset-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  $('#account-reset-error').textContent = '';
+  try {
+    // The reset revokes every session, so any stale token here is already dead.
+    localStorage.removeItem(customerTokenKey());
+    await accountApi('/password-reset/confirm', { method: 'POST', body: JSON.stringify({ token: resetToken, new_password: String(new FormData(event.target).get('new_password')) }) });
+    event.target.hidden = true; $('#account-form').hidden = false;
+    $('#account-title').textContent = 'Sign in';
+    $('#account-toggle').hidden = $('#account-forgot').hidden = false;
+    notify('Password updated. Sign in with your new password.');
+  } catch (error) { $('#account-reset-error').textContent = error.message; }
+});
+$('#account-resend').addEventListener('click', async () => {
+  try { notify((await accountApi('/email-verification/request', { method: 'POST' })).message); } catch (error) { notify(error.message); }
+});
+$('#account-signout').addEventListener('click', async () => {
+  try { await accountApi('/logout', { method: 'POST' }); } catch { /* the local token is dropped either way */ }
+  localStorage.removeItem(customerTokenKey());
+  customer = null; addresses = []; renderAccount(); notify('Signed out.');
+});
+$('#account-addresses').addEventListener('click', async event => {
+  const edit = event.target.closest('[data-edit]'), remove = event.target.closest('[data-remove]');
+  if (edit) {
+    const address = addresses.find(a => a.id === Number(edit.dataset.edit)); if (!address) return;
+    editingAddress = address.id;
+    const form = $('#address-form');
+    for (const field of ['label', 'recipient_name', 'phone', 'address']) form.elements[field].value = address[field];
+    form.elements.is_default.checked = address.is_default;
+    $('#address-submit').textContent = 'Update address';
+    $('#address-cancel').hidden = false;
+    form.scrollIntoView({ behavior: 'smooth' });
+    return;
+  }
+  if (!remove || !confirm('Delete this saved address?')) return;
+  try { await accountApi(`/addresses/${Number(remove.dataset.remove)}`, { method: 'DELETE' }); resetAddressForm(); await loadAddresses(); }
+  catch (error) { $('#address-error').textContent = error.message; }
+});
+function resetAddressForm() {
+  editingAddress = null;
+  $('#address-form').reset();
+  $('#address-error').textContent = '';
+  $('#address-submit').textContent = 'Save address';
+  $('#address-cancel').hidden = true;
+}
+$('#address-cancel').addEventListener('click', resetAddressForm);
+$('#address-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const data = new FormData(event.target), button = $('#address-submit');
+  $('#address-error').textContent = ''; button.disabled = true;
+  try {
+    const body = { label: String(data.get('label') || '').trim(), recipient_name: String(data.get('recipient_name')).trim(),
+                   phone: String(data.get('phone')).trim(), address: String(data.get('address')).trim(), is_default: data.get('is_default') === 'on' };
+    await accountApi(editingAddress ? `/addresses/${editingAddress}` : '/addresses', { method: editingAddress ? 'PUT' : 'POST', body: JSON.stringify(body) });
+    resetAddressForm();
+    await loadAddresses();
+    notify('Address saved.');
+  } catch (error) { $('#address-error').textContent = error.message; }
+  finally { button.disabled = false; }
+});
+async function startAccount() {
+  if (resetToken) {
+    $('#account-form').hidden = true; $('#account-reset-form').hidden = false;
+    $('#account-title').textContent = 'Choose a new password';
+    $('#account-toggle').hidden = $('#account-forgot').hidden = true;
+    $('#account-dialog').showModal();
+    return;
+  }
+  if (verifyToken) {
+    try {
+      const result = await accountApi('/email-verification/confirm', { method: 'POST', body: JSON.stringify({ token: verifyToken }) });
+      notify(result.claimed_orders ? `Email confirmed - ${result.claimed_orders} order(s) are now in your account.` : 'Email confirmed.');
+    } catch (error) { notify(error.message); }
+  }
+  await loadAccount();
+}
 
 function customerCallSignal(payload) {
   return request(`/stores/${encodeURIComponent(slug)}/conversations/${customerConversation.id}/calls/${customerCallId}/signals`, {method:'POST', body:JSON.stringify(payload)});
@@ -466,4 +627,4 @@ if (unsubscribeToken) {
   history.replaceState(null, '', location.pathname + location.search);
 }
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
-if (!unsubscribeToken || slug) loadStore().then(() => historyToken && showOrderHistory(historyToken)).catch(error => { document.title = 'Store unavailable · Marketday'; $('#shop-name').textContent = 'Shop unavailable'; $('#shop-description').textContent = error.message; $('#shop-products').innerHTML = `<div class="shop-error"><b>We could not open this shop.</b>${safe(error.message)}</div>`; });
+if (!unsubscribeToken || slug) loadStore().then(() => { if (historyToken) showOrderHistory(historyToken); return startAccount(); }).catch(error => { document.title = 'Store unavailable · Marketday'; $('#shop-name').textContent = 'Shop unavailable'; $('#shop-description').textContent = error.message; $('#shop-products').innerHTML = `<div class="shop-error"><b>We could not open this shop.</b>${safe(error.message)}</div>`; });
