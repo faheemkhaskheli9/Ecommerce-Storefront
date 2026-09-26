@@ -3710,3 +3710,29 @@ def test_reapproving_approved_review_is_idempotent_without_second_audit_row(clie
     assert again.status_code == 200 and again.json()["status"] == "approved"
     with client.test_session_factory() as db:
         assert db.scalar(select(func.count(AuditLog.id)).where(AuditLog.action == "review.approved")) == 1
+
+
+def test_buyer_can_cancel_only_their_unconfirmed_unpaid_order_and_stock_returns(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=3)
+    first, second = buy(client, shop["slug"], item["id"], 2, 1), buy(client, shop["slug"], item["id"], 1, 2)
+    def cancel(number, n, **extra):
+        return client.post(f"/stores/{shop['slug']}/orders/{number}/cancel", json={"email": f"buyer{n}@example.com", "phone": "+923000000001", **extra})
+    # Wrong buyer and other tenants get the same 404 as an unknown order.
+    assert cancel(first, 2).status_code == 404
+    other = merchant(client, "other@example.com")
+    store(client, other, "Other", "other-shop")
+    assert client.post(f"/stores/other-shop/orders/{first}/cancel", json={"email": "buyer1@example.com", "phone": "+923000000001"}).status_code == 404
+    result = cancel(first.lower(), 1, reason="Ordered by mistake‮")
+    assert result.status_code == 200 and result.json()["status"] == "cancelled"
+    assert cancel(first, 1).status_code == 409
+    assert client.patch(f"/stores/{shop['slug']}/orders/{second}?status=confirmed", headers=owner).status_code == 200
+    assert cancel(second, 2).status_code == 409
+    with client.test_session_factory() as db:
+        assert db.get(Product, item["id"]).inventory == 2
+        assert db.scalar(select(Order.payment_status).where(Order.order_number == first)) == "cancelled"
+        note = db.scalar(select(Notification).where(Notification.title.like("%cancelled by the buyer")))
+        assert note.body == "Reason: Ordered by mistake"
+        assert db.scalar(select(func.count(AuditLog.id)).where(AuditLog.action == "order.cancelled_by_buyer")) == 1
+        assert db.scalar(select(func.count(InventoryAdjustment.id)).where(InventoryAdjustment.reason == "cancel")) == 1

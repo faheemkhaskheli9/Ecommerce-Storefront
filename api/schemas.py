@@ -186,6 +186,12 @@ def strip_controls(value: str, keep: str = "") -> str:
     return "".join(c for c in value if c in keep or unicodedata.category(c) not in {"Cc", "Cf"})
 
 
+class OrderCancelRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    phone: str = Field(min_length=3, max_length=40)
+    reason: str = Field(default="", max_length=500)
+
+
 class ReviewCreate(BaseModel):
     order_number: str = Field(min_length=4, max_length=24)
     email: str = Field(min_length=5, max_length=254)

@@ -344,6 +344,7 @@ $('#tracking-form').addEventListener('submit', async event => {
     // One form per product even when the order holds several variants of it.
     const reviewable = result.items.filter((item, index, all) => item.product_id && all.findIndex(other => other.product_id === item.product_id) === index);
     if (result.status === 'completed') resultNode.insertAdjacentHTML('beforeend', reviewable.map(item => `<form class="review-form" data-product="${item.product_id}"><b>${safe(item.name)}</b><label>Name shown with your review<input name="display_name" maxlength="40" /></label><small>Shown publicly with your review.</small><label>Rating for ${safe(item.name)}<select name="rating">${[5,4,3,2,1].map(n => `<option value="${n}">${stars(n)} ${n}</option>`).join('')}</select></label><label>Your review of ${safe(item.name)}<textarea name="text" required maxlength="1000" rows="3"></textarea></label><button class="button dark" type="submit">Write a review</button><small role="status"></small></form>`).join(''));
+    if (['unconfirmed', 'pending'].includes(result.status)) resultNode.insertAdjacentHTML('beforeend', '<form class="review-form cancel-form"><label>Reason (optional)<input name="reason" maxlength="500" /></label><button class="button secondary" type="submit">Cancel this order</button><small role="status"></small></form>');
     // Prefill via the DOM, not the HTML string: safe() does not escape quotes, so an attribute would allow breakout.
     resultNode.querySelectorAll('.review-form [name=display_name]').forEach(input => { input.value = result.review_name || ''; });
   } catch (error) {
@@ -376,6 +377,16 @@ async function showOrderHistory(token) {
 $('#tracking-result').addEventListener('submit', async event => {
   const form = event.target.closest('.review-form'); if (!form || !trackingCreds) return;
   event.preventDefault();
+  if (form.classList.contains('cancel-form')) {
+    if (!confirm('Cancel this order?')) return;
+    const button = form.querySelector('button'); button.disabled = true;
+    try {
+      const {order_number, email, phone} = trackingCreds;
+      await request(`/stores/${encodeURIComponent(slug)}/orders/${encodeURIComponent(order_number)}/cancel`, {method:'POST', body:JSON.stringify({email, phone, reason:String(new FormData(form).get('reason')).trim()})});
+      form.replaceWith(Object.assign(document.createElement('p'), {textContent:'Your order has been cancelled.'}));
+    } catch (error) { form.querySelector('small[role="status"]').textContent = error.message; button.disabled = false; }
+    return;
+  }
   const data = new FormData(form); const button = form.querySelector('button'); button.disabled = true;
   try {
     await request(`/stores/${encodeURIComponent(slug)}/reviews`, {method:'POST', body:JSON.stringify({...trackingCreds, product_id:Number(form.dataset.product), rating:Number(data.get('rating')), text:String(data.get('text')).trim(), display_name:String(data.get('display_name')).trim() || null})});

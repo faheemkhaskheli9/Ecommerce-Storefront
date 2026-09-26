@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from database import SessionLocal, get_db
 from email_worker import cancel_cart_reminders, cart_reminder_key, email_hash
 from models import AbandonedCart, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Review, Store, StoreMember, StorefrontEvent, User
-from schemas import CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, ReviewCreate, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, normalize_phone, strip_controls
+from schemas import CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCancelRequest, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, ReviewCreate, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, normalize_phone, strip_controls
 import media
 import uuid
 
@@ -1558,6 +1558,29 @@ def track_customer_order(
         # Prefill for the review form's public name; only once reviews are open.
         **({"review_name": review_display_name(order.buyer_name)} if order.status == "completed" else {}),
     }
+
+
+@app.post("/stores/{slug}/orders/{order_number}/cancel")
+def cancel_customer_order(slug: str, order_number: str, data: OrderCancelRequest, request: Request, db: Session = Depends(get_db)):
+    """Let the buyer cancel (and restock) an order the shop has not confirmed yet and nothing has been paid on."""
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    record_order_lookup_attempt(store.id, request, db)
+    found = find_customer_order(db, store.id, order_number, data.email, data.phone)
+    if not found:
+        raise HTTPException(404, "Order could not be found. Check the details and try again.")
+    # Re-read under lock so a merchant confirming at the same moment cannot interleave.
+    order = db.scalar(select(Order).where(Order.id == found.id).with_for_update().execution_options(populate_existing=True))
+    if order.status not in ("unconfirmed", "pending") or order.payment_status != "pending":
+        raise HTTPException(409, "The shop has already started on this order. Message the shop to ask about cancelling.")
+    reason = strip_controls(data.reason).strip()
+    audit(db, store, None, "order.cancelled_by_buyer", "order", order.order_number)
+    db.add(Notification(store_id=store.id, order_id=order.id, kind="order_status", title=f"Order #{order.order_number} cancelled by the buyer",
+                        body=f"Reason: {reason}" if reason else "No reason given.", is_read=False))
+    apply_order_status(db, store, order, "cancelled", None)
+    db.commit()
+    return {"order_number": order.order_number, "status": order.status}
 
 
 @app.post("/stores/{slug}/order-history/request", status_code=202)
