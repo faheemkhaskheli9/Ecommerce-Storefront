@@ -124,12 +124,28 @@ async function loadMore(button, load) {
   button.disabled = true;
   try { await load(); } catch (error) { notify(error.message); } finally { button.disabled = false; }
 }
+// Confirming needs the session of the account the link was sent to, so a ?verify_email= link waits in the URL until sign-in.
+async function confirmEmailLink() {
+  const verifyToken = new URLSearchParams(location.search).get('verify_email');
+  if (!verifyToken || !token) return false;
+  try {
+    await api('/auth/email-verification/confirm', {method:'POST', body:JSON.stringify({token:verifyToken})});
+    history.replaceState({}, '', location.pathname);
+    notify('Email verified.');
+    return true;
+  } catch (error) {
+    if (token) history.replaceState({}, '', location.pathname);
+    notify(error.message);
+    return false;
+  }
+}
 async function afterAuth(session) {
   token = session.token; sessionStorage.setItem(TOKEN_KEY, token);
   $('#owner-email').textContent = session.user.email;
   $('#auth-dialog').close();
+  const verified = await confirmEmailLink() || session.user.email_verified;
   await reloadStores();
-  if (!session.user.email_verified) {
+  if (!verified) {
     api('/auth/email-verification/request', {method:'POST'}).catch(() => {});
     notify('Check your email to verify this merchant account.');
   }
@@ -536,16 +552,7 @@ setInterval(async () => {
 
 (async function start() {
   setAuthMode('login');
-  const verifyToken = new URLSearchParams(location.search).get('verify_email');
-  if (verifyToken) {
-    try {
-      await api('/auth/email-verification/confirm', {method:'POST', body:JSON.stringify({token:verifyToken})});
-      history.replaceState({}, '', location.pathname);
-      notify('Email verified. You can sign in now.');
-    } catch (error) {
-      notify(error.message);
-    }
-  }
+  if (!token && new URLSearchParams(location.search).has('verify_email')) notify('Sign in to finish verifying your email.');
   const host = location.hostname.toLowerCase();
   const localHost = host === 'localhost' || host === '127.0.0.1' || host.endsWith('.pages.dev');
   if (location.pathname === '/' && !localHost) {
@@ -555,6 +562,6 @@ setInterval(async () => {
     } catch {}
   }
   if (!token) { $('#auth-dialog').showModal(); return; }
-  try { const user = await api('/auth/me'); $('#owner-email').textContent = user.email; await reloadStores(); if (tenant) await loadOrders().catch(() => {}); }
+  try { const user = await api('/auth/me'); $('#owner-email').textContent = user.email; await confirmEmailLink(); await reloadStores(); if (tenant) await loadOrders().catch(() => {}); }
   catch (error) { if (!$('#auth-dialog').open) $('#auth-dialog').showModal(); if (!error.message.includes('Sign in')) $('#auth-error').textContent = error.message; }
 })();

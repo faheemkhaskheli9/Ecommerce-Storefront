@@ -4,7 +4,7 @@ import main as api_main
 from datetime import datetime, timezone
 from models import AuthAttempt, EmailOutbox, Notification, Product
 from sqlalchemy import func, select
-from conftest import merchant, product, store
+from conftest import merchant, product, store, verification_token, verify_email
 
 
 def test_registration_login_and_shop_onboarding(client):
@@ -552,6 +552,88 @@ def test_product_pages_do_not_skip_rows_with_identical_created_at(client):
         seen += [p["id"] for p in page["items"]]
         cursor = f"&before_id={page['next_before_id']}" if page["next_before_id"] else ""
     assert sorted(seen) == sorted(ids) and page["next_before_id"] is None
+
+
+def test_invited_email_gets_no_access_until_registered_and_verified(client):
+    """An attacker who pre-registers a victim's invited email must not gain team access before verifying that inbox."""
+    owner = merchant(client)
+    shop = store(client, owner)
+    invite = client.post(f"/stores/{shop['slug']}/team", headers=owner, json={"email": "invitee@example.com", "role": "manager"})
+    assert invite.status_code == 201 and invite.json()["active"] is False
+    assert client.get(f"/stores/{shop['slug']}/team", headers=owner).json()[0]["active"] is False
+
+    invitee = merchant(client, "invitee@example.com")
+    assert client.get(f"/stores/{shop['slug']}/orders", headers=invitee).status_code == 404
+    assert shop["slug"] not in [s["slug"] for s in client.get("/stores", headers=invitee).json()]
+    assert client.get(f"/stores/{shop['slug']}/team", headers=owner).json()[0]["active"] is False
+
+    verify_email(client, invitee)
+    assert client.get(f"/stores/{shop['slug']}/orders", headers=invitee).status_code == 200
+    stores = client.get("/stores", headers=invitee).json()
+    assert next(s for s in stores if s["slug"] == shop["slug"])["role"] == "manager"
+    assert client.get(f"/stores/{shop['slug']}/team", headers=owner).json()[0]["active"] is True
+
+
+def test_invite_to_already_registered_unverified_account_waits_for_verification(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    invitee = merchant(client, "invitee2@example.com")  # pre-registered, unverified, before any invite exists
+    invite = client.post(f"/stores/{shop['slug']}/team", headers=owner, json={"email": "invitee2@example.com", "role": "support"})
+    assert invite.status_code == 201 and invite.json()["active"] is False
+    assert client.get(f"/stores/{shop['slug']}/team", headers=owner).json()[0]["active"] is False
+    assert client.get(f"/stores/{shop['slug']}/orders", headers=invitee).status_code == 404
+
+    verify_email(client, invitee)
+    assert client.get(f"/stores/{shop['slug']}/team", headers=owner).json()[0]["active"] is True
+    assert client.get(f"/stores/{shop['slug']}/orders", headers=invitee).status_code == 200
+
+
+def test_email_verification_confirm_requires_the_tokens_own_session(client):
+    """A verification link only verifies the signed-in account it was issued to, so an inbox owner clicking a squatter's link verifies nobody."""
+    squatter = merchant(client, "victim@example.com")
+    other = merchant(client, "other@example.com")
+    token = verification_token(client, squatter)
+
+    assert client.post("/auth/email-verification/confirm", json={"token": token}).status_code == 401
+    assert client.post("/auth/email-verification/confirm", headers=other, json={"token": token}).status_code == 400
+    assert client.get("/auth/me", headers=squatter).json()["email_verified"] is False
+    assert client.get("/auth/me", headers=other).json()["email_verified"] is False
+
+    # The failed attempts did not burn the token for its rightful session.
+    assert client.post("/auth/email-verification/confirm", headers=squatter, json={"token": token}).status_code == 200
+    assert client.get("/auth/me", headers=squatter).json()["email_verified"] is True
+
+
+def test_password_reset_recovers_squatted_invite(client):
+    """The real inbox owner resets the squatted account: that verifies it, evicts the squatter's session and grants the invite."""
+    owner = merchant(client)
+    shop = store(client, owner)
+    squatter = merchant(client, "invitee@example.com")
+    assert client.post(f"/stores/{shop['slug']}/team", headers=owner, json={"email": "invitee@example.com", "role": "manager"}).status_code == 201
+    assert client.get(f"/stores/{shop['slug']}/orders", headers=squatter).status_code == 404
+
+    assert client.post("/auth/password-reset/request", json={"email": "invitee@example.com"}).status_code == 200
+    with client.test_session_factory() as db:
+        message = db.scalar(select(EmailOutbox).where(EmailOutbox.recipient == "invitee@example.com", EmailOutbox.event_key.like("password-reset:%")))
+        token = message.body.split("token=", 1)[1].split()[0]
+    assert client.post("/auth/password-reset/confirm", json={"token": token, "new_password": "owners-new-password-77"}).status_code == 204
+
+    assert client.get("/auth/me", headers=squatter).status_code == 401
+    login = client.post("/auth/login", json={"email": "invitee@example.com", "password": "owners-new-password-77"})
+    assert login.status_code == 200 and login.json()["user"]["email_verified"] is True
+    real_owner = {"Authorization": f"Bearer {login.json()['token']}"}
+    assert client.get(f"/stores/{shop['slug']}/orders", headers=real_owner).status_code == 200
+    assert client.get(f"/stores/{shop['slug']}/team", headers=owner).json()[0]["active"] is True
+
+
+def test_unverified_owner_keeps_full_access_to_own_store(client):
+    owner = merchant(client)  # owner never verifies their email
+    shop = store(client, owner)
+    stores = client.get("/stores", headers=owner).json()
+    assert stores[0]["slug"] == shop["slug"] and stores[0]["role"] == "owner"
+    assert client.get(f"/stores/{shop['slug']}/team", headers=owner).status_code == 200
+    assert client.get(f"/stores/{shop['slug']}/orders", headers=owner).status_code == 200
+    assert client.post(f"/stores/{shop['slug']}/team", headers=owner, json={"email": "helper@example.com", "role": "manager"}).status_code == 201
 
 
 def test_default_page_is_bounded_but_csv_export_is_complete(client):
