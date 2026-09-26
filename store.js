@@ -311,7 +311,7 @@ $('#tracking-form').addEventListener('submit', async event => {
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders/track?${query}`);
     const resultNode = $('#tracking-result');
-    resultNode.textContent = `Order ${result.order_number} · ${({unconfirmed:'awaiting confirmation', pending:'received'})[result.status] || result.status} · ${money(result.total, result.currency)} · ${new Date(result.created_at).toLocaleDateString()}`;
+    resultNode.textContent = `Order ${result.order_number} · ${statusLabel(result.status)} ·${money(result.total, result.currency)} · ${new Date(result.created_at).toLocaleDateString()}`;
     if (result.tracking_number || result.courier) resultNode.textContent += ` · ${[result.courier, result.tracking_number].filter(Boolean).join(' ')}`;
     trackingCreds = Object.fromEntries(query);
     // One form per product even when the order holds several variants of it.
@@ -335,11 +335,14 @@ $('#history-request').addEventListener('click', async event => {
   } catch (error) { notify(error.message); }
   finally { button.disabled = false; }
 });
+function statusLabel(status) {
+  return ({ unconfirmed: 'awaiting confirmation', pending: 'received' })[status] || status;
+}
 async function showOrderHistory(token) {
   const node = $('#history-result');
   try {
     const { orders } = await request(`/stores/${encodeURIComponent(slug)}/order-history`, { method: 'POST', body: JSON.stringify({ token }) });
-    node.innerHTML = `<h3>Your orders</h3>${orders.length ? orders.map(o => `<div class="cart-line"><span><b>Order ${safe(o.order_number)}</b> · ${safe(new Date(o.created_at).toLocaleDateString())} · ${safe(o.status)}<br><small>${o.items.map(i => `${safe(i.name)} × ${safe(i.quantity)}`).join(', ')}</small></span><span>${safe(money(o.total, o.currency))}</span></div>`).join('') : '<div class="empty-products">No orders found.</div>'}`;
+    node.innerHTML = `<h3>Your orders</h3>${orders.length ? orders.map(o => `<div class="cart-line"><span><b>Order ${safe(o.order_number)}</b> · ${safe(new Date(o.created_at).toLocaleDateString())} · ${safe(statusLabel(o.status))}<br><small>${o.items.map(i => `${safe(i.name)} × ${safe(i.quantity)}`).join(', ')}</small></span><span>${safe(money(o.total, o.currency))}</span></div>`).join('') : '<div class="empty-products">No orders found.</div>'}`;
   } catch (error) { $('#tracking-error').textContent = error.message; }
   $('#tracking-form').scrollIntoView({ behavior: 'smooth' });
 }

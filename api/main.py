@@ -9,6 +9,7 @@ import urllib.request
 import os
 import re
 import secrets
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -29,7 +30,14 @@ from schemas import CartSave, CartUnsubscribe, CommerceSettingsUpdate, Conversat
 import media
 import uuid
 
-app = FastAPI(title="Marketday Storefront API", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_app):
+    # Checked at server startup, not import, so the email worker can import this module without web-only secrets.
+    check_production_config()
+    yield
+
+
+app = FastAPI(title="Marketday Storefront API", version="0.1.0", lifespan=lifespan)
 origins = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:8788,http://127.0.0.1:8788,http://localhost:8000").split(",") if origin.strip()]
 PASSWORD_ITERATIONS = 260_000
 SESSION_DAYS = 30
@@ -46,9 +54,12 @@ PAYMENT_CORRECTIONS = {"paid": {"partially_paid", "pending"}, "partially_paid": 
 # scope -> (max attempts, window seconds)
 # ponytail: order-ip 10/h per IP can block shoppers sharing one CGNAT address; raise it or key per (store, ip) if that shows up
 AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900), "order-ip": (10, 3600), "discount-fail-ip": (30, 3600), "event-session": (60, 600), "event-ip": (300, 600), "cart-ip": (30, 900), "cart-new-email-ip": (5, 86400), "history-ip": (10, 900), "history-email": (5, 900)}
-if os.getenv("ENVIRONMENT", "development").lower() == "production":
-    signing_key = os.getenv("MEDIA_SIGNING_KEY", "")
-    if len(signing_key.encode()) < 32:
+
+
+def check_production_config():
+    if os.getenv("ENVIRONMENT", "development").lower() != "production":
+        return
+    if len(os.getenv("MEDIA_SIGNING_KEY", "").encode()) < 32:
         raise RuntimeError("Production requires a MEDIA_SIGNING_KEY with at least 32 bytes")
     if not origins or "*" in origins or any(origin.startswith("http://") or "localhost" in origin for origin in origins):
         raise RuntimeError("Production ALLOWED_ORIGINS must contain explicit HTTPS origins")
@@ -492,7 +503,7 @@ def save_cart(slug: str, data: CartSave, request: Request, db: Session = Depends
             db.delete(cart)
         db.commit()
         return Response(status_code=204)
-    record_auth_attempts(db, enforce_auth_limit(db, "cart-ip", client_ip(request)))
+    record_auth_attempts(db, enforce_auth_limit(db, "cart-ip", ip_bucket(client_ip(request))))
     if not data.email or not data.items:
         raise HTTPException(422, "Enter your email and add an item to save this bag")
     product_ids = {line.product_id for line in data.items}
@@ -518,7 +529,7 @@ def save_cart(slug: str, data: CartSave, request: Request, db: Session = Depends
             return Response(status_code=204)
         if not cart:
             # Only new rows cost this budget, so one IP cannot seed reminders to many inboxes; bag edits are free.
-            record_auth_attempts(db, enforce_auth_limit(db, "cart-new-email-ip", client_ip(request)))
+            record_auth_attempts(db, enforce_auth_limit(db, "cart-new-email-ip", ip_bucket(client_ip(request))))
             cart = AbandonedCart(store_id=store.id, cart_token_hash=cart_hash)
             db.add(cart)
         # reminded_at is deliberately kept: editing the bag after the one reminder must not re-arm another.
@@ -1134,7 +1145,7 @@ def cancel_stale_unconfirmed_orders(db: Session, now: datetime | None = None) ->
         try:
             store = db.get(Store, store_id)
             stale = db.scalars(select(Order).where(Order.store_id == store_id, Order.status == "unconfirmed",
-                                                   Order.created_at < now - timedelta(hours=hours)).with_for_update(skip_locked=True)).all()
+                                                   Order.payment_status == "pending", Order.created_at < now - timedelta(hours=hours)).with_for_update(skip_locked=True)).all()
             for order in stale:
                 apply_order_status(db, store, order, "cancelled", None)
             db.commit()
@@ -1556,7 +1567,7 @@ def request_order_history(slug: str, data: OrderHistoryRequest, request: Request
     if not store:
         raise HTTPException(404, "This store could not be found")
     # Unknown emails consume budget too, so the limits cannot be used to tell buyers apart.
-    record_auth_attempts(db, enforce_auth_limit(db, "history-ip", client_ip(request)), enforce_auth_limit(db, "history-email", data.email))
+    record_auth_attempts(db, enforce_auth_limit(db, "history-ip", ip_bucket(client_ip(request))), enforce_auth_limit(db, "history-email", data.email))
     generic = {"message": "If you have orders at this shop, we've emailed you a link to view them."}
     if not db.scalar(select(Order.id).where(Order.store_id == store.id, Order.buyer_email == data.email).limit(1)):
         return generic

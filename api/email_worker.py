@@ -79,11 +79,12 @@ def deliver_one() -> bool:
 
 
 def sweep_unconfirmed_orders() -> int:
-    # Imported lazily: importing main runs its production config checks, so if ENVIRONMENT=production is ever
-    # set on the worker it also needs MEDIA_SIGNING_KEY and ALLOWED_ORIGINS.
+    # Imported lazily: main imports this module. main's production config checks run at server startup, not import.
     from main import cancel_stale_unconfirmed_orders
     with SessionLocal() as db:
         return cancel_stale_unconfirmed_orders(db)
+
+
 def canonical_email(email: str) -> str:
     """Collapse aliases that reach one inbox: case, +tags, and Gmail dots/googlemail.com."""
     local, _, domain = email.strip().lower().rpartition("@")

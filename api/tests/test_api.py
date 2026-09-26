@@ -3,6 +3,8 @@ import io
 import media
 import json
 import os
+import subprocess
+import sys
 import email_worker
 import main as api_main
 from datetime import datetime, timedelta, timezone
@@ -10,6 +12,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 import pytest
+from fastapi.testclient import TestClient
 from models import AbandonedCart, AuditLog, AuthAttempt, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, EmailOutbox, InventoryAdjustment, Notification, Order, OrderHistoryToken, OrderItem, Product, ProductVariant, Review, Store, StorefrontEvent
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
@@ -1001,6 +1004,20 @@ def test_ipv6_clients_share_an_order_bucket_per_64(client, monkeypatch):
                          ("::ffff:198.51.100.1", 201), ("::ffff:198.51.100.2", 201), ("198.51.100.1", 429)]:
         monkeypatch.setattr(api_main, "client_ip", lambda request, ip=ip: ip)
         assert client.post(path, json=order_payload(item["id"])).status_code == expected, ip
+
+
+def test_cart_and_history_ip_limits_bucket_ipv6_per_64(client, monkeypatch):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    seen = []
+    original = api_main.enforce_auth_limit
+    monkeypatch.setattr(api_main, "enforce_auth_limit", lambda db, scope, value: seen.append((scope, value)) or original(db, scope, value))
+    monkeypatch.setattr(api_main, "client_ip", lambda request: "2001:db8:1:2::7")
+    assert client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item)).status_code == 204
+    assert client.post(f"/stores/{shop['slug']}/order-history/request", json={"email": "buyer@example.com"}).status_code == 202
+    bucket = api_main.ip_bucket("2001:db8:1:2::7")
+    assert {scope for scope, value in seen if value == bucket} >= {"cart-ip", "cart-new-email-ip", "history-ip"}
     assert api_main.ip_bucket("not-an-ip") == "not-an-ip"
     assert api_main.ip_bucket("::ffff:1.2.3.4") == "1.2.3.4" != api_main.ip_bucket("::ffff:5.6.7.8")
     assert api_main.ip_bucket("fe80::1%eth0") == "fe80::/64"
@@ -1351,6 +1368,43 @@ def test_stale_unconfirmed_orders_auto_cancel_and_restock(client):
     assert listed_order(client, owner, slug, stale)["status"] == "cancelled"
     assert listed_order(client, owner, slug, confirmed)["status"] == "confirmed"
     assert stock(client, slug) == 4
+
+
+def test_auto_cancel_skips_unconfirmed_orders_with_a_recorded_payment(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    slug = shop["slug"]
+    set_commerce(client, owner, slug, unconfirmed_cancel_hours=2)
+    item = product(client, owner, slug, inventory=5)
+    paid = cod_order(client, slug, item["id"])["order_number"]
+    unpaid = cod_order(client, slug, item["id"], n=2)["order_number"]
+    assert client.patch(f"/stores/{slug}/orders/{paid}?payment_status=paid", headers=owner).status_code == 200
+    with client.test_session_factory() as db:
+        assert api_main.cancel_stale_unconfirmed_orders(db, now=api_main.utcnow() + timedelta(hours=3)) == 1
+    assert listed_order(client, owner, slug, paid)["status"] == "unconfirmed"
+    assert listed_order(client, owner, slug, unpaid)["status"] == "cancelled"
+
+
+def test_worker_imports_main_in_production_without_web_secrets():
+    env = {**os.environ, "ENVIRONMENT": "production", "DATABASE_URL": "sqlite://"}
+    env.pop("MEDIA_SIGNING_KEY", None)
+    env.pop("ALLOWED_ORIGINS", None)
+    code = "import email_worker, main; assert callable(main.cancel_stale_unconfirmed_orders)"
+    result = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(os.path.dirname(__file__)), env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_server_startup_still_rejects_weak_production_config(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.delenv("MEDIA_SIGNING_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="MEDIA_SIGNING_KEY"):
+        with TestClient(api_main.app):
+            pass
+    monkeypatch.setenv("MEDIA_SIGNING_KEY", "k" * 32)
+    monkeypatch.setattr(api_main, "origins", ["http://localhost:8788"])
+    with pytest.raises(RuntimeError, match="ALLOWED_ORIGINS"):
+        with TestClient(api_main.app):
+            pass
 
 
 def test_auto_cancel_off_by_default_and_ignores_legacy_pending(client):
