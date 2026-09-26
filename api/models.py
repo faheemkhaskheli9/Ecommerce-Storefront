@@ -43,6 +43,7 @@ class Store(Base):
     domain_verification_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     low_stock_threshold: Mapped[int] = mapped_column(Integer, default=0)
     retention_days: Mapped[int] = mapped_column(Integer, default=0)
+    analytics_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     unconfirmed_cancel_hours: Mapped[int] = mapped_column(Integer, default=0)
     advance_payment_instructions: Mapped[str] = mapped_column(String(1000), default="")
     advance_mode: Mapped[str] = mapped_column(String(10), default="off")
@@ -368,7 +369,10 @@ class CartUnsubscribeToken(Base):
 
 
 class StorefrontEvent(Base):
+    """One anonymous storefront step. `session_id` is a per-tab UUID the browser mints, never a shopper identity,
+    and nothing from the checkout form or a message is stored here. Deleted by the store's retention policy."""
     __tablename__ = "storefront_events"
+    __table_args__ = (Index("ix_storefront_events_store_type_created", "store_id", "event_type", "created_at"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
     session_id: Mapped[str] = mapped_column(String(80), index=True)

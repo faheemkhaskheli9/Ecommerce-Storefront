@@ -35,7 +35,7 @@ function eventSessionId() {
   return value;
 }
 function recordEvent(event_type, product_id = null) {
-  if (!slug) return;
+  if (!slug || store?.analytics_enabled === false) return;
   request(`/stores/${encodeURIComponent(slug)}/events`, {method:'POST', body:JSON.stringify({session_id:eventSessionId(), event_type, product_id})}).catch(() => {});
 }
 async function callIceServers() {
@@ -154,6 +154,7 @@ function syncUrl() {
 async function loadCatalog(more = false) {
   if (more && !catalogNext) return;
   const params = catalogParams();
+  if (!more && params.get('q')) recordEvent('search');  // the term itself is never sent, only that a search happened
   if (!more) { catalogNext = null; savedItems = null; $('#shop-more').hidden = true; syncUrl(); }
   const gen = more ? catalogGen : ++catalogGen;
   params.set('limit', '24');
@@ -251,6 +252,7 @@ async function loadStore() {
       ...(focused.rating?.count ? {aggregateRating:{'@type':'AggregateRating', ratingValue:focused.rating.average, reviewCount:focused.rating.count}} : {}),
       offers:{'@type':'Offer', price:Number(price).toFixed(2), priceCurrency:store.currency, availability:`https://schema.org/${inStock ? 'InStock' : 'OutOfStock'}`, url:location.href}});
     document.head.append(ld);
+    recordEvent('product_view', focused.id);
   }
   cart = saved.filter(line => known.has(line.product_id));
   // Restore consent so unticking after a reload still withdraws the saved bag.

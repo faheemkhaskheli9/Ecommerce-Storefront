@@ -50,6 +50,7 @@ class CommerceSettingsUpdate(BaseModel):
     seo_description: str = Field(default="", max_length=160)
     low_stock_threshold: int | None = Field(default=None, ge=0, le=1000000)
     retention_days: int | None = Field(default=None, ge=0, le=3650)
+    analytics_enabled: bool | None = Field(default=None)
     unconfirmed_cancel_hours: int | None = Field(default=None, ge=0, le=720)
     advance_payment_instructions: str | None = Field(default=None, max_length=1000)
     advance_mode: str | None = Field(default=None, pattern=r"^(off|fixed|percent)$")
@@ -285,7 +286,7 @@ class StoreMemberCreate(BaseModel):
 
 class StorefrontEventCreate(BaseModel):
     session_id: str = Field(min_length=8, max_length=80, pattern=r"^[A-Za-z0-9_.:-]+$")
-    event_type: str = Field(pattern=r"^(store_view|product_view|cart_add|checkout_start|checkout_complete)$")
+    event_type: str = Field(pattern=r"^(store_view|product_view|search|cart_add|checkout_start|checkout_complete)$")
     product_id: int | None = Field(default=None, gt=0)
 
 

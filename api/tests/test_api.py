@@ -280,10 +280,77 @@ def test_analytics_funnel_is_tenant_scoped_and_counts_orders_not_events(client):
     payload = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "555-0100", "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
     assert client.post(f"/stores/{shop['slug']}/orders", json=payload).status_code == 201
     funnel = client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()["funnel"]
-    assert funnel == {"store_views": 2, "product_views": 1, "cart_adds": 1, "checkout_starts": 1, "checkout_completes": 1,
-                      "checkout_completion_rate": 1.0, "store_conversion_rate": 0.5, "recovered_orders": 0}
+    assert funnel == {"store_views": 2, "product_views": 1, "searches": 0, "cart_adds": 1, "checkout_starts": 1, "checkout_completes": 1,
+                      "cart_conversion_rate": 1.0, "checkout_completion_rate": 1.0, "store_conversion_rate": 0.5, "recovered_orders": 0}
     future = client.get(f"/stores/{shop['slug']}/analytics", headers=owner, params={"start_date": "2099-01-01", "end_date": "2099-01-02"}).json()["funnel"]
     assert future["store_views"] == 0 and future["checkout_completes"] == 0
+
+
+def test_top_viewed_products_and_searches_are_tenant_scoped(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    other_owner = merchant(client, "other@example.com")
+    other_shop = store(client, other_owner, "Other Shop", "other-shop")
+    quiet = product(client, owner, shop["slug"], name="Quiet Item")
+    popular = product(client, owner, shop["slug"], name="Popular Item")
+    theirs = product(client, other_owner, other_shop["slug"], name="Their Item")
+
+    def event(slug, event_type, session="session-0001", **extra):
+        assert client.post(f"/stores/{slug}/events", json={"session_id": session, "event_type": event_type, **extra}).status_code == 204
+
+    for _ in range(3):
+        event(shop["slug"], "product_view", product_id=popular["id"])
+    event(shop["slug"], "product_view", product_id=quiet["id"])
+    event(shop["slug"], "search")
+    event(shop["slug"], "search", session="session-0002")
+    for _ in range(9):
+        event(other_shop["slug"], "product_view", product_id=theirs["id"])
+    analytics = client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()
+    assert analytics["top_viewed_products"] == [{"name": "Popular Item", "views": 3}, {"name": "Quiet Item", "views": 1}]
+    assert analytics["funnel"]["searches"] == 2 and analytics["funnel"]["product_views"] == 4
+    assert analytics["analytics_enabled"] is True
+    # A product from another shop is rejected at ingestion, so it can never reach this list.
+    assert client.post(f"/stores/{shop['slug']}/events",
+                       json={"session_id": "session-0003", "event_type": "product_view", "product_id": theirs["id"]}).status_code == 422
+    dated = client.get(f"/stores/{shop['slug']}/analytics", headers=owner,
+                       params={"start_date": "2099-01-01", "end_date": "2099-01-02"}).json()
+    assert dated["top_viewed_products"] == []
+
+
+def test_a_store_can_turn_storefront_analytics_off(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    assert client.get(f"/stores/{shop['slug']}").json()["analytics_enabled"] is True
+    assert set_commerce(client, owner, shop["slug"], analytics_enabled=False)["analytics_enabled"] is False
+    assert client.get(f"/stores/{shop['slug']}").json()["analytics_enabled"] is False
+    with client.test_session_factory() as db:
+        attempts_before = db.scalar(select(func.count(AuthAttempt.id)))
+    assert client.post(f"/stores/{shop['slug']}/events", json={"session_id": "session-0001", "event_type": "store_view"}).status_code == 204
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count(StorefrontEvent.id))) == 0
+        assert db.scalar(select(func.count(AuthAttempt.id))) == attempts_before  # not even a rate-limit row for a dropped beacon
+    analytics = client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()
+    assert analytics["analytics_enabled"] is False and analytics["funnel"]["store_views"] == 0
+    assert set_commerce(client, owner, shop["slug"], analytics_enabled=True)["analytics_enabled"] is True
+    assert client.post(f"/stores/{shop['slug']}/events", json={"session_id": "session-0001", "event_type": "store_view"}).status_code == 204
+    assert client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()["funnel"]["store_views"] == 1
+
+
+def test_retention_deletes_storefront_events_older_than_the_cutoff(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    for session in ("session-old0", "session-new0"):
+        assert client.post(f"/stores/{shop['slug']}/events", json={"session_id": session, "event_type": "store_view"}).status_code == 204
+    with client.test_session_factory() as db:
+        event = db.scalar(select(StorefrontEvent).where(StorefrontEvent.session_id == "session-old0"))
+        event.created_at = datetime.now(timezone.utc) - timedelta(days=30, minutes=1)
+        db.commit()
+    assert client.post(f"/stores/{shop['slug']}/retention/apply", headers=owner).json()["deleted_events"] == 0  # retention off by default
+    set_commerce(client, owner, shop["slug"], retention_days=30)
+    result = client.post(f"/stores/{shop['slug']}/retention/apply", headers=owner).json()
+    assert result["deleted_events"] == 1
+    with client.test_session_factory() as db:
+        assert db.scalars(select(StorefrontEvent.session_id)).all() == ["session-new0"]
 
 
 def test_customer_order_lookup_is_rate_limited(client):
