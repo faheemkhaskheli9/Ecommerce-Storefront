@@ -6,6 +6,8 @@ let token = sessionStorage.getItem(TOKEN_KEY) || '';
 let stores = [];
 let tenant = null;
 let products = [];
+let productsNext = null, productsTotal = 0, orders = [], ordersNext = null;
+let productsGen = 0, ordersGen = 0; // bumped by every fresh load so late "Load more" pages are dropped
 let pendingImage = null;
 let pendingImagePreview = '';
 let imageRemoved = false;
@@ -28,6 +30,10 @@ let recordingConsentPending = false;
 let callSignalTimer = null;
 const handledCalls = new Set();
 const money = value => new Intl.NumberFormat(undefined, { style: 'currency', currency: tenant?.currency || 'USD', maximumFractionDigits: 2 }).format(Number(value || 0));
+async function callIceServers() {
+  try { return (await api('/config/calls')).ice_servers || [{urls:'stun:stun.l.google.com:19302'}]; }
+  catch { return [{urls:'stun:stun.l.google.com:19302'}]; }
+}
 
 function notify(message) {
   const toast = $('#toast'); toast.textContent = message; toast.classList.add('show');
@@ -59,13 +65,14 @@ function render() {
   $('#store-handle').textContent = tenant.slug;
   $('#banner-store-url').textContent = publicUrl.toString();
   $('.store-avatar').textContent = tenant.name.slice(0, 1).toUpperCase(); $('#preview-store-name').textContent = tenant.name;
-  $('#product-count').textContent = products.length; $('#catalog-count').textContent = `${products.length} ${products.length === 1 ? 'product' : 'products'}`;
+  $('#product-count').textContent = productsTotal; $('#catalog-count').textContent = `${productsTotal} ${productsTotal === 1 ? 'product' : 'products'}`;
   renderProducts($('#overview-products'), products.slice(0, 4));
   renderProducts($('#catalog-products'), products, $('#product-search').value, true);
-  $('#sales-value').textContent = '—';
+  $('#products-more').hidden = !productsNext;
+  $('#sales-value').textContent = '—'; $('#orders-value').textContent = '—';
   $('#product-currency').textContent = tenant.currency || 'USD';
   const settings = $('#settings-form');
-  if (settings) for (const [key, value] of Object.entries({name:tenant.name, slug:tenant.slug, description:tenant.description, currency:tenant.currency || 'USD', shipping_fee:tenant.shipping_fee || 0, tax_rate:tenant.tax_rate || 0, discount_code:tenant.discount_code || '', discount_percent:tenant.discount_percent || 0, seo_title:tenant.seo_title || '', seo_description:tenant.seo_description || ''})) settings.elements[key].value = value;
+  if (settings) for (const [key, value] of Object.entries({name:tenant.name, slug:tenant.slug, description:tenant.description, currency:tenant.currency || 'USD', shipping_fee:tenant.shipping_fee || 0, tax_rate:tenant.tax_rate || 0, discount_code:tenant.discount_code || '', discount_percent:tenant.discount_percent || 0, seo_title:tenant.seo_title || '', seo_description:tenant.seo_description || '', low_stock_threshold:tenant.low_stock_threshold || 0, retention_days:tenant.retention_days || 0})) if (settings.elements[key]) settings.elements[key].value = value;
   loadNotifications().catch(() => {});
   loadAnalytics().catch(() => {});
   $('#design-store-name').textContent = tenant.name;
@@ -98,18 +105,53 @@ async function reloadStores() {
   await loadProducts(); render();
   $('#settings-form').elements.custom_domain.value = tenant.custom_domain || '';
 }
-async function loadProducts() {
-  products = await api(`/stores/${encodeURIComponent(tenant.slug)}/products`);
+async function loadProducts(more = false) {
+  if (!tenant || (more && !productsNext)) return;
+  if (!more) { productsGen++; productsNext = null; $('#products-more').hidden = true; resetOrders(); }
+  const slug = tenant.slug, gen = productsGen;
+  const page = await api(`/stores/${encodeURIComponent(slug)}/products${more ? `?before_id=${productsNext}` : ''}`);
+  if (tenant?.slug !== slug || gen !== productsGen) return; // store switched or list reloaded mid-request
+  products = more ? products.concat(page.items) : page.items; productsNext = page.next_before_id; productsTotal = page.total;
+}
+function resetOrders() {
+  ordersGen++; orders = []; ordersNext = null; $('#orders-more').hidden = true; $('#orders-list').innerHTML = '';
+  if (tenant && $('#orders-view').classList.contains('active')) loadOrders().catch(error => showOrdersError(error.message));
+}
+async function loadMore(button, load) {
+  if (button.disabled) return;
+  button.disabled = true;
+  try { await load(); } catch (error) { notify(error.message); } finally { button.disabled = false; }
+}
+// Confirming needs the session of the account the link was sent to, so a ?verify_email= link waits in the URL until sign-in.
+async function confirmEmailLink() {
+  const verifyToken = new URLSearchParams(location.search).get('verify_email');
+  if (!verifyToken || !token) return false;
+  try {
+    await api('/auth/email-verification/confirm', {method:'POST', body:JSON.stringify({token:verifyToken})});
+    history.replaceState({}, '', location.pathname);
+    notify('Email verified.');
+    return true;
+  } catch (error) {
+    if (token) history.replaceState({}, '', location.pathname);
+    notify(error.message);
+    return false;
+  }
 }
 async function afterAuth(session) {
   token = session.token; sessionStorage.setItem(TOKEN_KEY, token);
   $('#owner-email').textContent = session.user.email;
   $('#auth-dialog').close();
+  const verified = await confirmEmailLink() || session.user.email_verified;
   await reloadStores();
+  if (!verified) {
+    api('/auth/email-verification/request', {method:'POST'}).catch(() => {});
+    notify('Check your email to verify this merchant account.');
+  }
   if (tenant) notify('You are signed in.');
 }
 async function logout(message = true) {
-  const oldToken = token; token = ''; sessionStorage.removeItem(TOKEN_KEY); sessionStorage.removeItem('marketday:active-store'); tenant = null; products = [];
+  const oldToken = token; token = ''; sessionStorage.removeItem(TOKEN_KEY); sessionStorage.removeItem('marketday:active-store'); tenant = null; products = []; productsNext = null; productsTotal = 0; orders = []; ordersNext = null; productsGen++; ordersGen++;
+  $('#products-more').hidden = true; $('#orders-more').hidden = true; $('#orders-list').innerHTML = ''; $('#catalog-products').innerHTML = ''; $('#overview-products').innerHTML = '';
   if (oldToken) fetch(`${API}/auth/logout`, { method: 'POST', headers: { Authorization: `Bearer ${oldToken}` } }).catch(() => {});
   if (message) notify('You have signed out.');
   if ($('#auth-dialog') && !$('#auth-dialog').open) $('#auth-dialog').showModal();
@@ -218,7 +260,7 @@ async function joinCall() {
     if (videoCall) $('#local-video').classList.add('show');
     $('#call-placeholder').style.display = 'none'; $('#call-status').textContent = 'Connecting to customer…';
     if (!activeConversationId || !callId) throw new Error('Select a customer conversation before calling.');
-    callPeer = new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+    callPeer = new RTCPeerConnection({iceServers: await callIceServers()});
     mediaStream.getTracks().forEach(track => callPeer.addTrack(track, mediaStream));
     callPeer.ontrack = event => { const remote = $('#remote-video'); remote.srcObject = event.streams[0]; remote.hidden = false; remote.classList.add('show'); $('#call-status').textContent = 'Connected'; };
     callPeer.onicecandidate = event => { if (event.candidate) sendCallSignal({type:'ice', candidate:event.candidate.toJSON()}).catch(() => {}); };
@@ -284,9 +326,14 @@ async function loadAnalytics() {
   const top = data.top_products.length ? data.top_products.map(row => `<div class="notification-item"><b>${safe(row.name)}</b><span>${row.units_sold} sold · ${money(row.sales)}</span></div>`).join('') : '<p class="field-hint">No best-selling products in this date range.</p>';
   $('#analytics-breakdown').innerHTML = `<div class="form-row"><div><h3>Daily completed sales</h3>${daily}</div><div><h3>Top products</h3>${top}</div></div>`;
 }
-async function loadOrders() {
-  const orders = await api(`/stores/${encodeURIComponent(tenant.slug)}/orders`);
-  $('#order-count').textContent = orders.length; $('#orders-value').textContent = orders.length;
+async function loadOrders(more = false) {
+  if (!tenant || (more && !ordersNext)) return;
+  if (!more) ordersGen++;
+  const slug = tenant.slug, gen = ordersGen;
+  const page = await api(`/stores/${encodeURIComponent(slug)}/orders${more ? `?before_id=${ordersNext}` : ''}`);
+  if (tenant?.slug !== slug || gen !== ordersGen) return; // store switched or list reloaded mid-request
+  orders = more ? orders.concat(page.items) : page.items; ordersNext = page.next_before_id;
+  $('#order-count').textContent = page.total; $('#orders-more').hidden = !ordersNext;
   $('#orders-list').innerHTML = orders.length ? orders.map(order => `<article class="order-row"><div><b>#${safe(order.order_number)} · ${safe(order.buyer_name)}</b><small>${safe(order.buyer_email)} · ${new Date(order.created_at).toLocaleString()}</small><small>${order.items.map(i => `${safe(i.name)} × ${i.quantity}`).join(', ')}</small></div><strong>${money(order.total)}</strong><select data-order-number="${safe(order.order_number)}"><option value="pending" ${order.status === 'pending' ? 'selected' : ''}>Pending</option>${['confirmed','packed','shipped','completed','cancelled'].map(s => `<option value="${s}" ${order.status === s ? 'selected' : ''}>${s[0].toUpperCase()+s.slice(1)}</option>`).join('')}</select></article>`).join('') : '<div class="empty-products"><b>No orders yet.</b>Orders customers place in your storefront appear here.</div>';
 }
 async function loadConversations() {
@@ -394,7 +441,7 @@ $('#store-form [name="slug"]').addEventListener('input', event => { event.target
 $('#settings-form').addEventListener('submit', async event => {
   event.preventDefault(); const form = new FormData(event.currentTarget); const error = $('#settings-error'); error.textContent = '';
   try {
-    tenant = await api(`/stores/${encodeURIComponent(tenant.slug)}/settings`, {method:'PATCH', body:JSON.stringify({name:form.get('name'), slug:form.get('slug'), description:form.get('description'), currency:form.get('currency'), shipping_fee:Number(form.get('shipping_fee')), tax_rate:Number(form.get('tax_rate')), discount_code:form.get('discount_code').trim() || null, discount_percent:Number(form.get('discount_percent')), seo_title:form.get('seo_title'), seo_description:form.get('seo_description')})});
+    tenant = await api(`/stores/${encodeURIComponent(tenant.slug)}/settings`, {method:'PATCH', body:JSON.stringify({name:form.get('name'), slug:form.get('slug'), description:form.get('description'), currency:form.get('currency'), shipping_fee:Number(form.get('shipping_fee')), tax_rate:Number(form.get('tax_rate')), discount_code:form.get('discount_code').trim() || null, discount_percent:Number(form.get('discount_percent')), seo_title:form.get('seo_title'), seo_description:form.get('seo_description'), low_stock_threshold:Number(form.get('low_stock_threshold') || 0), retention_days:Number(form.get('retention_days') || 0)})});
     stores = stores.map(s => s.id === tenant.id ? tenant : s); sessionStorage.setItem('marketday:active-store', tenant.slug); render(); notify('Store settings saved.');
   } catch (err) { error.textContent = err.message; }
 });
@@ -420,20 +467,23 @@ $('#product-form').addEventListener('submit', async event => {
     });
     const body = { name: form.get('name'), price: Number(form.get('price')), category: form.get('category'), description: form.get('description'), inventory: Number(form.get('inventory') || 0), image_key, published: true, variants };
     const product = await api(`/stores/${encodeURIComponent(tenant.slug)}/products${editingProductId ? `/${editingProductId}` : ''}`, { method: editingProductId ? 'PUT' : 'POST', body: JSON.stringify(body) });
-    if (editingProductId) products = products.map(item => item.id === product.id ? product : item); else products.unshift(product);
+    if (editingProductId) products = products.map(item => item.id === product.id ? product : item); else { products.unshift(product); productsTotal++; }
     render(); $('#product-dialog').close(); notify(editingProductId ? 'Product updated.' : 'Product saved and published.'); editingProductId = null;
   }
   catch (error) { notify(error.message); }
 });
-$('#catalog-products').addEventListener('click', async event => { const edit = event.target.closest('.edit-product'); if (edit) { const product = products.find(p => String(p.id) === edit.dataset.productId); if (product) openProduct(product); return; } const button = event.target.closest('.delete-product'); if (!button || !confirm('Remove this product from your store?')) return; try { await api(`/stores/${encodeURIComponent(tenant.slug)}/products/${button.dataset.productId}`, { method: 'DELETE' }); products = products.filter(p => String(p.id) !== button.dataset.productId); render(); notify('Product removed.'); } catch (error) { notify(error.message); } });
+$('#catalog-products').addEventListener('click', async event => { const edit = event.target.closest('.edit-product'); if (edit) { const product = products.find(p => String(p.id) === edit.dataset.productId); if (product) openProduct(product); return; } const button = event.target.closest('.delete-product'); if (!button || !confirm('Remove this product from your store?')) return; try { await api(`/stores/${encodeURIComponent(tenant.slug)}/products/${button.dataset.productId}`, { method: 'DELETE' }); products = products.filter(p => String(p.id) !== button.dataset.productId); productsTotal--; render(); notify('Product removed.'); } catch (error) { notify(error.message); } });
 $('#add-category').addEventListener('click', () => { const input = $('#new-category'); const value = input.value.trim(); if (!value) return; populateCategories(value); $('#product-category').value = value; input.value = ''; });
 $('#camera-open').addEventListener('click', startProductCamera);
 $('#camera-capture').addEventListener('click', () => captureProductPhoto().catch(error => notify(error.message)));
 $('#camera-cancel').addEventListener('click', () => { stopProductCamera(); $('#camera-dialog').close(); });
 $('#camera-close').addEventListener('click', () => { stopProductCamera(); $('#camera-dialog').close(); });
 $('#camera-dialog').addEventListener('cancel', stopProductCamera);
+// ponytail: search/category filter only covers loaded pages; add a server-side `q` param if merchants outgrow 50 products per page.
 $('#product-search').addEventListener('input', () => renderProducts($('#catalog-products'), products, $('#product-search').value, true));
+$('#products-more').addEventListener('click', event => loadMore(event.currentTarget, async () => { await loadProducts(true); renderProducts($('#catalog-products'), products, $('#product-search').value, true); $('#products-more').hidden = !productsNext; }));
 $('#refresh-orders').addEventListener('click', () => loadOrders().catch(error => showOrdersError(error.message)));
+$('#orders-more').addEventListener('click', event => loadMore(event.currentTarget, () => loadOrders(true)));
 $('#orders-list').addEventListener('change', async event => { const select = event.target.closest('[data-order-number]'); if (!select) return; try { await api(`/stores/${encodeURIComponent(tenant.slug)}/orders/${encodeURIComponent(select.dataset.orderNumber)}?status=${encodeURIComponent(select.value)}`, { method: 'PATCH' }); await loadNotifications(); notify('Order status updated.'); } catch (error) { notify(error.message); } });
 $('#visit-store').addEventListener('click', () => { if (!tenant) return; window.open(`store.html?slug=${encodeURIComponent(tenant.slug)}`, '_blank', 'noopener'); });
 $('#shop-products').addEventListener('click', () => $('#storefront-products').scrollIntoView({ behavior: 'smooth' }));
@@ -459,7 +509,7 @@ $('#products-import').addEventListener('change', async event => {
     const response = await fetch(`${API}/stores/${encodeURIComponent(tenant.slug)}/products/import.csv`, {method:'POST', headers:{Authorization:`Bearer ${token}`, 'Content-Type':'text/csv'}, body:file});
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.detail || 'CSV import failed.');
-    await loadProducts(); render(); notify(`${data.imported} products imported.`);
+    await loadProducts(); render(); notify(`${data.imported} products imported.${data.pending_images?.length ? ' Some images need upload follow-up.' : ''}`);
   } catch(error) { notify(error.message); }
 });
 
@@ -500,6 +550,7 @@ setInterval(async () => {
 
 (async function start() {
   setAuthMode('login');
+  if (!token && new URLSearchParams(location.search).has('verify_email')) notify('Sign in to finish verifying your email.');
   const host = location.hostname.toLowerCase();
   const localHost = host === 'localhost' || host === '127.0.0.1' || host.endsWith('.pages.dev');
   if (location.pathname === '/' && !localHost) {
@@ -509,6 +560,6 @@ setInterval(async () => {
     } catch {}
   }
   if (!token) { $('#auth-dialog').showModal(); return; }
-  try { const user = await api('/auth/me'); $('#owner-email').textContent = user.email; await reloadStores(); if (tenant) await loadOrders().catch(() => {}); }
+  try { const user = await api('/auth/me'); $('#owner-email').textContent = user.email; await confirmEmailLink(); await reloadStores(); if (tenant) await loadOrders().catch(() => {}); }
   catch (error) { if (!$('#auth-dialog').open) $('#auth-dialog').showModal(); if (!error.message.includes('Sign in')) $('#auth-error').textContent = error.message; }
 })();

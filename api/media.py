@@ -78,8 +78,8 @@ def local_content_type(key: str) -> str | None:
 
 
 def valid_key_for_store(key: str, store_id: int) -> bool:
-    return bool(re.fullmatch(rf"products/{store_id}/[0-9a-f]{{32}}\.(?:jpg|png|webp)", key))
+    return bool(re.fullmatch(rf"(?:products|messages)/{store_id}/[0-9a-f]{{32}}\.(?:jpg|png|webp)", key))
 
 
 def valid_media_key(key: str) -> bool:
-    return bool(re.fullmatch(r"products/[1-9][0-9]*/[0-9a-f]{32}\.(?:jpg|png|webp)", key))
+    return bool(re.fullmatch(r"(?:products|messages)/[1-9][0-9]*/[0-9a-f]{32}\.(?:jpg|png|webp)", key))

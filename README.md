@@ -88,18 +88,20 @@ See [R2 presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-ur
 - Product photos use R2 when configured, with local filesystem storage for development. Existing base64 product photos are removed by the migration and must be uploaded again.
 - Checkout currently supports cash on delivery only; online payment is not implemented. Tax and delivery are merchant-configured amounts; the platform does not determine legal tax obligations.
 - Transactional email depends on SMTP configuration and a running worker. Failed delivery attempts are retried up to eight times; messages are then marked failed for operator follow-up.
-- Email verification and team roles are not implemented. Accounts use the owner role only.
+- Team invites are matched by email, so a member role only takes effect once that account has verified its email. A verification link must be confirmed while signed in to the same account, and a completed password reset also counts as verification. Owners do not need to verify. Existing members who never verified lose access until they do.
 - Customer messaging is currently tied to a verified order. Customers need the order number, checkout email, and phone number to start a conversation. Messages are text only; photo attachments and group conversations are not supported.
 - Calls use browser WebRTC with STUN signaling and require both participants to remain online. A production TURN service is not configured, so users behind restrictive NAT/firewalls may fail to connect. Call recordings are opt-in, require an explicit request and confirmation from the other participant, and save only the local user's camera/microphone input to that device; recordings are not uploaded.
 - Custom domains require the merchant to point the domain to the Cloudflare Pages project after DNS TXT ownership verification. Cloudflare Pages routing and TLS must be configured for the domain. The domain is not provisioned automatically.
 - Analytics count completed orders as sales and are not payment-settlement or payout reports. CSV export is tenant-scoped; product imports support up to 500 products and do not import images or variants.
 - Configure production `ENVIRONMENT=production`, a strong generated `MEDIA_SIGNING_KEY`, and explicit HTTPS `ALLOWED_ORIGINS`. The API refuses production startup if those settings are missing or unsafe.
+- Sign-in, registration, password-reset and verification-email requests are rate limited (HTTP 429 with `Retry-After`). Failed sign-ins are limited per email and source IP, per IP, and with a looser per-email ceiling that a completed password reset clears. Only HMAC digests of emails and IPs are stored, for one day. On Render the client IP is read from `CF-Connecting-IP`, then the rightmost `X-Forwarded-For` entry; confirm after deploying that a spoofed `CF-Connecting-IP` request header is not honoured.
+- CI runs the API tests and a migration upgrade/downgrade round trip against PostgreSQL as well as SQLite. Set `TEST_DATABASE_URL` to run the tests against PostgreSQL locally.
 - Audit events and messages are retained until the store owner deletes the store; a configurable retention and export deletion workflow is future work.
 - Google AdSense is not enabled. Add it only to eligible platform-owned pages after account approval and privacy setup. Keep it off storefronts by default and away from checkout/account/payment flows.
 
 ## Merchant data tools
 
-Product imports use UTF-8 CSV with a header row containing `name`, `price`, and `inventory`; optional columns are `description`, `category`, and `published`. Files are limited to 1 MB and 500 rows. Invalid files are rejected before any product is created. Exports are available from the Products and Orders pages; order exports accept optional `start_date` and `end_date` query parameters in `YYYY-MM-DD` format. Spreadsheet formula prefixes are escaped in exported text fields.
+Product imports use UTF-8 CSV with a header row containing `name`, `price`, and `inventory`; optional columns are `description`, `category`, and `published`. Files are limited to 1 MB and 500 rows. Invalid files are rejected before any product is created. Exports are available from the Products and Orders pages; order exports accept optional `start_date` and `end_date` query parameters in `YYYY-MM-DD` format. Spreadsheet formula prefixes are escaped in exported text fields. Merchant product and order lists return 50 rows per page (`limit` up to 200, cursor `before_id`); CSV exports always contain every row.
 
 ## Customer messages and calls
 
