@@ -1,3 +1,5 @@
+import csv
+import io
 import media
 import json
 import main as api_main
@@ -1134,7 +1136,8 @@ def test_merchant_sets_courier_tracking_and_customer_sees_it(client):
     path = f"/stores/{shop['slug']}/orders/{number}"
     result = client.patch(path, headers=owner, params={"courier": " TCS ", "tracking_number": "TCS123456"})
     assert result.status_code == 200, result.text
-    assert result.json() == {"order_number": number, "status": "unconfirmed", "courier": "TCS", "tracking_number": "TCS123456"}
+    assert result.json() == {"order_number": number, "status": "unconfirmed", "payment_status": "pending",
+                             "courier": "TCS", "tracking_number": "TCS123456"}
     tracked = client.get(f"/stores/{shop['slug']}/orders/track", params={"order_number": number, "email": payload["buyer_email"], "phone": payload["buyer_phone"]}).json()
     assert (tracked["courier"], tracked["tracking_number"]) == ("TCS", "TCS123456")
     listed = client.get(f"/stores/{shop['slug']}/orders", headers=owner).json()["items"][0]
@@ -1199,8 +1202,7 @@ def test_status_param_is_now_optional_but_empty_is_rejected(client):
     number = buy(client, shop["slug"], item["id"], 1, 1)
     path = f"/stores/{shop['slug']}/orders/{number}"
     assert client.patch(f"{path}?status=", headers=owner).status_code == 422
-    result = client.patch(path, headers=owner)
-    assert result.status_code == 200 and result.json()["status"] == "unconfirmed"
+    assert client.patch(path, headers=owner).status_code == 422
     assert audit_actions(client, "order.tracking_updated") == [] and audit_actions(client, "order.status_changed") == []
     assert status_emails(client, number) == []
 
@@ -1520,3 +1522,346 @@ def test_sweep_unconfirmed_orders_imports_cleanly_and_cancels_via_test_db(client
     assert result == 1 and isinstance(result, int)
     assert listed_order(client, owner, slug, number)["status"] == "cancelled"
     assert stock(client, slug) == 5
+
+
+
+
+BANK_DETAILS = "Bank: Test Bank, IBAN PK00TEST0000000000000000\nRaast ID 03000000000"
+
+
+def set_advance(client, headers, slug, **advance):
+    settings = {"currency": "PKR", "shipping_fee": "0.00", "tax_rate": "0.00", "discount_code": None, "discount_percent": "0.00", "seo_title": "", "seo_description": "", **advance}
+    return client.patch(f"/stores/{slug}/settings", headers=headers, json=settings)
+
+
+NO_TRACKING = {"courier": None, "tracking_number": None}
+
+
+def checkout(client, slug, product_id, quantity=1, **extra):
+    result = client.post(f"/stores/{slug}/orders", json={"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street", "items": [{"product_id": product_id, "quantity": quantity}], **extra})
+    assert result.status_code == 201, result.text
+    return result.json()
+
+
+def test_advance_fixed_amount_is_capped_at_order_total(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], price="199.00")
+    assert set_advance(client, owner, shop["slug"], advance_mode="fixed", advance_value="500.00", advance_payment_instructions=BANK_DETAILS).status_code == 200
+    order = checkout(client, shop["slug"], item["id"])
+    assert order["total"] == 199 and order["advance_due"] == 199
+    assert order["advance_instructions"] == BANK_DETAILS and order["payment_method"] == "cash_on_delivery"
+    with client.test_session_factory() as db:
+        body = db.scalar(select(EmailOutbox.body).where(EmailOutbox.event_key.like("%:customer-confirmation")))
+    assert BANK_DETAILS in body and "PKR 199.00" in body and "balance of PKR 0.00" in body
+    assert "\\n" not in body and body.startswith("Hello Buyer Name,\n\n")
+
+
+def test_advance_percent_rounds_half_up_to_two_places(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], price="33.33")
+    set_advance(client, owner, shop["slug"], advance_mode="percent", advance_value="12.50", advance_payment_instructions=BANK_DETAILS)
+    order = checkout(client, shop["slug"], item["id"])
+    assert order["total"] == 33.33 and order["advance_due"] == 4.17  # 4.16625 rounds half up
+
+
+def test_advance_threshold_skips_orders_below_minimum(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], price="25.00", inventory=10)
+    set_advance(client, owner, shop["slug"], advance_mode="fixed", advance_value="50.00", advance_min_order_total="100.00", advance_payment_instructions=BANK_DETAILS)
+    small = checkout(client, shop["slug"], item["id"], 3)
+    assert small["advance_due"] == 0 and small["advance_instructions"] == ""
+    assert small["message"] == "Order received. The store will contact you to confirm before shipping. Payment is due on delivery."
+    at_minimum = checkout(client, shop["slug"], item["id"], 4)
+    assert at_minimum["total"] == 100 and at_minimum["advance_due"] == 50
+    assert "Advance due now: PKR 50.00" in at_minimum["message"]
+
+
+def test_advance_settings_reject_invalid_explicit_input(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    slug = shop["slug"]
+    assert set_advance(client, owner, slug, advance_mode="percent", advance_value="150.00", advance_payment_instructions=BANK_DETAILS).status_code == 422
+    assert set_advance(client, owner, slug, advance_mode="fixed", advance_value="100.00").status_code == 422
+    assert set_advance(client, owner, slug, advance_mode="fixed", advance_value="0.00", advance_payment_instructions=BANK_DETAILS).status_code == 422
+    assert set_advance(client, owner, slug, advance_mode="bank", advance_value="10.00", advance_payment_instructions=BANK_DETAILS).status_code == 422
+    assert set_advance(client, owner, slug, advance_mode="fixed", advance_value="10.00", advance_payment_instructions="x" * 1001).status_code == 422
+    assert set_advance(client, owner, slug, advance_value="-1.00").status_code == 422
+    assert client.get("/stores", headers=owner).json()[0]["advance_mode"] == "off"
+    script = "<script>alert(1)</script> IBAN PK00TEST"
+    saved = set_advance(client, owner, slug, advance_mode="fixed", advance_value="10.00", advance_payment_instructions=script)
+    assert saved.status_code == 200 and saved.json()["advance_payment_instructions"] == script
+
+
+def test_payment_status_moves_pending_to_partially_paid_to_paid(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    slug = shop["slug"]
+    item = product(client, owner, slug, price="100.00")
+    set_advance(client, owner, slug, advance_mode="fixed", advance_value="30.00", advance_payment_instructions=BANK_DETAILS)
+    number = checkout(client, slug, item["id"])["order_number"]
+    path = f"/stores/{slug}/orders/{number}"
+    listed = client.get(f"/stores/{slug}/orders", headers=owner).json()["items"][0]
+    assert listed["advance_due"] == 30 and listed["awaiting_advance"] is True
+    partial = client.patch(f"{path}?payment_status=partially_paid", headers=owner)
+    assert partial.status_code == 200, partial.text
+    assert partial.json() == {"order_number": number, "status": "unconfirmed", "payment_status": "partially_paid", **NO_TRACKING}
+    assert client.get(f"/stores/{slug}/orders", headers=owner).json()["items"][0]["awaiting_advance"] is False
+    assert client.patch(f"{path}?payment_status=paid", headers=owner).json()["payment_status"] == "paid"
+    assert client.patch(f"{path}?payment_status=refunded", headers=owner).status_code == 422
+    actions = [row["action"] for row in client.get(f"/stores/{slug}/audit-logs", headers=owner).json()]
+    assert "order.payment_updated:pending->partially_paid" in actions and "order.payment_updated:partially_paid->paid" in actions
+    assert "order.status_changed" not in actions
+    with client.test_session_factory() as db:
+        assert not db.scalars(select(Notification).where(Notification.kind == "order_status")).all()
+        assert not db.scalars(select(EmailOutbox).where(EmailOutbox.event_key.like(f"order:{number}:status:%"))).all()
+
+
+def test_partially_paid_rejected_when_no_advance_due(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    slug = shop["slug"]
+    item = product(client, owner, slug)
+    first = checkout(client, slug, item["id"])["order_number"]
+    assert client.patch(f"/stores/{slug}/orders/{first}?payment_status=partially_paid", headers=owner).status_code == 409
+    assert client.patch(f"/stores/{slug}/orders/{first}?payment_status=paid", headers=owner).status_code == 200
+    second = checkout(client, slug, item["id"])["order_number"]
+    cancelled = client.patch(f"/stores/{slug}/orders/{second}?status=cancelled", headers=owner)
+    assert cancelled.json()["payment_status"] == "cancelled"
+    assert client.patch(f"/stores/{slug}/orders/{second}?payment_status=paid", headers=owner).status_code == 409
+
+
+def test_other_tenant_cannot_mark_order_paid(client):
+    owner = merchant(client)
+    stranger = merchant(client, "other@example.com")
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number = checkout(client, shop["slug"], item["id"])["order_number"]
+    assert client.patch(f"/stores/{shop['slug']}/orders/{number}?payment_status=paid", headers=stranger).status_code == 404
+    assert client.get(f"/stores/{shop['slug']}/orders", headers=owner).json()["items"][0]["payment_status"] == "pending"
+
+
+def test_order_patch_requires_status_or_payment_status(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number = checkout(client, shop["slug"], item["id"])["order_number"]
+    assert client.patch(f"/stores/{shop['slug']}/orders/{number}", headers=owner).status_code == 422
+
+
+def test_settings_patch_without_advance_fields_keeps_advance_config(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    set_advance(client, owner, shop["slug"], advance_mode="percent", advance_value="20.00", advance_min_order_total="500.00", advance_payment_instructions=BANK_DETAILS)
+    result = set_threshold(client, owner, shop["slug"], 2).json()
+    assert result["low_stock_threshold"] == 2 and result["advance_mode"] == "percent" and result["advance_value"] == 20
+    assert result["advance_min_order_total"] == 500 and result["advance_payment_instructions"] == BANK_DETAILS
+
+
+def test_idempotent_checkout_replay_returns_same_advance_due(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], price="80.00")
+    set_advance(client, owner, shop["slug"], advance_mode="percent", advance_value="25.00", advance_payment_instructions=BANK_DETAILS)
+    first = checkout(client, shop["slug"], item["id"], idempotency_key="advance-replay-key-0001")
+    set_advance(client, owner, shop["slug"], advance_mode="fixed", advance_value="5.00")
+    replay = checkout(client, shop["slug"], item["id"], idempotency_key="advance-replay-key-0001")
+    assert first["advance_due"] == 20 and replay["advance_due"] == 20
+    assert replay["order_number"] == first["order_number"] and replay["advance_instructions"] == BANK_DETAILS
+
+
+def test_advance_percent_100_equals_full_total(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], price="50.00")
+    set_advance(client, owner, shop["slug"], advance_mode="percent", advance_value="100.00", advance_payment_instructions=BANK_DETAILS)
+    order = checkout(client, shop["slug"], item["id"])
+    assert order["total"] == 50 and order["advance_due"] == 50
+
+
+def test_advance_is_computed_on_total_after_shipping_tax_and_discount(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], price="100.00")
+    set_advance(client, owner, shop["slug"], advance_mode="percent", advance_value="50.00", advance_payment_instructions=BANK_DETAILS,
+                shipping_fee="5.00", tax_rate="10.00", discount_code="SAVE10", discount_percent="10.00")
+    order = checkout(client, shop["slug"], item["id"], discount_code="SAVE10")
+    # subtotal 100 - discount 10 = 90 taxable; +9 tax +5 shipping = 104 total; a naive advance off the 100 subtotal would give 50, not 52.
+    assert order["total"] == 104 and order["advance_due"] == 52
+
+
+def test_unverified_invited_member_cannot_change_payment_status(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    slug = shop["slug"]
+    item = product(client, owner, slug, price="100.00")
+    set_advance(client, owner, slug, advance_mode="fixed", advance_value="30.00", advance_payment_instructions=BANK_DETAILS)
+    number = checkout(client, slug, item["id"])["order_number"]
+    assert client.post(f"/stores/{slug}/team", headers=owner, json={"email": "staffer@example.com", "role": "manager"}).status_code == 201
+    staffer = merchant(client, "staffer@example.com")
+    blocked = client.patch(f"/stores/{slug}/orders/{number}?payment_status=partially_paid", headers=staffer)
+    assert blocked.status_code == 404
+    verify_email(client, staffer)
+    allowed = client.patch(f"/stores/{slug}/orders/{number}?payment_status=partially_paid", headers=staffer)
+    assert allowed.status_code == 200, allowed.text
+
+
+def test_combined_status_and_payment_status_completing_overrides_to_paid(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    slug = shop["slug"]
+    item = product(client, owner, slug, price="100.00")
+    set_advance(client, owner, slug, advance_mode="fixed", advance_value="30.00", advance_payment_instructions=BANK_DETAILS)
+    number = checkout(client, slug, item["id"])["order_number"]
+    path = f"/stores/{slug}/orders/{number}"
+    for status in ("confirmed", "packed", "shipped"):
+        assert client.patch(f"{path}?status={status}", headers=owner).status_code == 200
+    combined = client.patch(f"{path}?status=completed&payment_status=partially_paid", headers=owner)
+    assert combined.status_code == 200, combined.text
+    # Completing a cash-on-delivery order always settles the balance, even when the same request records the advance.
+    assert combined.json() == {"order_number": number, "status": "completed", "payment_status": "paid", **NO_TRACKING}
+    assert payment_audit(client) == ["order.payment_updated:pending->partially_paid", "order.payment_updated:partially_paid->paid"]
+
+
+def payment_audit(client):
+    with client.test_session_factory() as db:
+        return list(db.scalars(select(AuditLog.action).where(AuditLog.action.like("order.payment_updated:%")).order_by(AuditLog.id)))
+
+
+def test_owner_correction_on_completed_order_persists_and_is_audited(client):
+    owner, slug, path = advance_order(client)
+    for status in ("confirmed", "packed", "shipped", "completed"):
+        assert client.patch(f"{path}?status={status}", headers=owner).status_code == 200
+    assert payment_audit(client) == ["order.payment_updated:pending->paid"]
+    corrected = client.patch(f"{path}?payment_status=pending", headers=owner)
+    assert corrected.json()["payment_status"] == "pending"
+    assert client.get(f"/stores/{slug}/orders", headers=owner).json()["items"][0]["payment_status"] == "pending"
+    assert client.patch(f"{path}?payment_status=partially_paid", headers=owner).json()["payment_status"] == "partially_paid"
+    assert client.get(f"/stores/{slug}/orders", headers=owner).json()["items"][0]["payment_status"] == "partially_paid"
+    assert payment_audit(client) == ["order.payment_updated:pending->paid", "order.payment_updated:paid->pending", "order.payment_updated:pending->partially_paid"]
+
+
+def test_cancelling_unpaid_order_audits_payment_cancellation(client):
+    owner, slug, path = advance_order(client)
+    assert client.patch(f"{path}?status=cancelled", headers=owner).json()["payment_status"] == "cancelled"
+    assert payment_audit(client) == ["order.payment_updated:pending->cancelled"]
+
+
+def test_orders_csv_export_includes_advance_due(client):
+    owner, slug, path = advance_order(client)
+    header, row = list(csv.reader(io.StringIO(client.get(f"/stores/{slug}/exports/orders.csv", headers=owner).text.lstrip("﻿"))))[:2]
+    assert header[header.index("total") + 1] == "advance_due" and row[header.index("advance_due")] == "30.00"
+
+
+def test_combined_status_and_payment_patch_needs_manage_orders_too(client, monkeypatch):
+    owner, slug, path = advance_order(client)
+    payer = team_member(client, owner, slug, "support@example.com", "support")
+    # A payments-only role may record receipts but must not move fulfilment status in the same request.
+    monkeypatch.setitem(api_main.ROLE_PERMISSIONS, "support", {"record_payments"})
+    assert client.patch(f"{path}?status=confirmed&payment_status=partially_paid", headers=payer).status_code == 404
+    assert client.patch(f"{path}?payment_status=partially_paid", headers=payer).json() == {"order_number": path.rsplit("/", 1)[1], "status": "unconfirmed", "payment_status": "partially_paid", **NO_TRACKING}
+
+
+def test_completing_order_after_partial_payment_auto_settles_to_paid(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    slug = shop["slug"]
+    item = product(client, owner, slug, price="100.00")
+    set_advance(client, owner, slug, advance_mode="fixed", advance_value="30.00", advance_payment_instructions=BANK_DETAILS)
+    number = checkout(client, slug, item["id"])["order_number"]
+    path = f"/stores/{slug}/orders/{number}"
+    assert client.patch(f"{path}?payment_status=partially_paid", headers=owner).json()["payment_status"] == "partially_paid"
+    for status in ("confirmed", "packed", "shipped"):
+        client.patch(f"{path}?status={status}", headers=owner)
+    final = client.patch(f"{path}?status=completed", headers=owner)
+    assert final.json() == {"order_number": number, "status": "completed", "payment_status": "paid", **NO_TRACKING}
+
+
+def team_member(client, owner, slug, email, role):
+    assert client.post(f"/stores/{slug}/team", headers=owner, json={"email": email, "role": role}).status_code == 201
+    headers = merchant(client, email)
+    verify_email(client, headers)
+    return headers
+
+
+def advance_order(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug, price="100.00")
+    set_advance(client, owner, slug, advance_mode="fixed", advance_value="30.00", advance_payment_instructions=BANK_DETAILS)
+    return owner, slug, f"/stores/{slug}/orders/{checkout(client, slug, item['id'])['order_number']}"
+
+
+def test_only_owner_and_manager_can_record_payments(client):
+    owner, slug, path = advance_order(client)
+    support = team_member(client, owner, slug, "support@example.com", "support")
+    fulfillment = team_member(client, owner, slug, "packer@example.com", "fulfillment")
+    manager = team_member(client, owner, slug, "manager@example.com", "manager")
+    assert client.patch(f"{path}?payment_status=partially_paid", headers=support).status_code == 404
+    assert client.patch(f"{path}?payment_status=paid", headers=fulfillment).status_code == 404
+    assert client.patch(f"{path}?status=confirmed&payment_status=paid", headers=support).status_code == 404
+    assert client.patch(f"{path}?status=confirmed", headers=support).json() == {"order_number": path.rsplit("/", 1)[1], "status": "confirmed", "payment_status": "pending", **NO_TRACKING}
+    assert client.patch(f"{path}?payment_status=partially_paid", headers=manager).json()["payment_status"] == "partially_paid"
+
+
+def test_only_owner_can_correct_a_recorded_payment(client):
+    owner, slug, path = advance_order(client)
+    manager = team_member(client, owner, slug, "manager@example.com", "manager")
+    assert client.patch(f"{path}?payment_status=paid", headers=manager).status_code == 200
+    assert client.patch(f"{path}?payment_status=pending", headers=manager).status_code == 409
+    assert client.patch(f"{path}?payment_status=partially_paid", headers=manager).status_code == 409
+    assert client.patch(f"{path}?payment_status=partially_paid", headers=owner).json()["payment_status"] == "partially_paid"
+    assert client.patch(f"{path}?payment_status=pending", headers=manager).status_code == 409
+    assert client.patch(f"{path}?payment_status=pending", headers=owner).json()["payment_status"] == "pending"
+    actions = [row["action"] for row in client.get(f"/stores/{slug}/audit-logs", headers=owner).json()]
+    assert {"order.payment_updated:pending->paid", "order.payment_updated:paid->partially_paid", "order.payment_updated:partially_paid->pending"} <= set(actions)
+
+
+def test_owner_cannot_correct_to_partially_paid_without_advance(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug)
+    path = f"/stores/{slug}/orders/{checkout(client, slug, item['id'])['order_number']}"
+    assert client.patch(f"{path}?payment_status=paid", headers=owner).status_code == 200
+    assert client.patch(f"{path}?payment_status=partially_paid", headers=owner).status_code == 409
+    assert client.patch(f"{path}?payment_status=pending", headers=owner).status_code == 200
+
+
+def test_changing_payment_instructions_is_audited_and_emails_owner(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    set_advance(client, owner, slug, advance_mode="fixed", advance_value="30.00", advance_payment_instructions=BANK_DETAILS)
+    set_advance(client, owner, slug, advance_value="40.00", advance_payment_instructions=f"  {BANK_DETAILS} ")  # same after strip
+    set_advance(client, owner, slug, advance_value="50.00")
+    actions = [row["action"] for row in client.get(f"/stores/{slug}/audit-logs", headers=owner).json()]
+    assert actions.count("store.payment_instructions_changed") == 1 and actions.count("store.settings_updated") == 3
+    set_advance(client, owner, slug, advance_payment_instructions="Raast ID 03000000001")
+    with client.test_session_factory() as db:
+        alerts = db.scalars(select(EmailOutbox).where(EmailOutbox.event_key.like("store:%:payment-instructions:%"))).all()
+    assert len(alerts) == 2 and {a.recipient for a in alerts} == {"owner@example.com"}
+    assert "Your shop's payment instructions were changed by owner@example.com at " in alerts[0].body
+    assert " UTC. If this wasn't you, reset your password." in alerts[0].body
+
+
+def test_public_store_payload_hides_advance_settings(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    set_advance(client, owner, slug, advance_mode="fixed", advance_value="30.00", advance_payment_instructions=BANK_DETAILS)
+    public = client.get(f"/stores/{slug}").json()
+    assert not {"advance_mode", "advance_value", "advance_min_order_total", "advance_payment_instructions"} & public.keys()
+    assert BANK_DETAILS not in json.dumps(public)
+    assert client.get("/stores", headers=owner).json()[0]["advance_payment_instructions"] == BANK_DETAILS
+
+
+def test_receipt_replay_keeps_instructions_snapshot_after_change(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug, price="80.00")
+    set_advance(client, owner, slug, advance_mode="fixed", advance_value="20.00", advance_payment_instructions=BANK_DETAILS)
+    first = checkout(client, slug, item["id"], idempotency_key="snapshot-replay-key-0001")
+    set_advance(client, owner, slug, advance_payment_instructions="Raast ID 03000000001")
+    replay = checkout(client, slug, item["id"], idempotency_key="snapshot-replay-key-0001")
+    assert first["advance_instructions"] == replay["advance_instructions"] == BANK_DETAILS
+    assert checkout(client, slug, item["id"])["advance_instructions"] == "Raast ID 03000000001"

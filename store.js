@@ -156,7 +156,9 @@ $('#checkout-form').addEventListener('submit', async event => {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     lastOrder = {...payload, order_number:result.order_number};
     recordEvent('checkout_complete');
-    cart = []; sessionStorage.removeItem(orderKey()); saveCart(); $('#checkout-dialog').close(); $('#confirmation-message').textContent = `Order ${result.order_number} was placed for ${money(result.total)}. The store will contact you to confirm before shipping. Pay cash when your order is delivered.`; $('#confirmation-dialog').showModal();
+    cart = []; sessionStorage.removeItem(orderKey()); saveCart(); $('#checkout-dialog').close(); const advance = result.advance_due > 0;
+    $('#confirmation-message').textContent = advance ? `Order ${result.order_number} was placed for ${money(result.total)}. The store will contact you to confirm before shipping. Send an advance of ${money(result.advance_due)} using the details below; pay the rest on delivery.` : `Order ${result.order_number} was placed for ${money(result.total)}. The store will contact you to confirm before shipping. Pay cash when your order is delivered.`;
+    $('#confirmation-advance').textContent = advance ? (result.advance_instructions || 'The shop will contact you with payment details.') : ''; $('#confirmation-advance').hidden = !advance; $('#confirmation-dialog').showModal();
     request(`/stores/${encodeURIComponent(slug)}`).then(updated => { store = updated; products = store.products || []; renderProducts($('#shop-search').value); }).catch(() => {});
   } catch (error) { $('#checkout-error').textContent = error.message; } finally { button.disabled = false; }
 });

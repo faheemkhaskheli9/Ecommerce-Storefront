@@ -50,6 +50,10 @@ class CommerceSettingsUpdate(BaseModel):
     low_stock_threshold: int | None = Field(default=None, ge=0, le=1000000)
     retention_days: int | None = Field(default=None, ge=0, le=3650)
     unconfirmed_cancel_hours: int | None = Field(default=None, ge=0, le=720)
+    advance_payment_instructions: str | None = Field(default=None, max_length=1000)
+    advance_mode: str | None = Field(default=None, pattern=r"^(off|fixed|percent)$")
+    advance_value: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
+    advance_min_order_total: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
 
 
 class ProductVariantInput(BaseModel):
