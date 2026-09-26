@@ -578,6 +578,16 @@ def buy(client, slug, product_id, quantity, n, variant_id=None):
     return result.json()["order_number"]
 
 
+def verify(client, headers, email):
+    assert client.post("/auth/email-verification/request", headers=headers).status_code == 200
+    with client.test_session_factory() as db:
+        message = db.scalar(select(EmailOutbox).where(EmailOutbox.recipient == email, EmailOutbox.event_key.like("email-verification:%")))
+        assert message is not None
+        token = message.body.split("verify_email=", 1)[1].split()[0]
+    confirmed = client.post("/auth/email-verification/confirm", headers=headers, json={"token": token})
+    assert confirmed.status_code == 200, confirmed.text
+
+
 def low_stock_alerts(client):
     with client.test_session_factory() as db:
         notes = db.scalars(select(Notification).where(Notification.kind == "low_stock")).all()
@@ -707,3 +717,131 @@ def test_order_cancellation_restock_does_not_fire_low_stock_alert(client):
     assert cancelled.status_code == 200, cancelled.text
     assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 5
     assert len(low_stock_alerts(client)[0]) == 1
+
+
+def test_invite_before_signup_grants_nothing_until_email_verified(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    invited_email = "staff@example.com"
+    invited = client.post(f"/stores/{shop['slug']}/team", headers=owner, json={"email": invited_email, "role": "manager"})
+    assert invited.status_code == 201, invited.text
+    assert invited.json()["active"] is False
+    staff = merchant(client, invited_email)
+    assert client.get("/stores", headers=staff).json() == []
+    assert client.get(f"/stores/{shop['slug']}/products", headers=staff).status_code == 404
+    team = client.get(f"/stores/{shop['slug']}/team", headers=owner).json()
+    assert team[0]["active"] is False
+    verify(client, staff, invited_email)
+    stores = client.get("/stores", headers=staff).json()
+    assert len(stores) == 1 and stores[0]["slug"] == shop["slug"] and stores[0]["role"] == "manager"
+    assert client.get(f"/stores/{shop['slug']}/products", headers=staff).status_code == 200
+    team = client.get(f"/stores/{shop['slug']}/team", headers=owner).json()
+    assert team[0]["active"] is True
+
+
+def test_inviting_existing_unverified_account_grants_nothing_until_verified(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    staff_email = "staff2@example.com"
+    staff = merchant(client, staff_email)
+    added = client.post(f"/stores/{shop['slug']}/team", headers=owner, json={"email": staff_email, "role": "support"})
+    assert added.status_code == 201, added.text
+    assert added.json()["active"] is False
+    assert client.get(f"/stores/{shop['slug']}/orders", headers=staff).status_code == 404
+    verify(client, staff, staff_email)
+    assert client.get(f"/stores/{shop['slug']}/orders", headers=staff).status_code == 200
+    settings_update = client.patch(f"/stores/{shop['slug']}", headers=staff, json={"name": "New Name", "description": "x"})
+    assert settings_update.status_code == 404
+
+
+def test_unverified_member_cannot_read_store_conversations(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    buyer = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "555-0100",
+             "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    order = client.post(f"/stores/{shop['slug']}/orders", json=buyer).json()
+    started = client.post(f"/stores/{shop['slug']}/conversations", json={
+        "order_number": order["order_number"], "email": buyer["buyer_email"], "phone": buyer["buyer_phone"],
+        "message": "Can you share the delivery estimate?",
+    })
+    assert started.status_code == 201, started.text
+    conversation_id = started.json()["conversation_id"]
+    staff_email = "convo-staff@example.com"
+    staff = merchant(client, staff_email)
+    assert client.post(f"/stores/{shop['slug']}/team", headers=owner, json={"email": staff_email, "role": "manager"}).status_code == 201
+    path = f"/stores/{shop['slug']}/conversations/{conversation_id}/messages"
+    assert client.get(path, headers=staff).status_code == 404
+    verify(client, staff, staff_email)
+    assert client.get(path, headers=staff).status_code == 200
+
+
+def test_unverified_owner_keeps_full_access(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    stores = client.get("/stores", headers=owner).json()
+    assert len(stores) == 1 and stores[0]["slug"] == shop["slug"] and stores[0]["role"] == "owner"
+    assert client.get(f"/stores/{shop['slug']}/team", headers=owner).status_code == 200
+
+
+def test_email_verification_confirm_requires_sign_in(client):
+    headers = merchant(client)
+    assert client.post("/auth/email-verification/request", headers=headers).status_code == 200
+    with client.test_session_factory() as db:
+        message = db.scalar(select(EmailOutbox).where(EmailOutbox.recipient == "owner@example.com", EmailOutbox.event_key.like("email-verification:%")))
+        assert message is not None
+        token = message.body.split("verify_email=", 1)[1].split()[0]
+    assert client.post("/auth/email-verification/confirm", json={"token": token}).status_code == 401
+    assert client.get("/auth/me", headers=headers).json()["email_verified"] is False
+
+
+def test_verification_link_cannot_verify_a_different_account(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    invited_email = "staff@example.com"
+    attacker = merchant(client, invited_email)  # squats the invitee's address before the invite exists
+    assert client.post(f"/stores/{shop['slug']}/team", headers=owner, json={"email": invited_email, "role": "manager"}).status_code == 201
+    assert client.post("/auth/email-verification/request", headers=attacker).status_code == 200
+    with client.test_session_factory() as db:
+        message = db.scalar(select(EmailOutbox).where(EmailOutbox.recipient == invited_email, EmailOutbox.event_key.like("email-verification:%")))
+        assert message is not None
+        attacker_token = message.body.split("verify_email=", 1)[1].split()[0]
+    victim = merchant(client, "victim@example.com")
+    hijack = client.post("/auth/email-verification/confirm", headers=victim, json={"token": attacker_token})
+    assert hijack.status_code == 400
+    assert client.get("/auth/me", headers=attacker).json()["email_verified"] is False
+    assert client.get(f"/stores/{shop['slug']}/products", headers=attacker).status_code == 404
+    # the token was never consumed by the mismatched attempt, so the attacker's own account can still use it
+    own_confirm = client.post("/auth/email-verification/confirm", headers=attacker, json={"token": attacker_token})
+    assert own_confirm.status_code == 200, own_confirm.text
+
+
+def test_password_reset_marks_email_verified_and_activates_invite(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    invited_email = "squatter@example.com"
+    merchant(client, invited_email)  # unverified account already sits on the invited address
+    assert client.post(f"/stores/{shop['slug']}/team", headers=owner, json={"email": invited_email, "role": "manager"}).status_code == 201
+    assert client.post("/auth/password-reset/request", json={"email": invited_email}).status_code == 200
+    with client.test_session_factory() as db:
+        message = db.scalar(select(EmailOutbox).where(EmailOutbox.recipient == invited_email, EmailOutbox.event_key.like("password-reset:%")))
+        assert message is not None
+        token = message.body.split("token=", 1)[1].split()[0]
+    assert client.post("/auth/password-reset/confirm", json={"token": token, "new_password": "new-secure-password-77"}).status_code == 204
+    login = client.post("/auth/login", json={"email": invited_email, "password": "new-secure-password-77"})
+    assert login.status_code == 200
+    new_headers = {"Authorization": f"Bearer {login.json()['token']}"}
+    assert client.get("/auth/me", headers=new_headers).json()["email_verified"] is True
+    assert client.get(f"/stores/{shop['slug']}/products", headers=new_headers).status_code == 200
+
+
+def test_inviting_verified_account_is_active_immediately(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    staff_email = "verified-staff@example.com"
+    staff = merchant(client, staff_email)
+    verify(client, staff, staff_email)
+    invited = client.post(f"/stores/{shop['slug']}/team", headers=owner, json={"email": staff_email, "role": "manager"})
+    assert invited.status_code == 201, invited.text
+    assert invited.json()["active"] is True
+    assert client.get(f"/stores/{shop['slug']}/products", headers=staff).status_code == 200
