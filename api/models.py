@@ -104,6 +104,8 @@ class Order(Base):
     payment_status: Mapped[str] = mapped_column(String(24), default="pending")
     payment_provider: Mapped[str | None] = mapped_column(String(40), nullable=True)
     payment_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    courier: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    tracking_number: Mapped[str | None] = mapped_column(String(80), nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     store: Mapped[Store] = relationship(back_populates="orders")

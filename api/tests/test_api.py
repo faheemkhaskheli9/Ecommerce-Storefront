@@ -2,7 +2,7 @@ import media
 import json
 import main as api_main
 from datetime import datetime, timezone
-from models import AuthAttempt, EmailOutbox, Notification, Order, OrderItem, Product, StorefrontEvent
+from models import AuditLog, AuthAttempt, EmailOutbox, Notification, Order, OrderItem, Product, StorefrontEvent
 from sqlalchemy import func, select
 from conftest import merchant, product, store, verification_token, verify_email
 
@@ -1110,3 +1110,139 @@ def test_storefront_event_errors_do_not_consume_session_or_ip_budget(client, mon
     assert event_count(client) == 0
     assert client.post(f"/stores/{shop['slug']}/events", json={"session_id": "session-cccc", "event_type": "store_view"}).status_code == 204
     assert event_count(client) == 1
+
+
+
+
+def audit_actions(client, action):
+    with client.test_session_factory() as db:
+        return db.scalars(select(AuditLog.resource_id).where(AuditLog.action == action)).all()
+
+
+def status_emails(client, number):
+    with client.test_session_factory() as db:
+        return db.scalars(select(EmailOutbox).where(EmailOutbox.event_key.like(f"order:{number}:status:%"))).all()
+
+
+def test_merchant_sets_courier_tracking_and_customer_sees_it(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    payload = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+92 300 1234567",
+               "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    number = client.post(f"/stores/{shop['slug']}/orders", json=payload).json()["order_number"]
+    path = f"/stores/{shop['slug']}/orders/{number}"
+    result = client.patch(path, headers=owner, params={"courier": " TCS ", "tracking_number": "TCS123456"})
+    assert result.status_code == 200, result.text
+    assert result.json() == {"order_number": number, "status": "pending", "courier": "TCS", "tracking_number": "TCS123456"}
+    tracked = client.get(f"/stores/{shop['slug']}/orders/track", params={"order_number": number, "email": payload["buyer_email"], "phone": payload["buyer_phone"]}).json()
+    assert (tracked["courier"], tracked["tracking_number"]) == ("TCS", "TCS123456")
+    listed = client.get(f"/stores/{shop['slug']}/orders", headers=owner).json()["items"][0]
+    assert (listed["courier"], listed["tracking_number"]) == ("TCS", "TCS123456")
+    assert "TCS123456" in client.get(f"/stores/{shop['slug']}/exports/orders.csv", headers=owner).text
+    assert audit_actions(client, "order.tracking_updated") == [number]
+    assert status_emails(client, number) == []
+    client.patch(path, headers=owner, params={"tracking_number": "=HYPERLINK(1)"})
+    assert "'=HYPERLINK" in client.get(f"/stores/{shop['slug']}/exports/orders.csv", headers=owner).text
+
+
+def test_status_email_includes_tracking_when_present(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    tracked, plain = buy(client, shop["slug"], item["id"], 1, 1), buy(client, shop["slug"], item["id"], 1, 2)
+    client.patch(f"/stores/{shop['slug']}/orders/{tracked}", headers=owner, params={"courier": "TCS", "tracking_number": "TCS123456"})
+    for number in (tracked, plain):
+        assert client.patch(f"/stores/{shop['slug']}/orders/{number}?status=confirmed", headers=owner).status_code == 200
+    [email] = status_emails(client, tracked)
+    assert email.event_key == f"order:{tracked}:status:confirmed"
+    assert "\n\nCourier: TCS\nTracking number: TCS123456" in email.body
+    [other] = status_emails(client, plain)
+    assert "Tracking number" not in other.body and "Courier" not in other.body
+
+
+def test_tracking_field_lengths_are_validated(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number = buy(client, shop["slug"], item["id"], 1, 1)
+    path = f"/stores/{shop['slug']}/orders/{number}"
+    assert client.patch(path, headers=owner, params={"courier": "C" * 61}).status_code == 422
+    assert client.patch(path, headers=owner, params={"tracking_number": "T" * 81}).status_code == 422
+    listed = client.get(f"/stores/{shop['slug']}/orders", headers=owner).json()["items"][0]
+    assert (listed["courier"], listed["tracking_number"]) == (None, None)
+    assert audit_actions(client, "order.tracking_updated") == []
+    result = client.patch(path, headers=owner, params={"courier": "C" * 60, "tracking_number": "T" * 80})
+    assert result.status_code == 200 and result.json()["courier"] == "C" * 60 and result.json()["tracking_number"] == "T" * 80
+
+
+def test_status_only_update_keeps_tracking_and_blank_clears_it(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number = buy(client, shop["slug"], item["id"], 1, 1)
+    path = f"/stores/{shop['slug']}/orders/{number}"
+    client.patch(path, headers=owner, params={"courier": "TCS", "tracking_number": "TCS123456"})
+    kept = client.patch(f"{path}?status=confirmed", headers=owner).json()
+    assert (kept["status"], kept["courier"], kept["tracking_number"]) == ("confirmed", "TCS", "TCS123456")
+    cleared = client.patch(path, headers=owner, params={"tracking_number": "   "}).json()
+    assert (cleared["status"], cleared["courier"], cleared["tracking_number"]) == ("confirmed", "TCS", None)
+    assert len(audit_actions(client, "order.tracking_updated")) == 2
+    client.patch(path, headers=owner, params={"courier": "TCS"})
+    assert len(audit_actions(client, "order.tracking_updated")) == 2
+
+
+def test_status_param_is_now_optional_but_empty_is_rejected(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number = buy(client, shop["slug"], item["id"], 1, 1)
+    path = f"/stores/{shop['slug']}/orders/{number}"
+    assert client.patch(f"{path}?status=", headers=owner).status_code == 422
+    result = client.patch(path, headers=owner)
+    assert result.status_code == 200 and result.json()["status"] == "pending"
+    assert audit_actions(client, "order.tracking_updated") == [] and audit_actions(client, "order.status_changed") == []
+    assert status_emails(client, number) == []
+
+
+def test_tracking_update_is_scoped_to_the_owning_store(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number = buy(client, shop["slug"], item["id"], 1, 1)
+    other_owner = merchant(client, "other@example.com")
+    other_shop = store(client, other_owner, "Other Shop", "other-shop")
+    # Same order number, wrong store: owner_store's store_id filter must keep this a 404, not a cross-tenant write.
+    result = client.patch(f"/stores/{other_shop['slug']}/orders/{number}", headers=other_owner, params={"courier": "TCS", "tracking_number": "TCS999"})
+    assert result.status_code == 404
+    untouched = client.get(f"/stores/{shop['slug']}/orders", headers=owner).json()["items"][0]
+    assert (untouched["courier"], untouched["tracking_number"]) == (None, None)
+    assert audit_actions(client, "order.tracking_updated") == []
+
+
+def test_setting_tracking_on_a_cancelled_order_has_no_restock_or_email_side_effects(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=5)
+    number = buy(client, shop["slug"], item["id"], 2, 1)
+    path = f"/stores/{shop['slug']}/orders/{number}"
+    assert client.patch(f"{path}?status=cancelled", headers=owner).status_code == 200
+    restocked = client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"]
+    result = client.patch(path, headers=owner, params={"courier": "TCS", "tracking_number": "TCS123456"})
+    assert result.status_code == 200, result.text
+    assert (result.json()["status"], result.json()["courier"], result.json()["tracking_number"]) == ("cancelled", "TCS", "TCS123456")
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == restocked
+    assert audit_actions(client, "order.tracking_updated") == [number]
+    assert audit_actions(client, "order.status_changed") == [number]  # only from the earlier cancellation, not this tracking-only patch
+    assert len(status_emails(client, number)) == 1  # the cancellation email only; the tracking-only patch sends nothing further
+
+
+def test_csv_export_escapes_formula_prefixed_courier(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number = buy(client, shop["slug"], item["id"], 1, 1)
+    client.patch(f"/stores/{shop['slug']}/orders/{number}", headers=owner, params={"courier": "+92 300 excel-formula", "tracking_number": "@SUM(1,1)"})
+    exported = client.get(f"/stores/{shop['slug']}/exports/orders.csv", headers=owner).text
+    assert "'+92 300 excel-formula" in exported
+    assert "'@SUM(1,1)" in exported

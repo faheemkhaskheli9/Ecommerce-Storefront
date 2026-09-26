@@ -12,7 +12,7 @@ import secrets
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy import func, select, text
@@ -816,22 +816,26 @@ def merchant_orders(slug: str, limit: int = PAGE_LIMIT_DEFAULT, before_id: int |
     return {"items": [{"order_number": order.order_number, "buyer_name": order.buyer_name, "buyer_email": order.buyer_email,
              "address": order.delivery_address, "status": order.status, "total": float(order.total), "currency": order.currency,
              "payment_method": order.payment_method, "payment_status": order.payment_status,
+             "courier": order.courier, "tracking_number": order.tracking_number,
              "created_at": order.created_at.isoformat(),
              "items": [{"name": item.product_name, "quantity": item.quantity, "unit_price": float(item.unit_price)} for item in order.items]} for order in orders],
             "next_before_id": next_id, "total": int(total)}
 
 
 @app.patch("/stores/{slug}/orders/{order_number}")
-def update_order_status(slug: str, order_number: str, status: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def update_order_status(slug: str, order_number: str, status: str | None = None,
+                        courier: str | None = Query(None, max_length=60), tracking_number: str | None = Query(None, max_length=80),
+                        user: User = Depends(current_user), db: Session = Depends(get_db)):
     transitions = {"pending": {"confirmed", "cancelled"}, "confirmed": {"packed", "cancelled"},
                    "packed": {"shipped", "cancelled"}, "shipped": {"completed"},
                    "completed": set(), "cancelled": set()}
-    if status not in transitions:
+    if status is not None and status not in transitions:
         raise HTTPException(422, "Unsupported order status")
     store = owner_store(slug, user, db, "manage_orders")
     order = db.scalar(select(Order).where(Order.store_id == store.id, Order.order_number == order_number))
     if not order:
         raise HTTPException(404, "Order not found")
+    status = order.status if status is None else status
     if status != order.status and status not in transitions[order.status]:
         raise HTTPException(409, f"An order cannot move from {order.status} to {status}")
     if status == "cancelled" and order.status != "cancelled":
@@ -846,6 +850,14 @@ def update_order_status(slug: str, order_number: str, status: str, user: User = 
                 by_variant[item.variant_id].inventory += item.quantity
             elif item.variant_id is None and item.product_id in by_id:
                 by_id[item.product_id].inventory += item.quantity
+    # None = leave unchanged; blank after strip = clear.
+    tracking_before = (order.courier, order.tracking_number)
+    if courier is not None:
+        order.courier = courier.strip() or None
+    if tracking_number is not None:
+        order.tracking_number = tracking_number.strip() or None
+    if (order.courier, order.tracking_number) != tracking_before:
+        audit(db, store, user, "order.tracking_updated", "order", order.order_number)
     changed = status != order.status
     order.status = status
     if status == "completed" and order.payment_method == "cash_on_delivery":
@@ -855,12 +867,14 @@ def update_order_status(slug: str, order_number: str, status: str, user: User = 
     if changed:
         audit(db, store, user, "order.status_changed", "order", order.order_number)
         db.add(Notification(store_id=store.id, order_id=order.id, kind="order_status", title=f"Order #{order.order_number} updated", body=f"Order status changed to {status}.", is_read=False))
+        tracking = "".join(f"\n{label}: {value}" for label, value in (("Courier", order.courier), ("Tracking number", order.tracking_number)) if value)
         queue_email(db, f"order:{order.order_number}:status:{status}", order.buyer_email,
                     f"Order {order.order_number} update",
-                    f"Hello {order.buyer_name},\n\nYour order from {store.name} is now {status}. Sign in to contact the store if you have questions.",
+                    f"Hello {order.buyer_name},\n\nYour order from {store.name} is now {status}. Sign in to contact the store if you have questions."
+                    + (f"\n{tracking}" if tracking else ""),
                     store.id)
     db.commit()
-    return {"order_number": order.order_number, "status": order.status}
+    return {"order_number": order.order_number, "status": order.status, "courier": order.courier, "tracking_number": order.tracking_number}
 
 
 def client_ip(request: Request) -> str:
@@ -1217,6 +1231,8 @@ def track_customer_order(
         "created_at": order.created_at.isoformat(),
         "currency": order.currency,
         "total": float(order.total),
+        "courier": order.courier,
+        "tracking_number": order.tracking_number,
         "items": [
             {"name": item.product_name, "quantity": item.quantity}
             for item in order.items
@@ -1328,8 +1344,8 @@ def export_orders(slug: str, start_date: date | None = None, end_date: date | No
     if end_date:
         filters.append(Order.created_at < datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc))
     orders = db.scalars(select(Order).options(joinedload(Order.items)).where(*filters).order_by(Order.created_at.desc())).unique().all()
-    rows = [["order_number", "created_at", "status", "payment_method", "payment_status", "buyer_name", "buyer_email", "buyer_phone", "delivery_address", "currency", "subtotal", "shipping", "tax", "discount", "total", "items"]]
-    rows.extend([[o.order_number, o.created_at.isoformat(), o.status, o.payment_method, o.payment_status, o.buyer_name, o.buyer_email, o.buyer_phone,
+    rows = [["order_number", "created_at", "status", "payment_method", "payment_status", "courier", "tracking_number", "buyer_name", "buyer_email", "buyer_phone", "delivery_address", "currency", "subtotal", "shipping", "tax", "discount", "total", "items"]]
+    rows.extend([[o.order_number, o.created_at.isoformat(), o.status, o.payment_method, o.payment_status, o.courier or "", o.tracking_number or "", o.buyer_name, o.buyer_email, o.buyer_phone,
                   o.delivery_address, o.currency, o.subtotal, o.shipping, o.tax, o.discount, o.total,
                   "; ".join(f"{i.product_name} x{i.quantity}" for i in o.items)] for o in orders])
     audit(db, store, user, "data.exported", "orders_csv", len(orders))
