@@ -2,7 +2,7 @@ import media
 import json
 import main as api_main
 from datetime import datetime, timezone
-from models import AuthAttempt, EmailOutbox, Product
+from models import AuthAttempt, EmailOutbox, Notification, Product
 from sqlalchemy import func, select
 from conftest import merchant, product, store
 
@@ -564,3 +564,146 @@ def test_default_page_is_bounded_but_csv_export_is_complete(client):
     assert len(page["items"]) == 50 and page["total"] == 60 and page["next_before_id"] is not None
     exported = client.get(f"{path}/exports/products.csv", headers=owner).text
     assert len([line for line in exported.splitlines() if line.strip()]) == 61
+
+
+def set_threshold(client, headers, slug, threshold):
+    settings = {"currency": "USD", "shipping_fee": "0.00", "tax_rate": "0.00", "discount_code": None, "discount_percent": "0.00", "seo_title": "", "seo_description": "", "low_stock_threshold": threshold}
+    return client.patch(f"/stores/{slug}/settings", headers=headers, json=settings)
+
+
+def buy(client, slug, product_id, quantity, n, variant_id=None):
+    line = {"product_id": product_id, "quantity": quantity, "variant_id": variant_id}
+    result = client.post(f"/stores/{slug}/orders", json={"buyer_name": "Buyer Name", "buyer_email": f"buyer{n}@example.com", "delivery_address": "9 Main Street", "items": [line]})
+    assert result.status_code == 201, result.text
+    return result.json()["order_number"]
+
+
+def low_stock_alerts(client):
+    with client.test_session_factory() as db:
+        notes = db.scalars(select(Notification).where(Notification.kind == "low_stock")).all()
+        emails = db.scalars(select(EmailOutbox).where(EmailOutbox.event_key.like("low-stock:%"))).all()
+        return notes, emails
+
+
+def test_low_stock_alert_fires_once_when_checkout_crosses_threshold(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    assert set_threshold(client, owner, shop["slug"], 3).status_code == 200
+    item = product(client, owner, shop["slug"], inventory=5)
+    buy(client, shop["slug"], item["id"], 1, 1)
+    assert low_stock_alerts(client) == ([], [])
+    number = buy(client, shop["slug"], item["id"], 2, 2)
+    notes, emails = low_stock_alerts(client)
+    assert len(notes) == 1 and "Linen tote: 2 left" in notes[0].body
+    assert [(e.event_key, e.recipient) for e in emails] == [(f"low-stock:order:{number}", "owner@example.com")]
+    buy(client, shop["slug"], item["id"], 1, 3)
+    notes, emails = low_stock_alerts(client)
+    assert len(notes) == 1 and len(emails) == 1
+
+
+def test_low_stock_alert_for_variant_names_only_the_crossing_option(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    set_threshold(client, owner, shop["slug"], 2)
+    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
+        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
+        "variants": [{"name": "Small", "inventory": 3}, {"name": "Large", "inventory": 5}],
+    }).json()
+    small = next(v for v in created["variants"] if v["name"] == "Small")
+    buy(client, shop["slug"], created["id"], 2, 1, variant_id=small["id"])
+    notes, emails = low_stock_alerts(client)
+    assert len(notes) == 1 and len(emails) == 1
+    assert "Small" in notes[0].body and "Large" not in notes[0].body
+
+
+def test_manual_stock_edit_alerts_on_crossing_and_rearms_after_restock(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    set_threshold(client, owner, shop["slug"], 3)
+    item = product(client, owner, shop["slug"], inventory=4)
+    path = f"/stores/{shop['slug']}/products/{item['id']}"
+    body = {"name": "Linen tote", "price": "25.00", "inventory": 2, "category": "Accessories", "description": "", "published": True}
+    assert client.put(path, headers=owner, json=body).status_code == 200
+    assert len(low_stock_alerts(client)[0]) == 1
+    assert client.put(path, headers=owner, json={**body, "name": "Linen tote bag"}).status_code == 200
+    assert len(low_stock_alerts(client)[0]) == 1
+    client.put(path, headers=owner, json={**body, "inventory": 10})
+    assert len(low_stock_alerts(client)[0]) == 1
+    client.put(path, headers=owner, json={**body, "inventory": 1})
+    notes, emails = low_stock_alerts(client)
+    assert len(notes) == 2 and len({e.event_key for e in emails}) == 2
+
+
+def test_manual_variant_edit_alerts_only_for_existing_variant_that_crosses(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    set_threshold(client, owner, shop["slug"], 3)
+    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
+        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
+        "variants": [{"name": "Small", "inventory": 5}, {"name": "Large", "inventory": 5}],
+    }).json()
+    path = f"/stores/{shop['slug']}/products/{created['id']}"
+    body = {"name": "Cotton shirt", "price": "25.00", "inventory": 0, "category": "", "description": "", "published": True}
+    variants = [{"name": "Small", "inventory": 1}, {"name": "Large", "inventory": 5}, {"name": "Medium", "inventory": 1}]
+    assert client.put(path, headers=owner, json={**body, "variants": variants}).status_code == 200
+    notes, emails = low_stock_alerts(client)
+    assert len(notes) == 1 and len(emails) == 1
+    assert "Small: 1 left" in notes[0].body and "Large" not in notes[0].body and "Medium" not in notes[0].body
+
+
+def test_low_stock_threshold_defaults_off_and_is_owner_only(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    assert shop["low_stock_threshold"] == 0
+    item = product(client, owner, shop["slug"], inventory=1)
+    buy(client, shop["slug"], item["id"], 1, 1)
+    assert low_stock_alerts(client) == ([], [])
+    assert set_threshold(client, owner, shop["slug"], 5).json()["low_stock_threshold"] == 5
+    without_field = client.patch(f"/stores/{shop['slug']}/settings", headers=owner, json={"currency": "USD"})
+    assert without_field.status_code == 200 and without_field.json()["low_stock_threshold"] == 5
+    assert set_threshold(client, owner, shop["slug"], -1).status_code == 422
+    assert "low_stock_threshold" not in client.get(f"/stores/{shop['slug']}").json()
+
+
+def test_low_stock_alert_batches_two_crossing_lines_into_one_order_alert(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    set_threshold(client, owner, shop["slug"], 3)
+    first = product(client, owner, shop["slug"], name="Linen tote", inventory=5)
+    second = product(client, owner, shop["slug"], name="Wool scarf", inventory=4)
+    payload = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "delivery_address": "9 Main Street",
+               "items": [{"product_id": first["id"], "quantity": 3}, {"product_id": second["id"], "quantity": 3}]}
+    result = client.post(f"/stores/{shop['slug']}/orders", json=payload)
+    assert result.status_code == 201, result.text
+    notes, emails = low_stock_alerts(client)
+    assert len(notes) == 1 and len(emails) == 1
+    assert "Linen tote: 2 left" in notes[0].body and "Wool scarf: 1 left" in notes[0].body
+
+
+def test_low_stock_alert_not_duplicated_on_idempotent_checkout_retry(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    set_threshold(client, owner, shop["slug"], 3)
+    item = product(client, owner, shop["slug"], inventory=5)
+    payload = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "delivery_address": "9 Main Street",
+               "idempotency_key": "retry-key-0123456789", "items": [{"product_id": item["id"], "quantity": 3}]}
+    first = client.post(f"/stores/{shop['slug']}/orders", json=payload)
+    assert first.status_code == 201, first.text
+    retry = client.post(f"/stores/{shop['slug']}/orders", json=payload)
+    assert retry.status_code == 201 and retry.json()["order_number"] == first.json()["order_number"]
+    notes, emails = low_stock_alerts(client)
+    assert len(notes) == 1 and len(emails) == 1
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 2
+
+
+def test_order_cancellation_restock_does_not_fire_low_stock_alert(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    set_threshold(client, owner, shop["slug"], 3)
+    item = product(client, owner, shop["slug"], inventory=5)
+    number = buy(client, shop["slug"], item["id"], 3, 1)
+    assert len(low_stock_alerts(client)[0]) == 1
+    cancelled = client.patch(f"/stores/{shop['slug']}/orders/{number}?status=cancelled", headers=owner)
+    assert cancelled.status_code == 200, cancelled.text
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 5
+    assert len(low_stock_alerts(client)[0]) == 1

@@ -182,6 +182,17 @@ def queue_email_verification(db: Session, user: User) -> str:
     return raw_token
 
 
+def alert_low_stock(db: Session, store: Store, owner_email: str, items: list[tuple[str, int]], event_key: str) -> None:
+    if not items:
+        return
+    lines = "\n".join(f"- {label}: {left} left" for label, left in items)
+    title = f"Low stock: {items[0][0]}" + (f" and {len(items) - 1} more" if len(items) > 1 else "")
+    db.add(Notification(store_id=store.id, kind="low_stock", title=title[:160],
+                        body=f"Stock fell below your alert level of {store.low_stock_threshold}.\n{lines}"))
+    queue_email(db, event_key, owner_email, f"Low stock at {store.name}",
+                f"These items fell below your alert level of {store.low_stock_threshold}:\n{lines}\n\nSign in to Marketday to restock.", store.id)
+
+
 def validate_variant_options(variants) -> None:
     names = [variant.name.strip().casefold() for variant in variants]
     skus = [variant.sku.strip().casefold() for variant in variants if variant.sku and variant.sku.strip()]
@@ -387,6 +398,7 @@ def public_store(slug: str, db: Session = Depends(get_db)):
         raise HTTPException(404, "This store could not be found")
     result = store_payload(store, include_products=True)
     result.pop("discount_code", None)
+    result.pop("low_stock_threshold", None)
     for item in result["products"]:
         item.pop("image_key", None)
         item.pop("pending_image_url", None)
@@ -646,6 +658,8 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
         raise HTTPException(404, "Product not found")
     if data.image_key and (not media.valid_key_for_store(data.image_key, store.id) or not media.object_exists(data.image_key)):
         raise HTTPException(422, "Upload a valid product image for this store first")
+    before_product = product.inventory
+    before_variants = {variant.id: variant.inventory for variant in product.variants}
     for key, value in data.model_dump(exclude={"variants"}).items():
         setattr(product, key, value)
     if data.variants is not None:
@@ -659,6 +673,12 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
                     setattr(variant, field, value)
             else:
                 product.variants.append(ProductVariant(**variant_data.model_dump()))
+    threshold = store.low_stock_threshold or 0
+    low = [(f"{product.name} — {v.name}", v.inventory) for v in product.variants
+           if v.id in before_variants and before_variants[v.id] >= threshold > v.inventory]
+    if not product.variants and before_product >= threshold > product.inventory:
+        low.append((product.name, product.inventory))
+    alert_low_stock(db, store, user.email, low, f"low-stock:product:{product.id}:{secrets.token_hex(6)}")
     audit(db, store, user, "product.updated", "product", product.id)
     db.commit()
     db.refresh(product)
@@ -738,15 +758,18 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
     tax = (taxable * Decimal(store.tax_rate or 0) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     total = (taxable + tax + shipping).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone.strip(), delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="pending", payment_method="cash_on_delivery", payment_status="pending")
+    threshold = store.low_stock_threshold or 0
+    low = []
     for (product_id, variant_id), quantity in quantities.items():
         product = by_id[product_id]
         variant = by_variant.get(variant_id) if variant_id is not None else None
         label = f"{product.name} — {variant.name}" if variant else product.name
         order.items.append(OrderItem(product_id=product.id, variant_id=variant.id if variant else None, product_name=label, quantity=quantity, unit_price=line_prices[(product_id, variant_id)]))
-        if variant:
-            variant.inventory -= quantity
-        else:
-            product.inventory -= quantity
+        stocked = variant or product
+        before = stocked.inventory
+        stocked.inventory -= quantity
+        if before >= threshold > stocked.inventory:
+            low.append((label, stocked.inventory))
     db.add(order)
     db.flush()
     db.add(Notification(store_id=store.id, order_id=order.id, kind="new_order", title=f"New order #{order.order_number}", body=f"{order.buyer_name} placed an order for {store.currency} {total:.2f}."))
@@ -759,6 +782,7 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
                 f"New order {order.order_number} at {store.name}",
                 f"{order.buyer_name} placed a new order for {store.currency} {total:.2f}. Sign in to Marketday to review and fulfill it.",
                 store.id)
+    alert_low_stock(db, store, owner_email or "", low, f"low-stock:order:{order.order_number}")
     db.commit()
     db.refresh(order)
     return {"order_number": order.order_number, "status": order.status, "subtotal": float(order.subtotal), "shipping": float(order.shipping), "tax": float(order.tax), "discount": float(order.discount), "total": float(order.total), "currency": order.currency, "payment_method": order.payment_method, "payment_status": order.payment_status, "message": "Order received. Payment is due on delivery."}
