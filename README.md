@@ -36,7 +36,8 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 
 ## Current features
 
-- Merchant registration, sign-in, 30-day revocable sessions, email-based one-time password reset, shop creation, and multiple shops per account.
+- Merchant registration, sign-in, 30-day revocable sessions, email-based one-time password reset, email verification, shop creation, and multiple shops per account.
+- Store team members by email with owner/manager/fulfillment/support roles (API only; no dashboard team UI yet).
 - Per-shop catalog management, create/edit/remove products, merchant-defined categories, per-option SKU/price/stock, webcam/file photo capture, and previews.
 - Public shop page with catalog search, a browser-persisted cart, and buyer order tracking by order number, email, and phone.
 - Cash-on-delivery checkout with configured USD/PKR currency, product options, delivery fees, tax rates, and discount codes. The server validates the code and computes all totals from stored settings and product prices.
@@ -65,7 +66,8 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 2. Set the build command to `python3 scripts/build_frontend.py` and the build output directory to `dist`.
 3. Set the Pages environment variable `MARKETDAY_API_URL` to the public Render API origin, such as `https://<api-service>.onrender.com`.
 4. Redeploy Pages, then test registration, shop creation, product photo, public browsing, checkout, and merchant order status.
-5. Add a custom domain in Cloudflare Pages when ready. Update `ALLOWED_ORIGINS` in Render to match the exact Pages and custom domain origins.\n6. After deployment, run `API_BASE_URL=https://<api>.onrender.com FRONTEND_URL=https://<site>.pages.dev python scripts/smoke_test.py`.
+5. Add a custom domain in Cloudflare Pages when ready. Update `ALLOWED_ORIGINS` in Render to match the exact Pages and custom domain origins.
+6. After deployment, run `API_BASE_URL=https://<api>.onrender.com FRONTEND_URL=https://<site>.pages.dev python scripts/smoke_test.py`.
 
 Cloudflare Pages supports a user-specified build command and output directory; Render Blueprints define Python services and databases. See [Cloudflare Pages build configuration](https://developers.cloudflare.com/pages/configuration/build-configuration/) and [Render Blueprint reference](https://render.com/docs/blueprint-spec).
 
@@ -88,7 +90,7 @@ See [R2 presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-ur
 - Product photos use R2 when configured, with local filesystem storage for development. Existing base64 product photos are removed by the migration and must be uploaded again.
 - Checkout currently supports cash on delivery only; online payment is not implemented. Tax and delivery are merchant-configured amounts; the platform does not determine legal tax obligations.
 - Transactional email depends on SMTP configuration and a running worker. Failed delivery attempts are retried up to eight times; messages are then marked failed for operator follow-up.
-- Team invites are matched by email, so a member role only takes effect once that account has verified its email. A verification link must be confirmed while signed in to the same account, and a completed password reset also counts as verification. Owners do not need to verify. Existing members who never verified lose access until they do.
+- Store team members (owner, manager, fulfillment, support) are managed through the API only; the dashboard has no team-management UI yet. A member's role takes effect only once their email is verified; store owners keep access without verification. Verification links (48-hour expiry) are sent after sign-up/sign-in and must be confirmed while signed in to the account that requested them; a completed password reset also verifies the email.
 - Customer messaging is currently tied to a verified order. Customers need the order number, checkout email, and phone number to start a conversation. Messages are text only; photo attachments and group conversations are not supported.
 - Calls use browser WebRTC with STUN signaling and require both participants to remain online. A production TURN service is not configured, so users behind restrictive NAT/firewalls may fail to connect. Call recordings are opt-in, require an explicit request and confirmation from the other participant, and save only the local user's camera/microphone input to that device; recordings are not uploaded.
 - Custom domains require the merchant to point the domain to the Cloudflare Pages project after DNS TXT ownership verification. Cloudflare Pages routing and TLS must be configured for the domain. The domain is not provisioned automatically.

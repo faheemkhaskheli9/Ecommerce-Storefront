@@ -19,7 +19,6 @@ The product is currently optimized for early sellers who need a fast path from a
 - Online card, wallet, or bank payment processing.
 - Marketplace-wide product discovery across multiple merchants.
 - Automatic shipping labels, carrier integrations, payouts, refunds, or settlement reports.
-- Merchant team roles, staff permissions, or email verification.
 - Automatic custom-domain DNS provisioning.
 - Native mobile apps.
 - Full CRM, marketing automation, or abandoned-cart recovery.
@@ -101,6 +100,8 @@ A deployment or support owner responsible for production configuration, uptime, 
 - Users must be able to request a password reset without revealing whether the email exists.
 - Password reset tokens must be one-time use and expire.
 - Resetting a password must invalidate existing login sessions for that user.
+- Users must confirm an email verification link while signed in to the account that requested it.
+- Completing a password reset must also mark the account's email verified.
 
 ### 7.2 Store Management
 
@@ -109,6 +110,7 @@ A deployment or support owner responsible for production configuration, uptime, 
 - Store profile must include name, slug, description, template, palette, currency, commerce settings, SEO metadata, and optional custom domain.
 - Only the owning merchant may edit or view private store resources.
 - Public storefront reads must expose only published product data and public store metadata.
+- A store owner may add team members by email with a role (`manager`, `fulfillment`, or `support`); a member's role takes effect only once that account's email is verified, while the owner keeps access without verification.
 
 ### 7.3 Storefront Design
 
@@ -230,7 +232,9 @@ Core persisted entities:
 - `User`: merchant account identity and password hash.
 - `LoginSession`: revocable auth session.
 - `PasswordResetToken`: one-time password reset credential.
+- `EmailVerificationToken`: one-time email verification credential.
 - `Store`: tenant/store profile, design, commerce settings, SEO settings, domain settings, and low-stock threshold.
+- `StoreMember`: store-scoped role grant tied to an invited email.
 - `Product`: store-scoped catalog item.
 - `ProductVariant`: product option with optional SKU, price override, and inventory.
 - `Order`: customer order with totals and lifecycle status.
@@ -258,8 +262,8 @@ Core persisted entities:
 
 Key endpoint groups:
 
-- Auth: `/auth/register`, `/auth/login`, `/auth/me`, `/auth/logout`, `/auth/password-reset/request`, `/auth/password-reset/confirm`.
-- Stores: `/stores`, `/stores/{slug}`, `/stores/{slug}/settings`, `/stores/{slug}/design`.
+- Auth: `/auth/register`, `/auth/login`, `/auth/me`, `/auth/logout`, `/auth/password-reset/request`, `/auth/password-reset/confirm`, `/auth/email-verification/request`, `/auth/email-verification/confirm`.
+- Stores: `/stores`, `/stores/{slug}`, `/stores/{slug}/settings`, `/stores/{slug}/design`, `/stores/{slug}/team`, `/stores/{slug}/team/{member_id}`.
 - Domains: `/stores/{slug}/domain`, `/stores/{slug}/domain/verify`, `/domains/resolve`.
 - Products/media: `/stores/{slug}/products`, `/stores/{slug}/products/{product_id}`, `/stores/{slug}/media/upload-url`, `/media/{key}`.
 - Orders: `/stores/{slug}/orders`, `/stores/{slug}/orders/{order_number}`, `/stores/{slug}/orders/track`.
@@ -315,8 +319,7 @@ Key endpoint groups:
 
 ### Near-Term Enhancements
 
-- Email verification for merchant accounts.
-- Merchant team roles and staff permissions.
+- Dashboard UI for team management (API only today).
 - Better import tooling, including image import and variant import.
 - Configurable retention/export/delete workflows for messages and audit logs.
 - Improved analytics with conversion funnel and abandoned cart signals.

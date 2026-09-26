@@ -124,31 +124,28 @@ async function loadMore(button, load) {
   button.disabled = true;
   try { await load(); } catch (error) { notify(error.message); } finally { button.disabled = false; }
 }
-// Confirming needs the session of the account the link was sent to, so a ?verify_email= link waits in the URL until sign-in.
+// The confirm call needs the session of the account that asked for the link, so a link opened
+// while signed out waits here until sign-in. Returns null when there is no link to confirm.
 async function confirmEmailLink() {
   const verifyToken = new URLSearchParams(location.search).get('verify_email');
-  if (!verifyToken || !token) return false;
+  if (!verifyToken || !token) return null;
   try {
     await api('/auth/email-verification/confirm', {method:'POST', body:JSON.stringify({token:verifyToken})});
-    history.replaceState({}, '', location.pathname);
     notify('Email verified.');
     return true;
-  } catch (error) {
-    if (token) history.replaceState({}, '', location.pathname);
-    notify(error.message);
-    return false;
-  }
+  } catch (error) { notify(error.message); return false; }
+  finally { history.replaceState({}, '', location.pathname); }
 }
 async function afterAuth(session) {
   token = session.token; sessionStorage.setItem(TOKEN_KEY, token);
   $('#owner-email').textContent = session.user.email;
   $('#auth-dialog').close();
-  const verified = await confirmEmailLink() || session.user.email_verified;
+  const linkResult = await confirmEmailLink();
+  if (linkResult) session.user.email_verified = true;
   await reloadStores();
-  if (!verified) {
-    api('/auth/email-verification/request', {method:'POST'}).catch(() => {});
-    notify('Check your email to verify this merchant account.');
-  }
+  if (!session.user.email_verified) api('/auth/email-verification/request', {method:'POST'}).catch(() => {});
+  if (linkResult !== null) return; // keep the link's outcome as the visible message
+  if (!session.user.email_verified) notify('Check your email to verify this merchant account.');
   if (tenant) notify('You are signed in.');
 }
 async function logout(message = true) {
@@ -563,5 +560,9 @@ setInterval(async () => {
   }
   if (!token) { $('#auth-dialog').showModal(); return; }
   try { const user = await api('/auth/me'); $('#owner-email').textContent = user.email; await confirmEmailLink(); await reloadStores(); if (tenant) await loadOrders().catch(() => {}); }
-  catch (error) { if (!$('#auth-dialog').open) $('#auth-dialog').showModal(); if (!error.message.includes('Sign in')) $('#auth-error').textContent = error.message; }
+  catch (error) {
+    if (!$('#auth-dialog').open) $('#auth-dialog').showModal();
+    if (!error.message.includes('Sign in')) $('#auth-error').textContent = error.message;
+    if (new URLSearchParams(location.search).has('verify_email')) notify('Sign in to finish verifying your email.');
+  }
 })();

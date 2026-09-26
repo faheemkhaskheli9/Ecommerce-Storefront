@@ -119,8 +119,7 @@ def current_user(authorization: str | None = Header(default=None), db: Session =
 def store_role(store: Store, user: User, db: Session) -> str | None:
     if store.owner_id == user.id:
         return "owner"
-    # Invites link by email, so anyone can register an invited address first; only a verified inbox owner gets the role.
-    if not user.email_verified_at:
+    if not user.email_verified_at:  # invites bind by email, so the address must be proven first
         return None
     membership = db.scalar(select(StoreMember).where(StoreMember.store_id == store.id, StoreMember.user_id == user.id))
     return membership.role if membership else None
@@ -180,7 +179,8 @@ def queue_email_verification(db: Session, user: User) -> str:
         f"email-verification:{user.id}:{int(now.timestamp() // 60)}",
         user.email,
         "Verify your Marketday email",
-        f"Verify your Marketday email within 48 hours: {app_url}/index.html?verify_email={raw_token}",
+        f"Verify your Marketday email within 48 hours: {app_url}/index.html?verify_email={raw_token}\n\n"
+        "You will be asked to sign in first. If you did not create this Marketday account, ignore this email.",
     )
     return raw_token
 
@@ -282,9 +282,12 @@ def request_email_verification(user: User = Depends(current_user), db: Session =
 def confirm_email_verification(data: EmailVerificationConfirm, user: User = Depends(current_user), db: Session = Depends(get_db)):
     token = db.get(EmailVerificationToken, token_digest(data.token))
     expires = token.expires_at.replace(tzinfo=timezone.utc) if token and token.expires_at.tzinfo is None else (token.expires_at if token else None)
-    # The link must be opened by the account it was sent for, or a squatter's pending link clicked by the inbox owner would verify the squatter.
-    if not token or token.used_at or expires <= utcnow() or token.user_id != user.id:
+    if not token or token.used_at or expires <= utcnow():
         raise HTTPException(400, "This verification link is invalid or expired. Request a new one.")
+    # Bound to the signed-in account: otherwise someone who registered your address first could
+    # get you to verify their account (and its pending team invites) by clicking the link.
+    if token.user_id != user.id:
+        raise HTTPException(400, "This verification link belongs to a different account. Sign in with the account that requested it.")
     token.used_at = utcnow()
     user.email_verified_at = utcnow()
     db.commit()
@@ -343,8 +346,7 @@ def confirm_password_reset(data: PasswordResetConfirm, db: Session = Depends(get
         raise HTTPException(400, "This reset link is invalid or expired. Request a new one.")
     token.used_at = utcnow()
     user.password_hash = hash_password(data.new_password)
-    # The emailed link proves inbox ownership; with all sessions dropped below, this recovers a squatted invited address.
-    user.email_verified_at = user.email_verified_at or utcnow()
+    user.email_verified_at = user.email_verified_at or utcnow()  # the reset link proved control of the address
     db.query(LoginSession).filter(LoginSession.user_id == user.id).delete()
     db.query(AuthAttempt).filter(AuthAttempt.key_hash == auth_key("login-email", user.email)).delete(synchronize_session=False)
     db.commit()
@@ -517,9 +519,9 @@ def remove_custom_domain(slug: str, user: User = Depends(current_user), db: Sess
 @app.get("/stores/{slug}/team")
 def list_store_team(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db, "manage_team")
-    rows = db.execute(select(StoreMember, User.email_verified_at).outerjoin(User, User.id == StoreMember.user_id)
-                      .where(StoreMember.store_id == store.id).order_by(StoreMember.created_at)).all()
-    return [{"id": row.id, "email": row.email, "role": row.role, "active": bool(verified_at), "created_at": row.created_at.isoformat()} for row, verified_at in rows]
+    rows = db.scalars(select(StoreMember).where(StoreMember.store_id == store.id).order_by(StoreMember.created_at)).all()
+    verified = set(db.scalars(select(User.id).where(User.id.in_([row.user_id for row in rows if row.user_id]), User.email_verified_at.is_not(None))))
+    return [{"id": row.id, "email": row.email, "role": row.role, "active": row.user_id in verified, "created_at": row.created_at.isoformat()} for row in rows]
 
 
 @app.post("/stores/{slug}/team", status_code=201)
@@ -536,7 +538,7 @@ def add_store_member(slug: str, data: StoreMemberCreate, user: User = Depends(cu
         member = StoreMember(store_id=store.id, email=data.email, role=data.role, user_id=existing_user.id if existing_user else None)
         db.add(member)
     audit(db, store, user, "team.member_upserted", "member", data.email)
-    queue_email(db, f"team:{store.id}:{data.email}:{data.role}", data.email, f"You were added to {store.name}", f"You can help manage {store.name} on Marketday as {data.role} once you sign in with this email address and verify it.", store.id)
+    queue_email(db, f"team:{store.id}:{data.email}:{data.role}", data.email, f"You were added to {store.name}", f"You were invited to help manage {store.name} on Marketday as {data.role}. Sign in or create an account with this email address and verify it to get access.", store.id)
     db.commit()
     db.refresh(member)
     return {"id": member.id, "email": member.email, "role": member.role, "active": bool(existing_user and existing_user.email_verified_at)}
