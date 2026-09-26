@@ -327,8 +327,7 @@ Key endpoint groups:
 
 ### Near-Term Enhancements
 
-- Dashboard UI for team management (API only today).
-- Shipped: email verification for merchant accounts; merchant team roles and staff permissions; CSV variant import and image URL capture; per-store retention period for messages and audit logs; funnel event collection and API totals.
+- Shipped: email verification for merchant accounts; merchant team roles and staff permissions, with an owner-only Team section in Store settings; CSV variant import and image URL capture; per-store retention period for messages and audit logs; funnel event collection and API totals.
 - Show the conversion funnel in the dashboard and count completed orders from order records.
 - Import images from captured URLs into R2 (today they are listed as missing images for re-upload).
 - Retention export before delete, and scheduled retention instead of a manual apply.

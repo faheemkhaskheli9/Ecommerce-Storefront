@@ -98,6 +98,7 @@ function showView(name) {
   closeSidebar();
   if (name === 'orders') loadOrders().catch(error => showOrdersError(error.message));
   if (name === 'messages') loadConversations().catch(error => notify(error.message));
+  if (name === 'settings') loadTeam();
 }
 function closeSidebar() { document.body.classList.remove('sidebar-open'); $('#menu-toggle').setAttribute('aria-expanded', 'false'); }
 async function reloadStores() {
@@ -347,6 +348,16 @@ async function loadReviews() {
     $('#reviews-panel').hidden = false;
   } catch { $('#reviews-panel').hidden = true; }
 }
+// Owner-only (manage_team): a 404 for staff simply hides the panel.
+async function loadTeam() {
+  const slug = tenant?.slug; if (!slug) return;
+  try {
+    const rows = await api(`/stores/${encodeURIComponent(slug)}/team`);
+    if (tenant?.slug !== slug) return;
+    $('#team-list').innerHTML = rows.length ? rows.map(m => `<article class="order-row"><div><b>${safe(m.email)}</b><small>${safe(m.role)} · ${m.active ? 'active' : 'invited, not signed up and verified yet'}</small></div><button class="button secondary" data-member-id="${m.id}" data-member-email="${safe(m.email)}">Remove</button></article>`).join('') : '<p class="field-hint">No staff yet.</p>';
+    $('#team-panel').hidden = false;
+  } catch { $('#team-panel').hidden = true; }
+}
 async function loadOrders(more = false) {
   if (!tenant || (more && !ordersNext)) return;
   if (!more) { ordersGen++; loadReviews(); }
@@ -509,6 +520,19 @@ $('#reviews-list').addEventListener('click', async event => {
   const button = event.target.closest('[data-review-id]'); if (!button || !tenant) return;
   button.disabled = true;
   try { await api(`/stores/${encodeURIComponent(tenant.slug)}/reviews/${button.dataset.reviewId}?status=${button.dataset.reviewStatus}`, {method:'PATCH'}); notify(button.dataset.reviewStatus === 'approved' ? 'Review published.' : 'Review rejected.'); await loadReviews(); }
+  catch (error) { button.disabled = false; notify(error.message); }
+});
+$('#team-form').addEventListener('submit', async event => {
+  event.preventDefault(); if (!tenant) return;
+  const el = event.currentTarget, form = new FormData(el);
+  try { await api(`/stores/${encodeURIComponent(tenant.slug)}/team`, {method:'POST', body:JSON.stringify({email:form.get('email').trim().toLowerCase(), role:form.get('role')})}); el.reset(); notify('Team member saved and emailed.'); await loadTeam(); }
+  catch (error) { notify(error.message); }
+});
+$('#team-list').addEventListener('click', async event => {
+  const button = event.target.closest('[data-member-id]'); if (!button || !tenant) return;
+  if (!confirm(`Remove ${button.dataset.memberEmail} from this store?`)) return;
+  button.disabled = true;
+  try { await api(`/stores/${encodeURIComponent(tenant.slug)}/team/${button.dataset.memberId}`, {method:'DELETE'}); notify('Team member removed.'); await loadTeam(); }
   catch (error) { button.disabled = false; notify(error.message); }
 });
 $('#orders-list').addEventListener('change', async event => {
