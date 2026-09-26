@@ -243,6 +243,12 @@ class CustomerRegister(Credentials):
     name: str = Field(default="", max_length=120)
 
 
+class FavoritesInput(BaseModel):
+    """The browser owns the list; it sends the whole set. `merge` unions it with the account's at sign-in."""
+    product_ids: list[int] = Field(default_factory=list, max_length=200)
+    merge: bool = False
+
+
 class CustomerAddressInput(BaseModel):
     label: str = Field(default="", max_length=40)
     recipient_name: str = Field(min_length=2, max_length=120)

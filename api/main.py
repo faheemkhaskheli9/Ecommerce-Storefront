@@ -25,8 +25,8 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from database import SessionLocal, get_db
 from email_worker import cancel_cart_reminders, cart_reminder_key, email_hash
-from models import AbandonedCart, AbuseReport, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, Customer, CustomerAddress, CustomerToken, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Review, Store, StoreMember, StorefrontEvent, User
-from schemas import AbuseReportCreate, AbuseReportResolution, CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, CustomerAddressInput, CustomerRegister, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCancelRequest, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, ReviewCreate, ReviewReply, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, SuspensionUpdate, normalize_phone, strip_controls
+from models import AbandonedCart, AbuseReport, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, Customer, CustomerAddress, CustomerFavorite, CustomerToken, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Review, Store, StoreMember, StorefrontEvent, User
+from schemas import AbuseReportCreate, AbuseReportResolution, CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, CustomerAddressInput, CustomerRegister, EmailVerificationConfirm, FavoritesInput, MediaUploadRequest, MessageCreate, OrderCancelRequest, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, ReviewCreate, ReviewReply, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, SuspensionUpdate, normalize_phone, strip_controls
 import media
 import uuid
 
@@ -1894,6 +1894,37 @@ def delete_customer_address(slug: str, address_id: int, authorization: str | Non
             promoted.is_default = True
     db.commit()
     return Response(status_code=204)
+
+
+@app.get("/stores/{slug}/customers/favorites")
+def list_customer_favorites(slug: str, authorization: str | None = Header(default=None), db: Session = Depends(get_db)):
+    store = public_store_or_404(slug, db)
+    customer = current_customer(store, authorization, db)
+    # Joining Product hides saved products that were unpublished or deleted since they were saved.
+    return {"product_ids": sorted(db.scalars(
+        select(CustomerFavorite.product_id).join(Product, Product.id == CustomerFavorite.product_id)
+        .where(CustomerFavorite.customer_id == customer.id, Product.store_id == store.id, Product.published.is_(True))))}
+
+
+@app.put("/stores/{slug}/customers/favorites")
+def sync_customer_favorites(slug: str, data: FavoritesInput, authorization: str | None = Header(default=None),
+                            db: Session = Depends(get_db)):
+    """Replace the account's saved products with the browser's list, or union the two at sign-in."""
+    store = public_store_or_404(slug, db)
+    customer = current_customer(store, authorization, db)
+    saved = set(db.scalars(select(CustomerFavorite.product_id).where(CustomerFavorite.customer_id == customer.id)))
+    wanted = set(data.product_ids) | saved if data.merge else set(data.product_ids)
+    # Products of another store, unpublished ones and deleted ones simply drop out of the list.
+    keep = set(db.scalars(select(Product.id).where(Product.store_id == store.id, Product.published.is_(True),
+                                                   Product.id.in_(wanted))))
+    if len(keep) > 200:  # a merge can exceed the per-request cap; newest products win
+        keep = set(sorted(keep, reverse=True)[:200])
+    if saved - keep:
+        db.query(CustomerFavorite).filter(CustomerFavorite.customer_id == customer.id,
+                                          CustomerFavorite.product_id.in_(saved - keep)).delete(synchronize_session=False)
+    db.add_all([CustomerFavorite(customer_id=customer.id, product_id=pid) for pid in keep - saved])
+    db.commit()
+    return {"product_ids": sorted(keep)}
 
 
 @app.post("/stores/{slug}/reviews", status_code=201)
