@@ -1,16 +1,28 @@
 """Delivery worker for transactional emails stored in the database outbox."""
+import hashlib
+import json
 import os
+import secrets
 import smtplib
 import time
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session, joinedload
 
 from database import SessionLocal
-from models import EmailOutbox
+from models import AbandonedCart, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, EmailOutbox, Product, Store, User
 
 MAX_ATTEMPTS = 8
+SWEEP_SECONDS = 60
+CART_REMINDER_AFTER = timedelta(hours=4)
+CART_REMINDER_TOO_LATE = timedelta(hours=48)
+CART_RETENTION = timedelta(days=30)
+CART_UNSUBSCRIBE_LINK_LIFETIME = timedelta(days=365)
+CART_SWEEP_SECONDS = 300
+CART_REMINDERS_PER_OWNER_DAY = 50
+_warned_missing_app_url = False
 
 
 def send_email(recipient: str, subject: str, body: str) -> None:
@@ -66,8 +78,147 @@ def deliver_one() -> bool:
         return True
 
 
+def sweep_unconfirmed_orders() -> int:
+    # Imported lazily: main imports this module. main's production config checks run at server startup, not import.
+    from main import cancel_stale_unconfirmed_orders
+    with SessionLocal() as db:
+        return cancel_stale_unconfirmed_orders(db)
+
+
+def canonical_email(email: str) -> str:
+    """Collapse aliases that reach one inbox: case, +tags, and Gmail dots/googlemail.com."""
+    local, _, domain = email.strip().lower().rpartition("@")
+    local = local.split("+", 1)[0]
+    if domain in ("gmail.com", "googlemail.com"):
+        local, domain = local.replace(".", ""), "gmail.com"
+    return f"{local}@{domain}"
+
+
+def email_hash(email: str) -> str:
+    return hashlib.sha256(canonical_email(email).encode()).hexdigest()
+
+
+def cart_reminder_key(cart: AbandonedCart) -> str:
+    # The token-hash suffix keeps keys unique when SQLite reuses a deleted cart's rowid.
+    return f"cart-reminder:{cart.id}:{cart.cart_token_hash[:16]}"
+
+
+def cancel_cart_reminders(db: Session, cart: AbandonedCart) -> None:
+    """Drop this cart's queued-but-undelivered reminder."""
+    db.execute(delete(EmailOutbox).where(EmailOutbox.event_key.like(f"cart-reminder:{cart.id}:%"), EmailOutbox.status == "pending"))
+
+
+def sweep_abandoned_carts(db: Session, now: datetime) -> int:
+    """Queue the single reminder for consented bags idle past CART_REMINDER_AFTER; purge bags and sent reminders past CART_RETENTION."""
+    global _warned_missing_app_url
+    db.execute(delete(AbandonedCart).where(AbandonedCart.updated_at < now - CART_RETENTION))
+    # Reminder bodies hold the shopper email and a raw unsubscribe token, so finished ones do not outlive the bag.
+    db.execute(delete(EmailOutbox).where(EmailOutbox.event_key.like("cart-reminder:%"), EmailOutbox.status.in_(("sent", "failed")), EmailOutbox.created_at < now - CART_RETENTION))
+    db.execute(delete(CartReminderLog).where(CartReminderLog.created_at < now - timedelta(days=7)))
+    # A year-old link is dead; the suppression it may have created is kept forever.
+    db.execute(delete(CartUnsubscribeToken).where(CartUnsubscribeToken.created_at < now - CART_UNSUBSCRIBE_LINK_LIFETIME))
+    db.commit()
+    app_url = os.getenv("PUBLIC_APP_URL")
+    # Fail closed: only a development box may fall back to localhost links.
+    if not app_url and os.getenv("ENVIRONMENT", "").lower() != "development":
+        if not _warned_missing_app_url:
+            print("Abandoned-cart reminders paused: PUBLIC_APP_URL is not set", flush=True)
+            _warned_missing_app_url = True
+        return 0
+    app_url = (app_url or "http://localhost:8788").rstrip("/")
+    reminder = EmailOutbox.event_key.like("cart-reminder:%")
+    # The daily cap is per owner across all their stores, so opening more shops does not raise relay volume.
+    sent_today = dict(db.execute(select(Store.owner_id, func.count(EmailOutbox.id)).join(Store, Store.id == EmailOutbox.store_id)
+                                 .where(reminder, EmailOutbox.created_at >= now - timedelta(days=1)).group_by(Store.owner_id)).all())
+    capped = [owner_id for owner_id, count in sent_today.items() if count >= CART_REMINDERS_PER_OWNER_DAY]
+    carts = db.execute(
+        select(AbandonedCart, Store.owner_id)
+        .join(Store, Store.id == AbandonedCart.store_id)
+        .join(User, User.id == Store.owner_id)
+        # Only owners with a verified email can have reminders sent on their stores' behalf.
+        .where(AbandonedCart.reminded_at.is_(None), AbandonedCart.recovered_at.is_(None), AbandonedCart.updated_at <= now - CART_REMINDER_AFTER,
+               User.email_verified_at.is_not(None), Store.owner_id.not_in(capped))
+        .order_by(AbandonedCart.updated_at)
+        .with_for_update(skip_locked=True, of=AbandonedCart)
+        .limit(100)
+    ).all()
+    handled = 0
+    for cart, owner_id in carts:
+        updated_at = cart.updated_at if cart.updated_at.tzinfo else cart.updated_at.replace(tzinfo=timezone.utc)
+        if updated_at < now - CART_REMINDER_TOO_LATE:
+            cart.reminded_at = now  # a reminder days late reads as spam; retire the bag unmailed
+            handled += 1
+            continue
+        if sent_today.get(owner_id, 0) >= CART_REMINDERS_PER_OWNER_DAY:
+            continue  # left unmarked so it goes out once the owner's daily budget frees up
+        try:
+            with db.begin_nested():
+                if queue_cart_reminder(db, cart, now, app_url):
+                    sent_today[owner_id] = sent_today.get(owner_id, 0) + 1
+        except Exception as error:
+            print(f"Abandoned-cart reminder failed: {type(error).__name__}", flush=True)
+            cart.reminded_at = now  # never retry a bag that cannot be rendered
+        handled += 1
+    db.commit()
+    return handled
+
+
+def queue_cart_reminder(db: Session, cart: AbandonedCart, now: datetime, app_url: str) -> bool:
+    """Mark the cart reminded and queue its email; False when nothing was queued."""
+    # Marked even when skipped, so the bag is never reconsidered.
+    cart.reminded_at = now
+    if db.get(CartReminderSuppression, cart.email_canon_hash):
+        return False
+    # One cart reminder per canonical inbox per week across all stores, so fresh tokens or aliases cannot relay mail to it.
+    if db.scalar(select(CartReminderLog.id).where(CartReminderLog.email_canon_hash == cart.email_canon_hash, CartReminderLog.created_at >= now - timedelta(days=7)).limit(1)):
+        return False
+    store = db.get(Store, cart.store_id)
+    items = json.loads(cart.items)
+    products = {product.id: product for product in db.scalars(select(Product).options(joinedload(Product.variants)).where(
+        Product.store_id == cart.store_id, Product.id.in_({item["product_id"] for item in items}), Product.published.is_(True))).unique().all()}
+    lines = []
+    for item in items:
+        product = products.get(item["product_id"])
+        variant = next((v for v in product.variants if v.id == item["variant_id"]), None) if product else None
+        if not product or (item["variant_id"] is not None and not variant):
+            continue  # unpublished or deleted since the bag was saved
+        price = variant.price if variant and variant.price is not None else product.price
+        lines.append(f"- {product.name}{f' ({variant.name})' if variant else ''} x{item['quantity']}: {store.currency} {price:.2f}")
+    if not lines:
+        return False
+    raw_token = secrets.token_urlsafe(32)
+    # Same digest as main.token_digest; the row outlives the bag so the link works after it is deleted.
+    db.add(CartUnsubscribeToken(token_hash=hashlib.sha256(raw_token.encode()).hexdigest(), store_id=store.id, email_canon_hash=cart.email_canon_hash))
+    db.add(CartReminderLog(email_canon_hash=cart.email_canon_hash, created_at=now))
+    link = f"{app_url}/store.html?slug={store.slug}"
+    body = "\n".join(["You left these items in your bag:", *lines, "", "Prices and stock are confirmed at checkout.",
+                      f"Finish your order: {link}", "",
+                      # Slug-free, so the opt-out still works after the store is renamed or deleted.
+                      # Fragment, not query: it never reaches static-host access logs or a Referer header.
+                      f"Stop bag reminders for this email at all Marketday shops and delete this saved bag: {app_url}/store.html#cart_unsubscribe={raw_token}"])
+    db.add(EmailOutbox(store_id=store.id, event_key=cart_reminder_key(cart), recipient=cart.email,
+                       subject=f"You left items in your bag at {store.name}"[:200], body=body))
+    return True
+
+
 def main() -> None:
+    last_sweep = last_cart_sweep = 0.0
     while True:
+        if time.monotonic() - last_sweep >= SWEEP_SECONDS:
+            try:
+                sweep_unconfirmed_orders()
+            except Exception as error:
+                # Type only, matching the outbox errors: no order data or credentials in logs.
+                print(f"Unconfirmed order sweep failed: {type(error).__name__}", flush=True)
+            last_sweep = time.monotonic()
+        if time.monotonic() - last_cart_sweep >= CART_SWEEP_SECONDS:
+            try:
+                with SessionLocal() as db:
+                    sweep_abandoned_carts(db, datetime.now(timezone.utc))
+            except Exception as error:
+                # Type only: messages could carry shopper emails.
+                print(f"Abandoned-cart sweep failed: {type(error).__name__}", flush=True)
+            last_cart_sweep = time.monotonic()
         if not deliver_one():
             time.sleep(10)
 

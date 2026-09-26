@@ -1,6 +1,11 @@
 import re
+import unicodedata
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from decimal import Decimal
+
+
+def normalize_phone(value: str) -> str:
+    return re.sub(r"[\s().-]", "", value.strip())
 
 
 class Credentials(BaseModel):
@@ -45,6 +50,11 @@ class CommerceSettingsUpdate(BaseModel):
     seo_description: str = Field(default="", max_length=160)
     low_stock_threshold: int | None = Field(default=None, ge=0, le=1000000)
     retention_days: int | None = Field(default=None, ge=0, le=3650)
+    unconfirmed_cancel_hours: int | None = Field(default=None, ge=0, le=720)
+    advance_payment_instructions: str | None = Field(default=None, max_length=1000)
+    advance_mode: str | None = Field(default=None, pattern=r"^(off|fixed|percent)$")
+    advance_value: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
+    advance_min_order_total: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
 
 
 class ProductVariantInput(BaseModel):
@@ -76,11 +86,42 @@ class OrderLine(BaseModel):
 class OrderCreate(BaseModel):
     buyer_name: str = Field(min_length=2, max_length=120)
     buyer_email: str = Field(min_length=5, max_length=254)
-    buyer_phone: str = Field(default="", max_length=40)
+    buyer_phone: str = Field(min_length=7, max_length=40)
     delivery_address: str = Field(min_length=5, max_length=500)
     items: list[OrderLine] = Field(min_length=1, max_length=30)
     discount_code: str | None = Field(default=None, max_length=32)
     idempotency_key: str | None = Field(default=None, min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    cart_token: str | None = Field(default=None, min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+    @field_validator("buyer_phone")
+    @classmethod
+    def validate_phone(cls, value: str) -> str:
+        value = normalize_phone(value)
+        if not re.fullmatch(r"\+?\d{7,15}", value):
+            raise ValueError("Enter a valid phone number with 7-15 digits")
+        return value
+
+
+class CartSave(BaseModel):
+    # email/items are optional so consent=false can always withdraw (empty bag, cleared field); save_cart requires them otherwise.
+    email: str | None = Field(default=None, min_length=5, max_length=254)
+    consent: bool
+    cart_token: str = Field(min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    items: list[OrderLine] = Field(default_factory=list, max_length=30)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip().lower()
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+            raise ValueError("Enter a valid email address")
+        return value
+
+
+class CartUnsubscribe(BaseModel):
+    token: str = Field(min_length=32, max_length=128)
 
 
 class ProductUpdate(BaseModel):
@@ -120,6 +161,14 @@ class PasswordResetRequest(BaseModel):
         return value
 
 
+class OrderHistoryRequest(PasswordResetRequest):
+    pass
+
+
+class OrderHistoryExchange(BaseModel):
+    token: str = Field(min_length=32, max_length=128)
+
+
 class PasswordResetConfirm(BaseModel):
     token: str = Field(min_length=32, max_length=128)
     new_password: str = Field(min_length=10, max_length=128)
@@ -130,6 +179,31 @@ class ConversationStart(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     phone: str = Field(min_length=3, max_length=40)
     message: str = Field(min_length=1, max_length=2000)
+
+
+def strip_controls(value: str, keep: str = "") -> str:
+    """Drop Unicode control (Cc) and format (Cf: bidi overrides, zero-width) characters, except those in keep."""
+    return "".join(c for c in value if c in keep or unicodedata.category(c) not in {"Cc", "Cf"})
+
+
+class ReviewCreate(BaseModel):
+    order_number: str = Field(min_length=4, max_length=24)
+    email: str = Field(min_length=5, max_length=254)
+    phone: str = Field(min_length=3, max_length=40)
+    product_id: int = Field(gt=0)
+    rating: int = Field(ge=1, le=5)
+    text: str = Field(min_length=1, max_length=1000)
+    display_name: str | None = Field(default=None, max_length=40)
+
+    @field_validator("text")
+    @classmethod
+    def clean_text(cls, value: str) -> str:
+        return strip_controls(value, keep="\n‍")  # keep ZWJ so combined emoji stay whole
+
+    @field_validator("display_name")
+    @classmethod
+    def clean_display_name(cls, value: str | None) -> str | None:
+        return (strip_controls(value).strip() or None) if value else None
 
 
 class MessageCreate(BaseModel):

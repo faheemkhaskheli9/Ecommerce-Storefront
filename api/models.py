@@ -41,6 +41,11 @@ class Store(Base):
     domain_verification_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     low_stock_threshold: Mapped[int] = mapped_column(Integer, default=0)
     retention_days: Mapped[int] = mapped_column(Integer, default=0)
+    unconfirmed_cancel_hours: Mapped[int] = mapped_column(Integer, default=0)
+    advance_payment_instructions: Mapped[str] = mapped_column(String(1000), default="")
+    advance_mode: Mapped[str] = mapped_column(String(10), default="off")
+    advance_value: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))
+    advance_min_order_total: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     owner: Mapped[User] = relationship(back_populates="stores")
     products: Mapped[list["Product"]] = relationship(back_populates="store", cascade="all, delete-orphan")
@@ -49,6 +54,7 @@ class Store(Base):
 
 class Product(Base):
     __tablename__ = "products"
+    __table_args__ = (Index("ix_products_store_published_id", "store_id", "published", "id"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(120))
@@ -61,7 +67,8 @@ class Product(Base):
     published: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     store: Mapped[Store] = relationship(back_populates="products")
-    variants: Mapped[list["ProductVariant"]] = relationship(back_populates="product", cascade="all, delete-orphan")
+    variants: Mapped[list["ProductVariant"]] = relationship(back_populates="product", cascade="all, delete-orphan", order_by="ProductVariant.id")
+    reviews: Mapped[list["Review"]] = relationship(back_populates="product", cascade="all, delete-orphan")
 
 
 class ProductVariant(Base):
@@ -102,13 +109,19 @@ class Order(Base):
     currency: Mapped[str] = mapped_column(String(3), default="USD")
     payment_method: Mapped[str] = mapped_column(String(40), default="cash_on_delivery")
     payment_status: Mapped[str] = mapped_column(String(24), default="pending")
+    advance_due: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))
+    advance_instructions: Mapped[str] = mapped_column(String(1000), default="")
     payment_provider: Mapped[str | None] = mapped_column(String(40), nullable=True)
     payment_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    courier: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    tracking_number: Mapped[str | None] = mapped_column(String(80), nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    recovered_from_reminder: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     store: Mapped[Store] = relationship(back_populates="orders")
     items: Mapped[list["OrderItem"]] = relationship(back_populates="order", cascade="all, delete-orphan")
     notifications: Mapped[list["Notification"]] = relationship(back_populates="order", cascade="all, delete-orphan")
+    reviews: Mapped[list["Review"]] = relationship(back_populates="order", cascade="all, delete-orphan")
 
 
 class OrderItem(Base):
@@ -170,6 +183,15 @@ class EmailVerificationToken(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 
+class OrderHistoryToken(Base):
+    __tablename__ = "order_history_tokens"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
+    email: Mapped[str] = mapped_column(String(254))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
 class StoreMember(Base):
     __tablename__ = "store_members"
     __table_args__ = (UniqueConstraint("store_id", "email"),)
@@ -210,6 +232,22 @@ class Conversation(Base):
     messages: Mapped[list["Message"]] = relationship(back_populates="conversation", cascade="all, delete-orphan")
 
 
+class Review(Base):
+    __tablename__ = "product_reviews"
+    __table_args__ = (UniqueConstraint("order_id", "product_id", name="uq_product_reviews_order_product"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), index=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), index=True)
+    rating: Mapped[int] = mapped_column(Integer)
+    body: Mapped[str] = mapped_column(String(1000))
+    display_name: Mapped[str] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(12), default="pending", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    product: Mapped[Product] = relationship(back_populates="reviews")
+    order: Mapped[Order] = relationship(back_populates="reviews")
+
+
 class Message(Base):
     __tablename__ = "messages"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -235,6 +273,21 @@ class AuditLog(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
 
 
+class InventoryAdjustment(Base):
+    """Append-only stock ledger: one row per product/variant inventory change."""
+    __tablename__ = "inventory_adjustments"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), index=True)
+    variant_id: Mapped[int | None] = mapped_column(ForeignKey("product_variants.id", ondelete="CASCADE"), nullable=True)
+    actor_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id", ondelete="SET NULL"), nullable=True)
+    reason: Mapped[str] = mapped_column(String(16))  # create | edit | order | cancel | import
+    change: Mapped[int] = mapped_column(Integer)
+    quantity: Mapped[int] = mapped_column(Integer)  # stock after the change
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
 class CallSignal(Base):
     __tablename__ = "call_signals"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -243,6 +296,47 @@ class CallSignal(Base):
     sender: Mapped[str] = mapped_column(String(12))
     payload: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
+
+
+class AbandonedCart(Base):
+    """Consented bag snapshot for one reminder email; the raw cart and unsubscribe tokens are never stored."""
+    __tablename__ = "abandoned_carts"
+    # One row per canonical shopper email per store, so fresh cart tokens or +tag aliases cannot queue repeat reminders to one inbox.
+    __table_args__ = (UniqueConstraint("store_id", "cart_token_hash"), UniqueConstraint("store_id", "email_canon_hash"))
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
+    cart_token_hash: Mapped[str] = mapped_column(String(64))
+    email: Mapped[str] = mapped_column(String(254))  # literal address, used for delivery only
+    email_canon_hash: Mapped[str] = mapped_column(String(64))
+    items: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
+    reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    recovered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class CartReminderSuppression(Base):
+    """sha256 of a canonical email that unsubscribed from cart reminders; honoured in every store."""
+    __tablename__ = "cart_reminder_suppressions"
+    email_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+class CartReminderLog(Base):
+    """One row per queued cart reminder, keyed by canonical email hash, for the cross-store weekly dedupe."""
+    __tablename__ = "cart_reminder_logs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    email_canon_hash: Mapped[str] = mapped_column(String(64), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+class CartUnsubscribeToken(Base):
+    """Hash of an emailed unsubscribe token; kept after the bag and even the store are deleted so old links keep working."""
+    __tablename__ = "cart_unsubscribe_tokens"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    store_id: Mapped[int | None] = mapped_column(ForeignKey("stores.id", ondelete="SET NULL"), nullable=True)
+    email_canon_hash: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 
 class StorefrontEvent(Base):

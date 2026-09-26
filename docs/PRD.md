@@ -21,7 +21,7 @@ The product is currently optimized for early sellers who need a fast path from a
 - Automatic shipping labels, carrier integrations, payouts, refunds, or settlement reports.
 - Automatic custom-domain DNS provisioning.
 - Native mobile apps.
-- Full CRM, marketing automation, or abandoned-cart recovery.
+- Full CRM or marketing automation beyond the single consent-based abandoned-cart reminder email.
 
 ## 4. Target Users
 
@@ -230,12 +230,13 @@ A deployment or support owner responsible for production configuration, uptime, 
 
 Core persisted entities:
 
-- `User`: merchant account identity and password hash.
+- `User`: merchant account identity, password hash, and email verification time.
 - `LoginSession`: revocable auth session.
 - `PasswordResetToken`: one-time password reset credential.
 - `EmailVerificationToken`: one-time email verification credential.
+- `AuthAttempt`: HMAC-digested rate-limit record for sign-in, registration, reset, and verification requests.
 - `Store`: tenant/store profile, design, commerce settings, SEO settings, domain settings, and low-stock threshold.
-- `StoreMember`: store-scoped role grant tied to an invited email.
+- `StoreMember`: store-scoped role grant tied to an invited email; a role applies only once that account's email is verified.
 - `Product`: store-scoped catalog item.
 - `ProductVariant`: product option with optional SKU, price override, and inventory.
 - `Order`: customer order with totals and lifecycle status.
@@ -244,9 +245,14 @@ Core persisted entities:
 - `EmailOutbox`: queued transactional email.
 - `OrderLookupAttempt`: rate-limiting record for customer tracking.
 - `Conversation`: private customer-merchant thread tied to an order.
-- `Message`: text message in a conversation.
+- `Message`: text message in a conversation, with an optional attachment key (API only; no UI yet).
 - `CallSignal`: short-lived WebRTC signaling payload.
 - `AuditLog`: tenant-scoped record of sensitive actions.
+- `StorefrontEvent`: anonymous storefront funnel event (store view, product view, cart add, checkout start/complete) keyed by a browser session id.
+- `AbandonedCart`: consented bag snapshot (no prices) kept for one reminder email per store per shopper.
+- `CartReminderSuppression`: canonical-email hash that opted out of cart reminders at every store, kept permanently.
+- `CartReminderLog`: per-canonical-email record used to cap reminders to one per inbox per week.
+- `CartUnsubscribeToken`: hash of an emailed unsubscribe token, kept after its store or bag is gone so the link keeps working.
 
 ## 10. Technical Architecture
 
@@ -264,7 +270,7 @@ Core persisted entities:
 Key endpoint groups:
 
 - Auth: `/auth/register`, `/auth/login`, `/auth/me`, `/auth/logout`, `/auth/password-reset/request`, `/auth/password-reset/confirm`, `/auth/email-verification/request`, `/auth/email-verification/confirm`.
-- Stores: `/stores`, `/stores/{slug}`, `/stores/{slug}/settings`, `/stores/{slug}/design`, `/stores/{slug}/team`, `/stores/{slug}/team/{member_id}`.
+- Stores: `/stores`, `/stores/{slug}`, `/stores/{slug}/catalog`, `/stores/{slug}/settings`, `/stores/{slug}/design`, `/stores/{slug}/team`, `/stores/{slug}/team/{member_id}`.
 - Domains: `/stores/{slug}/domain`, `/stores/{slug}/domain/verify`, `/domains/resolve`.
 - Products/media: `/stores/{slug}/products`, `/stores/{slug}/products/{product_id}`, `/stores/{slug}/media/upload-url`, `/media/{key}`.
 - Orders: `/stores/{slug}/orders`, `/stores/{slug}/orders/{order_number}`, `/stores/{slug}/orders/track`.
@@ -322,9 +328,10 @@ Key endpoint groups:
 ### Near-Term Enhancements
 
 - Dashboard UI for team management (API only today).
-- Better import tooling, including image import and variant import.
-- Configurable retention/export/delete workflows for messages and audit logs.
-- Improved analytics with conversion funnel and abandoned cart signals.
+- Shipped: email verification for merchant accounts; merchant team roles and staff permissions; CSV variant import and image URL capture; per-store retention period for messages and audit logs; funnel event collection and API totals.
+- Show the conversion funnel in the dashboard and count completed orders from order records.
+- Import images from captured URLs into R2 (today they are listed as missing images for re-upload).
+- Retention export before delete, and scheduled retention instead of a manual apply.
 
 ### Future Enhancements
 

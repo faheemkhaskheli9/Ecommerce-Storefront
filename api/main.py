@@ -2,43 +2,64 @@ import hashlib
 import hmac
 import csv
 import io
+import ipaddress
 import json
 import urllib.parse
 import urllib.request
 import os
 import re
 import secrets
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from typing import Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, Request
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from html import escape
 from pydantic import ValidationError
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from database import SessionLocal, get_db
-from models import AuditLog, AuthAttempt, CallSignal, Conversation, EmailOutbox, EmailVerificationToken, LoginSession, Message, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
-from schemas import CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCreate, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate
+from email_worker import cancel_cart_reminders, cart_reminder_key, email_hash
+from models import AbandonedCart, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Review, Store, StoreMember, StorefrontEvent, User
+from schemas import CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, ReviewCreate, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, normalize_phone, strip_controls
 import media
 import uuid
 
-app = FastAPI(title="Marketday Storefront API", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_app):
+    # Checked at server startup, not import, so the email worker can import this module without web-only secrets.
+    check_production_config()
+    yield
+
+
+app = FastAPI(title="Marketday Storefront API", version="0.1.0", lifespan=lifespan)
 origins = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:8788,http://127.0.0.1:8788,http://localhost:8000").split(",") if origin.strip()]
 PASSWORD_ITERATIONS = 260_000
 SESSION_DAYS = 30
 SLUG_RESERVED = {"api", "admin", "login", "signup", "assets", "www", "checkout", "orders"}
 ROLE_PERMISSIONS = {
-    "owner": {"manage_settings", "manage_products", "manage_orders", "manage_messages", "manage_team", "view_analytics", "view_operations"},
-    "manager": {"manage_products", "manage_orders", "manage_messages", "view_analytics", "view_operations"},
+    "owner": {"manage_settings", "manage_products", "manage_orders", "record_payments", "manage_messages", "manage_team", "view_analytics", "view_operations"},
+    "manager": {"manage_products", "manage_orders", "record_payments", "manage_messages", "view_analytics", "view_operations"},
     "fulfillment": {"manage_products", "manage_orders", "view_analytics"},
     "support": {"manage_orders", "manage_messages"},
 }
+PAYMENT_TRANSITIONS = {"pending": {"partially_paid", "paid"}, "partially_paid": {"paid"}}
+# Undoing a mistaken receipt is owner-only so staff cannot quietly reopen a balance they already confirmed.
+PAYMENT_CORRECTIONS = {"paid": {"partially_paid", "pending"}, "partially_paid": {"pending"}}
 # scope -> (max attempts, window seconds)
-AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900)}
-if os.getenv("ENVIRONMENT", "development").lower() == "production":
-    signing_key = os.getenv("MEDIA_SIGNING_KEY", "")
-    if len(signing_key.encode()) < 32:
+# ponytail: order-ip 10/h per IP can block shoppers sharing one CGNAT address; raise it or key per (store, ip) if that shows up
+AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900), "order-ip": (10, 3600), "discount-fail-ip": (30, 3600), "event-session": (60, 600), "event-ip": (300, 600), "cart-ip": (30, 900), "cart-new-email-ip": (5, 86400), "history-ip": (10, 900), "history-email": (5, 900)}
+
+
+def check_production_config():
+    if os.getenv("ENVIRONMENT", "development").lower() != "production":
+        return
+    if len(os.getenv("MEDIA_SIGNING_KEY", "").encode()) < 32:
         raise RuntimeError("Production requires a MEDIA_SIGNING_KEY with at least 32 bytes")
     if not origins or "*" in origins or any(origin.startswith("http://") or "localhost" in origin for origin in origins):
         raise RuntimeError("Production ALLOWED_ORIGINS must contain explicit HTTPS origins")
@@ -79,6 +100,16 @@ def utcnow():
 def audit(db: Session, store: Store, actor: User | None, action: str, resource_type: str, resource_id) -> None:
     db.add(AuditLog(store_id=store.id, actor_user_id=actor.id if actor else None,
                     action=action, resource_type=resource_type, resource_id=str(resource_id)))
+
+
+def record_stock(db: Session, store_id: int, stocked: Product | ProductVariant, reason: str, change: int,
+                 actor: User | None = None, order_id: int | None = None) -> None:
+    """Appends an inventory ledger row; call after flush so ids exist. Zero changes are skipped."""
+    if change:
+        variant = stocked if isinstance(stocked, ProductVariant) else None
+        db.add(InventoryAdjustment(store_id=store_id, product_id=variant.product_id if variant else stocked.id,
+                                   variant_id=variant.id if variant else None, actor_user_id=actor.id if actor else None,
+                                   order_id=order_id, reason=reason, change=change, quantity=stocked.inventory))
 
 
 def hash_password(password: str) -> str:
@@ -142,18 +173,43 @@ def product_payload(product: Product):
             "variants": [{"id": v.id, "name": v.name, "sku": v.sku, "price": float(v.price) if v.price is not None else None, "inventory": v.inventory} for v in product.variants]}
 
 
-def store_payload(store: Store, include_products=False):
+def public_product_payload(product: Product):
+    result = product_payload(product)
+    result.pop("image_key", None)
+    result.pop("pending_image_url", None)
+    for variant in result["variants"]:
+        variant.pop("sku", None)
+    return result
+
+
+def store_payload(store: Store):
     result = {"id": store.id, "name": store.name, "slug": store.slug, "description": store.description,
               "template": store.template, "palette": store.palette, "currency": store.currency,
               "shipping_fee": float(store.shipping_fee or 0), "tax_rate": float(store.tax_rate or 0),
               "discount_code": store.discount_code, "discount_percent": float(store.discount_percent or 0),
               "seo_title": store.seo_title or "", "seo_description": store.seo_description or "",
               "low_stock_threshold": store.low_stock_threshold or 0, "retention_days": store.retention_days or 0,
-              "custom_domain": store.custom_domain or "", "domain_verified": bool(store.custom_domain and not store.domain_verification_token)}
-    if include_products:
-        result["products"] = [product_payload(p) for p in store.products if p.published]
-        result["categories"] = sorted({p.category for p in store.products if p.published})
+              "unconfirmed_cancel_hours": store.unconfirmed_cancel_hours or 0,
+              "custom_domain": store.custom_domain or "", "domain_verified": bool(store.custom_domain and not store.domain_verification_token),
+              "advance_mode": store.advance_mode or "off", "advance_value": float(store.advance_value or 0),
+              "advance_min_order_total": float(store.advance_min_order_total or 0), "advance_payment_instructions": store.advance_payment_instructions or ""}
     return result
+
+
+def advance_due_for(store: Store, total: Decimal) -> Decimal:
+    """Advance the buyer prepays by bank transfer/Raast; snapshotted on the order so later setting changes never alter it."""
+    if (store.advance_mode or "off") == "off" or total < Decimal(store.advance_min_order_total or 0):
+        return Decimal("0.00")
+    value = Decimal(store.advance_value or 0)
+    due = value if store.advance_mode == "fixed" else total * value / Decimal("100")
+    return min(total, due).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def order_receipt(order: Order, message: str) -> dict:
+    return {"order_number": order.order_number, "status": order.status, "subtotal": float(order.subtotal), "shipping": float(order.shipping),
+            "tax": float(order.tax), "discount": float(order.discount), "total": float(order.total), "currency": order.currency,
+            "payment_method": order.payment_method, "payment_status": order.payment_status, "advance_due": float(order.advance_due or 0),
+            "advance_instructions": order.advance_instructions or "", "message": message}
 
 
 def queue_email(db: Session, event_key: str, recipient: str, subject: str, body: str, store_id: int | None = None):
@@ -398,29 +454,124 @@ def create_store(data: StoreCreate, user: User = Depends(current_user), db: Sess
 
 @app.get("/stores/{slug}")
 def public_store(slug: str, db: Session = Depends(get_db)):
-    store = db.scalars(select(Store).options(joinedload(Store.products)).where(Store.slug == slug.lower())).unique().first()
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
     if not store:
         raise HTTPException(404, "This store could not be found")
-    result = store_payload(store, include_products=True)
+    result = store_payload(store)
     result.pop("discount_code", None)
     result.pop("low_stock_threshold", None)
-    for item in result["products"]:
-        item.pop("image_key", None)
-        item.pop("pending_image_url", None)
-        for variant in item.get("variants", []):
-            variant.pop("sku", None)
+    result.pop("unconfirmed_cancel_hours", None)
+    # Bank details reach buyers only through their own order receipt, never the public catalogue.
+    for key in ("advance_mode", "advance_value", "advance_min_order_total", "advance_payment_instructions"):
+        result.pop(key, None)
+    # Products are paged through /stores/{slug}/catalog; only the filter options ride along here.
+    result["categories"] = list(db.scalars(select(Product.category).distinct().where(
+        Product.store_id == store.id, Product.published.is_(True), Product.category != "").order_by(Product.category)))
     return result
 
 
 @app.post("/stores/{slug}/events", status_code=204)
-def record_storefront_event(slug: str, data: StorefrontEventCreate, db: Session = Depends(get_db)):
+def record_storefront_event(slug: str, data: StorefrontEventCreate, request: Request, db: Session = Depends(get_db)):
     store = db.scalar(select(Store).where(Store.slug == slug.lower()))
     if not store:
         raise HTTPException(404, "This store could not be found")
     if data.product_id and not db.scalar(select(Product.id).where(Product.id == data.product_id, Product.store_id == store.id, Product.published.is_(True))):
         raise HTTPException(422, "Product is unavailable")
+    try:
+        keys = [enforce_auth_limit(db, "event-session", data.session_id), enforce_auth_limit(db, "event-ip", ip_bucket(client_ip(request)))]
+    except HTTPException:
+        return Response(status_code=204)  # over budget: drop silently so beacons never error in the storefront
     db.add(StorefrontEvent(store_id=store.id, session_id=data.session_id, event_type=data.event_type, product_id=data.product_id))
-    db.commit()
+    record_auth_attempts(db, *keys)  # commits the event with its attempt rows
+    return Response(status_code=204)
+
+
+@app.post("/stores/{slug}/carts", status_code=204)
+def save_cart(slug: str, data: CartSave, request: Request, db: Session = Depends(get_db)):
+    """Store a consented bag snapshot for one reminder email; consent=false withdraws and deletes it."""
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    cart_hash = token_digest(data.cart_token)
+    by_token = (AbandonedCart.store_id == store.id) & (AbandonedCart.cart_token_hash == cart_hash)
+    if not data.consent:
+        # Withdrawal is never rate-limited: a shopper must always be able to take consent back. Matching the email too lets
+        # a second device withdraw; deleting only ever reduces mail. Rows are locked so a mid-flight sweep cannot re-queue.
+        match = by_token | ((AbandonedCart.store_id == store.id) & (AbandonedCart.email_canon_hash == email_hash(data.email))) if data.email else by_token
+        for cart in db.scalars(select(AbandonedCart).where(match).order_by(AbandonedCart.id).with_for_update()).all():
+            cancel_cart_reminders(db, cart)
+            db.delete(cart)
+        db.commit()
+        return Response(status_code=204)
+    record_auth_attempts(db, enforce_auth_limit(db, "cart-ip", ip_bucket(client_ip(request))))
+    if not data.email or not data.items:
+        raise HTTPException(422, "Enter your email and add an item to save this bag")
+    product_ids = {line.product_id for line in data.items}
+    products = {product.id: product for product in db.scalars(select(Product).options(joinedload(Product.variants)).where(
+        Product.store_id == store.id, Product.id.in_(product_ids), Product.published.is_(True))).unique().all()}
+    if len(products) != len(product_ids):
+        raise HTTPException(422, "One or more products are unavailable")
+    for line in data.items:
+        variant_ids = {variant.id for variant in products[line.product_id].variants}
+        if line.variant_id is not None and line.variant_id not in variant_ids:
+            raise HTTPException(422, "A selected product option is unavailable")
+        if variant_ids and line.variant_id is None:
+            raise HTTPException(422, f"Choose an option for {products[line.product_id].name}")
+    canon_hash = email_hash(data.email)
+    # Silent no-op so the response does not reveal which emails unsubscribed.
+    if db.get(CartReminderSuppression, canon_hash):
+        return Response(status_code=204)
+    for _ in range(2):  # the second pass re-reads after a concurrent save won the insert, and applies as an update
+        cart = db.scalar(select(AbandonedCart).where(by_token))
+        by_email = db.scalar(select(AbandonedCart).where(AbandonedCart.store_id == store.id, AbandonedCart.email_canon_hash == canon_hash))
+        # First token wins: another token's row for this email is never moved or edited, and an ordered bag stays closed.
+        if (by_email and by_email is not cart) or (cart and cart.recovered_at):
+            return Response(status_code=204)
+        if not cart:
+            # Only new rows cost this budget, so one IP cannot seed reminders to many inboxes; bag edits are free.
+            record_auth_attempts(db, enforce_auth_limit(db, "cart-new-email-ip", ip_bucket(client_ip(request))))
+            cart = AbandonedCart(store_id=store.id, cart_token_hash=cart_hash)
+            db.add(cart)
+        # reminded_at is deliberately kept: editing the bag after the one reminder must not re-arm another.
+        cart.email = data.email
+        cart.email_canon_hash = canon_hash
+        cart.items = json.dumps([line.model_dump() for line in data.items])
+        cart.updated_at = utcnow()
+        try:
+            db.commit()
+            break
+        except IntegrityError:
+            db.rollback()
+    return Response(status_code=204)
+
+
+def apply_cart_unsubscribe(db: Session, token_hash: str) -> None:
+    for attempt in range(2):  # the second pass runs after a concurrent click won the suppression insert, and finds it
+        token = db.get(CartUnsubscribeToken, token_hash)
+        if not token:
+            return
+        if not db.get(CartReminderSuppression, token.email_canon_hash):
+            db.add(CartReminderSuppression(email_hash=token.email_canon_hash))
+        # Suppression is global, so cancel this inbox's pending reminders everywhere; only the emailing store's bag is deleted.
+        # Locked in id order (no deadlock between concurrent requests) so a sweep mid-transaction cannot commit a reminder after this.
+        for cart in db.scalars(select(AbandonedCart).where(AbandonedCart.email_canon_hash == token.email_canon_hash).order_by(AbandonedCart.id).with_for_update()).all():
+            cancel_cart_reminders(db, cart)
+            if cart.store_id == token.store_id:
+                db.delete(cart)
+        try:
+            db.commit()
+            return
+        except IntegrityError:
+            db.rollback()
+            if attempt:
+                raise
+
+
+@app.post("/carts/unsubscribe", status_code=204)
+def unsubscribe_cart_by_token(data: CartUnsubscribe, db: Session = Depends(get_db)):
+    # Slug-free so the emailed link survives a store rename or deletion; 204 either way, so tokens cannot be probed.
+    # POST from the storefront, never GET: mail scanners prefetch links and must not delete bags.
+    apply_cart_unsubscribe(db, token_digest(data.token))
     return Response(status_code=204)
 
 
@@ -456,6 +607,15 @@ def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = 
             raise HTTPException(422, "Choose another store URL")
         if db.scalar(select(Store.id).where(Store.slug == data.slug, Store.id != store.id)):
             raise HTTPException(409, "That store URL is already taken")
+    # Validate against the merged config so a partial update cannot leave advance payments on without a way to pay.
+    mode = data.advance_mode if data.advance_mode is not None else (store.advance_mode or "off")
+    value = data.advance_value if data.advance_value is not None else Decimal(store.advance_value or 0)
+    instructions = data.advance_payment_instructions if data.advance_payment_instructions is not None else (store.advance_payment_instructions or "")
+    if mode != "off" and (not instructions.strip() or value <= 0):
+        raise HTTPException(422, "Add payment instructions and an advance amount")
+    if mode == "percent" and value > 100:
+        raise HTTPException(422, "An advance percentage cannot exceed 100")
+    instructions_changed = data.advance_payment_instructions is not None and data.advance_payment_instructions.strip() != (store.advance_payment_instructions or "")
     for key, value in data.model_dump().items():
         if value is None:
             continue
@@ -463,6 +623,13 @@ def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = 
     if store.discount_code:
         store.discount_code = store.discount_code.upper()
     audit(db, store, user, "store.settings_updated", "store", store.id)
+    if instructions_changed:
+        # A hijacked session could redirect buyers' advances to another account; tell the owner out of band.
+        audit(db, store, user, "store.payment_instructions_changed", "store", store.id)
+        owner_email = db.scalar(select(User.email).where(User.id == store.owner_id))
+        queue_email(db, f"store:{store.id}:payment-instructions:{secrets.token_hex(8)}", owner_email or "",
+                    f"Payment instructions changed at {store.name}",
+                    f"Your shop's payment instructions were changed by {user.email} at {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC. If this wasn't you, reset your password.", store.id)
     db.commit()
     db.refresh(store)
     return store_payload(store)
@@ -605,6 +772,59 @@ def store_products(slug: str, limit: int = PAGE_LIMIT_DEFAULT, before_id: int | 
     return {"items": [product_payload(product) for product in products], "next_before_id": next_id, "total": int(total)}
 
 
+CATALOG_OFFSET_MAX = 5000
+
+
+@app.get("/stores/{slug}/catalog")
+def public_catalog(slug: str, q: str = Query("", max_length=100), category: str | None = Query(None, max_length=80), in_stock: bool = False,
+                   sort: Literal["newest", "name", "price"] = "newest", before_id: int | None = None, offset: int = 0,
+                   limit: int = PAGE_LIMIT_DEFAULT, ids: list[int] | None = Query(None), db: Session = Depends(get_db)):
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    conditions = [Product.store_id == store.id, Product.published.is_(True)]
+    if q.strip():
+        conditions.append(or_(Product.name.icontains(q.strip(), autoescape=True), Product.description.icontains(q.strip(), autoescape=True)))
+    if category:
+        conditions.append(Product.category == category)
+    if in_stock:
+        # Checkout requires a variant when a product has any, so base inventory only counts for variant-less products.
+        conditions.append(or_(and_(~Product.variants.any(), Product.inventory > 0), Product.variants.any(ProductVariant.inventory > 0)))
+    if ids is not None:
+        if len(ids) > PAGE_LIMIT_MAX:
+            raise HTTPException(422, f"Request at most {PAGE_LIMIT_MAX} ids")
+        conditions.append(Product.id.in_(ids))
+    stmt = select(Product).options(selectinload(Product.variants)).where(*conditions)
+    total = db.scalar(select(func.count(Product.id)).where(*conditions))
+    next_offset = None
+    if sort == "newest":
+        if offset:
+            raise HTTPException(422, "Use before_id to page the newest listing")
+        products, next_id = keyset_page(db, stmt, Product.id, limit, before_id)
+    else:
+        # ponytail: offset paging for name/price, capped at CATALOG_OFFSET_MAX; switch to a (col, id) keyset cursor if deep paging matters.
+        if before_id is not None:
+            raise HTTPException(422, "Use offset to page a sorted listing")
+        if not 0 <= offset <= CATALOG_OFFSET_MAX:
+            raise HTTPException(422, f"offset must be between 0 and {CATALOG_OFFSET_MAX}")
+        if not 1 <= limit <= PAGE_LIMIT_MAX:
+            raise HTTPException(422, f"limit must be between 1 and {PAGE_LIMIT_MAX}")
+        # ponytail: price sort uses the base price while cards show the first variant's price; sort by min variant price if that confuses shoppers.
+        column = func.lower(Product.name) if sort == "name" else Product.price
+        rows = db.scalars(stmt.order_by(column, Product.id).offset(offset).limit(limit + 1)).all()
+        products, next_id = rows[:limit], None
+        next_offset = offset + limit if len(rows) > limit else None
+    stats = {pid: (avg, n) for pid, avg, n in db.execute(
+        select(Review.product_id, func.avg(Review.rating), func.count(Review.id))
+        .where(Review.store_id == store.id, Review.status == "approved", Review.product_id.in_([p.id for p in products]))
+        .group_by(Review.product_id)).all()} if products else {}
+    items = [public_product_payload(product) for product in products]
+    for item in items:
+        avg, n = stats.get(item["id"], (None, 0))
+        item["rating"] = {"average": round(float(avg), 1) if n else None, "count": int(n)}
+    return {"items": items, "next_before_id": next_id, "next_offset": next_offset, "total": int(total)}
+
+
 @app.post("/stores/{slug}/media/upload-url")
 def media_upload_url(slug: str, data: MediaUploadRequest, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db, "manage_products")
@@ -650,6 +870,9 @@ def create_product(slug: str, data: ProductCreate, user: User = Depends(current_
     db.flush()
     for variant_data in data.variants:
         product.variants.append(ProductVariant(**variant_data.model_dump()))
+    db.flush()
+    for stocked in [product, *product.variants]:
+        record_stock(db, store.id, stocked, "create", stocked.inventory, user)
     audit(db, store, user, "product.created", "product", product.id)
     db.commit()
     db.refresh(product)
@@ -679,6 +902,10 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
                     setattr(variant, field, value)
             else:
                 product.variants.append(ProductVariant(**variant_data.model_dump()))
+    db.flush()
+    record_stock(db, store.id, product, "edit", product.inventory - before_product, user)
+    for variant in product.variants:
+        record_stock(db, store.id, variant, "edit", variant.inventory - before_variants.get(variant.id, 0), user)
     threshold = store.low_stock_threshold or 0
     low = [(f"{product.name} — {v.name}", v.inventory) for v in product.variants
            if v.id in before_variants and before_variants[v.id] >= threshold > v.inventory]
@@ -703,20 +930,36 @@ def delete_product(slug: str, product_id: int, user: User = Depends(current_user
     return Response(status_code=204)
 
 
+@app.get("/stores/{slug}/products/{product_id}/inventory-log")
+def product_inventory_log(slug: str, product_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db, "manage_products")
+    if not db.scalar(select(Product.id).where(Product.id == product_id, Product.store_id == store.id)):
+        raise HTTPException(404, "Product not found")
+    rows = db.execute(select(InventoryAdjustment, User.email, Order.order_number)
+                      .outerjoin(User, User.id == InventoryAdjustment.actor_user_id)
+                      .outerjoin(Order, Order.id == InventoryAdjustment.order_id)
+                      .where(InventoryAdjustment.store_id == store.id, InventoryAdjustment.product_id == product_id)
+                      .order_by(InventoryAdjustment.id.desc()).limit(100)).all()
+    return [{"id": row.id, "variant_id": row.variant_id, "reason": row.reason, "change": row.change, "quantity": row.quantity,
+             "actor_email": email, "order_number": order_number, "created_at": row.created_at.isoformat()}
+            for row, email, order_number in rows]
+
+
 @app.post("/stores/{slug}/orders", status_code=201)
-def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
+def place_order(slug: str, data: OrderCreate, request: Request, db: Session = Depends(get_db)):
     store = db.scalar(select(Store).where(Store.slug == slug.lower()).with_for_update())
     if not store:
         raise HTTPException(404, "This store could not be found")
     if data.idempotency_key:
         previous = db.scalar(select(Order).where(Order.store_id == store.id, Order.idempotency_key == data.idempotency_key))
         if previous:
-            return {"order_number": previous.order_number, "status": previous.status,
-                    "subtotal": float(previous.subtotal), "shipping": float(previous.shipping),
-            "tax": float(previous.tax), "discount": float(previous.discount),
-            "total": float(previous.total), "currency": previous.currency,
-                    "payment_method": previous.payment_method, "payment_status": previous.payment_status,
-                    "message": "This order was already received."}
+            return order_receipt(previous, "This order was already received.")
+    # after the replay return, so retries of a placed order are never blocked or counted
+    # no store-wide ceiling: a fixed one lets a few IPs (or a flash sale) lock every shopper out of a store
+    ip, busy = ip_bucket(client_ip(request)), "Too many orders from this connection. Try again later."
+    keys = [enforce_auth_limit(db, "order-ip", ip, busy)]
+    # only discount codes are secret; stock and product errors reveal nothing public, so they cost no budget
+    fail_key = enforce_auth_limit(db, "discount-fail-ip", ip, "Too many discount code attempts. Remove the code or try again later.") if data.discount_code else None
     quantities = {}
     for line in data.items:
         key = (line.product_id, line.variant_id)
@@ -757,15 +1000,20 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
     discount = Decimal("0.00")
     if data.discount_code:
         if not store.discount_code or data.discount_code.strip().upper() != store.discount_code.upper():
+            db.rollback()  # release the row locks, then count the guess in a fresh commit
+            record_auth_attempts(db, fail_key)
             raise HTTPException(422, "That discount code is not valid")
         discount = (subtotal * Decimal(store.discount_percent) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     shipping = Decimal(store.shipping_fee or 0).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     taxable = max(Decimal("0.00"), subtotal - discount)
     tax = (taxable * Decimal(store.tax_rate or 0) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     total = (taxable + tax + shipping).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone.strip(), delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="pending", payment_method="cash_on_delivery", payment_status="pending")
+    advance_due = advance_due_for(store, total)
+    instructions = (store.advance_payment_instructions or "") if advance_due > 0 else ""
+    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone, delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="unconfirmed", payment_method="cash_on_delivery", payment_status="pending", advance_due=advance_due, advance_instructions=instructions)
     threshold = store.low_stock_threshold or 0
     low = []
+    moved = []
     for (product_id, variant_id), quantity in quantities.items():
         product = by_id[product_id]
         variant = by_variant.get(variant_id) if variant_id is not None else None
@@ -774,14 +1022,30 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
         stocked = variant or product
         before = stocked.inventory
         stocked.inventory -= quantity
+        moved.append((stocked, quantity))
         if before >= threshold > stocked.inventory:
             low.append((label, stocked.inventory))
     db.add(order)
     db.flush()
+    for stocked, quantity in moved:
+        record_stock(db, store.id, stocked, "order", -quantity, None, order.id)
+    # Match by email as well as token, so ordering from another device still closes the bag and cancels its reminder.
+    match = AbandonedCart.email_canon_hash == email_hash(order.buyer_email)
+    if data.cart_token:
+        match = match | (AbandonedCart.cart_token_hash == token_digest(data.cart_token))
+    for cart in db.scalars(select(AbandonedCart).where(AbandonedCart.store_id == store.id, AbandonedCart.recovered_at.is_(None), match).order_by(AbandonedCart.id).with_for_update()).all():
+        cart.recovered_at = utcnow()
+        # Credit only a delivered reminder: reminded_at is also set for skipped, retired and still-pending ones. Read before the cancel.
+        # On Postgres a worker mid-send has not yet committed "sent", so that rare order is undercounted; it is never over-credited.
+        order.recovered_from_reminder = order.recovered_from_reminder or db.scalar(select(EmailOutbox.id).where(
+            EmailOutbox.event_key == cart_reminder_key(cart), EmailOutbox.status == "sent").limit(1)) is not None
+        cancel_cart_reminders(db, cart)
     db.add(Notification(store_id=store.id, order_id=order.id, kind="new_order", title=f"New order #{order.order_number}", body=f"{order.buyer_name} placed an order for {store.currency} {total:.2f}."))
+    payment_note = (f"Advance due now: {store.currency} {advance_due:.2f}. Pay using:\n{instructions}\nThe balance of {store.currency} {total - advance_due:.2f} is due on delivery."
+                    if advance_due > 0 else "Payment is due on delivery.")
     queue_email(db, f"order:{order.order_number}:customer-confirmation", order.buyer_email,
                 f"Order {order.order_number} received",
-                f"Hello {order.buyer_name},\\n\\nYour order from {store.name} was received. Total: {store.currency} {total:.2f}. Payment is due on delivery.\\n\\nOrder number: {order.order_number}",
+                f"Hello {order.buyer_name},\n\nYour order from {store.name} was received. Total: {store.currency} {total:.2f}. The store will contact you to confirm before shipping. {payment_note}\n\nOrder number: {order.order_number}",
                 store.id)
     owner_email = db.scalar(select(User.email).where(User.id == store.owner_id))
     queue_email(db, f"order:{order.order_number}:merchant-notification", owner_email or "",
@@ -789,9 +1053,9 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
                 f"{order.buyer_name} placed a new order for {store.currency} {total:.2f}. Sign in to Marketday to review and fulfill it.",
                 store.id)
     alert_low_stock(db, store, owner_email or "", low, f"low-stock:order:{order.order_number}")
-    db.commit()
+    record_auth_attempts(db, *keys)  # records only placed orders, in the order's transaction
     db.refresh(order)
-    return {"order_number": order.order_number, "status": order.status, "subtotal": float(order.subtotal), "shipping": float(order.shipping), "tax": float(order.tax), "discount": float(order.discount), "total": float(order.total), "currency": order.currency, "payment_method": order.payment_method, "payment_status": order.payment_status, "message": "Order received. Payment is due on delivery."}
+    return order_receipt(order, f"Order received. The store will contact you to confirm before shipping. {payment_note}")
 
 
 @app.get("/stores/{slug}/orders")
@@ -802,24 +1066,98 @@ def merchant_orders(slug: str, limit: int = PAGE_LIMIT_DEFAULT, before_id: int |
     return {"items": [{"order_number": order.order_number, "buyer_name": order.buyer_name, "buyer_email": order.buyer_email,
              "address": order.delivery_address, "status": order.status, "total": float(order.total), "currency": order.currency,
              "payment_method": order.payment_method, "payment_status": order.payment_status,
+             "courier": order.courier, "tracking_number": order.tracking_number,
+             "buyer_phone": order.buyer_phone, "whatsapp_url": whatsapp_link(store, order) if order.status == "unconfirmed" else None,
+             "advance_due": float(order.advance_due or 0), "awaiting_advance": (order.advance_due or 0) > 0 and order.payment_status == "pending",
              "created_at": order.created_at.isoformat(),
              "items": [{"name": item.product_name, "quantity": item.quantity, "unit_price": float(item.unit_price)} for item in order.items]} for order in orders],
             "next_before_id": next_id, "total": int(total)}
 
 
+def whatsapp_link(store: Store, order: Order) -> str | None:
+    digits = re.sub(r"\D", "", order.buyer_phone or "")
+    if not digits:
+        return None
+    # wa.me needs the international form; PKR stores get local 03xx numbers, so assume +92 for the link only.
+    # ponytail: non-PKR stores with local leading-0 numbers get an unusable link; a country-aware rewrite is the upgrade path.
+    if store.currency == "PKR" and digits.startswith("0"):
+        digits = "92" + digits[1:]
+    text = (f"Hello {order.buyer_name}, please confirm your cash-on-delivery order #{order.order_number} from {store.name} "
+            f"for {order.currency} {order.total:.2f}. Reply YES to confirm or NO to cancel.")
+    return f"https://wa.me/{digits}?text=" + urllib.parse.quote(text)
+
+
 @app.patch("/stores/{slug}/orders/{order_number}")
-def update_order_status(slug: str, order_number: str, status: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    transitions = {"pending": {"confirmed", "cancelled"}, "confirmed": {"packed", "cancelled"},
-                   "packed": {"shipped", "cancelled"}, "shipped": {"completed"},
+def update_order_status(slug: str, order_number: str, status: str | None = None, payment_status: str | None = None,
+                        courier: str | None = Query(None, max_length=60), tracking_number: str | None = Query(None, max_length=80),
+                        user: User = Depends(current_user), db: Session = Depends(get_db)):
+    transitions = {"unconfirmed": {"confirmed", "cancelled"}, "pending": {"confirmed", "cancelled"},
+                   "confirmed": {"packed", "cancelled"}, "packed": {"shipped", "cancelled"}, "shipped": {"completed"},
                    "completed": set(), "cancelled": set()}
-    if status not in transitions:
+    if status is None and payment_status is None and courier is None and tracking_number is None:
+        raise HTTPException(422, "Provide a status, payment_status, courier or tracking_number")
+    if status is not None and status not in transitions:
         raise HTTPException(422, "Unsupported order status")
-    store = owner_store(slug, user, db, "manage_orders")
-    order = db.scalar(select(Order).where(Order.store_id == store.id, Order.order_number == order_number))
+    if payment_status not in (None, "pending", "partially_paid", "paid"):
+        raise HTTPException(422, "Unsupported payment status")
+    store = owner_store(slug, user, db, "record_payments" if payment_status else "manage_orders")
+    role = store_role(store, user, db)
+    if payment_status and status is not None and "manage_orders" not in ROLE_PERMISSIONS[role]:
+        raise HTTPException(404, "Store not found")
+    order = db.scalar(select(Order).where(Order.store_id == store.id, Order.order_number == order_number).with_for_update())
     if not order:
         raise HTTPException(404, "Order not found")
+    status = order.status if status is None else status
+    if payment_status and payment_status != order.payment_status:
+        # Advance/balance receipts are bank transfers the merchant verifies by hand; no gateway confirms them.
+        old = order.payment_status
+        if status == "cancelled" or old == "cancelled":
+            raise HTTPException(409, "A cancelled order cannot be marked as paid")
+        allowed = PAYMENT_TRANSITIONS.get(old, set()) | (PAYMENT_CORRECTIONS.get(old, set()) if role == "owner" else set())
+        if payment_status not in allowed:
+            raise HTTPException(409, f"Payment cannot move from {old} to {payment_status}")
+        if payment_status == "partially_paid" and (order.advance_due or 0) <= 0:
+            raise HTTPException(409, "This order has no advance to record")
+        order.payment_status = payment_status
+        audit(db, store, user, f"order.payment_updated:{old}->{payment_status}", "order", order.order_number)
     if status != order.status and status not in transitions[order.status]:
         raise HTTPException(409, f"An order cannot move from {order.status} to {status}")
+    # None = leave unchanged; blank after strip = clear.
+    tracking_before = (order.courier, order.tracking_number)
+    if courier is not None:
+        order.courier = courier.strip() or None
+    if tracking_number is not None:
+        order.tracking_number = tracking_number.strip() or None
+    if (order.courier, order.tracking_number) != tracking_before:
+        audit(db, store, user, "order.tracking_updated", "order", order.order_number)
+    apply_order_status(db, store, order, status, user)
+    db.commit()
+    return {"order_number": order.order_number, "status": order.status, "payment_status": order.payment_status,
+            "courier": order.courier, "tracking_number": order.tracking_number}
+
+
+def cancel_stale_unconfirmed_orders(db: Session, now: datetime | None = None) -> int:
+    """Cancel and restock unconfirmed orders older than each store's auto-cancel window; returns the count."""
+    now = now or utcnow()
+    cancelled = 0
+    for store_id, hours in db.execute(select(Store.id, Store.unconfirmed_cancel_hours).where(Store.unconfirmed_cancel_hours > 0)).all():
+        # Commit per store so one store's failure does not roll back the others.
+        try:
+            store = db.get(Store, store_id)
+            stale = db.scalars(select(Order).where(Order.store_id == store_id, Order.status == "unconfirmed",
+                                                   Order.payment_status == "pending", Order.created_at < now - timedelta(hours=hours)).with_for_update(skip_locked=True)).all()
+            for order in stale:
+                apply_order_status(db, store, order, "cancelled", None)
+            db.commit()
+            cancelled += len(stale)
+        except Exception as error:
+            db.rollback()
+            print(f"Unconfirmed order sweep failed for store {store_id}: {type(error).__name__}", flush=True)
+    return cancelled
+
+
+def apply_order_status(db: Session, store: Store, order: Order, status: str, actor: User | None) -> None:
+    """Move an already-validated order to status: restock on cancel, settle payment, audit, notify. Caller commits."""
     if status == "cancelled" and order.status != "cancelled":
         product_ids = {item.product_id for item in order.items if item.product_id is not None}
         variant_ids = {item.variant_id for item in order.items if item.variant_id is not None}
@@ -830,23 +1168,28 @@ def update_order_status(slug: str, order_number: str, status: str, user: User = 
         for item in order.items:
             if item.variant_id in by_variant:
                 by_variant[item.variant_id].inventory += item.quantity
+                record_stock(db, store.id, by_variant[item.variant_id], "cancel", item.quantity, actor, order.id)
             elif item.variant_id is None and item.product_id in by_id:
                 by_id[item.product_id].inventory += item.quantity
+                record_stock(db, store.id, by_id[item.product_id], "cancel", item.quantity, actor, order.id)
     changed = status != order.status
     order.status = status
-    if status == "completed" and order.payment_method == "cash_on_delivery":
+    # Settle COD only on the transition into completed, so an owner's later correction on a completed order sticks.
+    if changed and status == "completed" and order.payment_method == "cash_on_delivery" and order.payment_status != "paid":
+        audit(db, store, actor, f"order.payment_updated:{order.payment_status}->paid", "order", order.order_number)
         order.payment_status = "paid"
     if status == "cancelled" and order.payment_status == "pending":
+        audit(db, store, actor, "order.payment_updated:pending->cancelled", "order", order.order_number)
         order.payment_status = "cancelled"
     if changed:
-        audit(db, store, user, "order.status_changed", "order", order.order_number)
+        audit(db, store, actor, "order.status_changed", "order", order.order_number)
         db.add(Notification(store_id=store.id, order_id=order.id, kind="order_status", title=f"Order #{order.order_number} updated", body=f"Order status changed to {status}.", is_read=False))
+        tracking = "".join(f"\n{label}: {value}" for label, value in (("Courier", order.courier), ("Tracking number", order.tracking_number)) if value)
         queue_email(db, f"order:{order.order_number}:status:{status}", order.buyer_email,
                     f"Order {order.order_number} update",
-                    f"Hello {order.buyer_name},\n\nYour order from {store.name} is now {status}. Sign in to contact the store if you have questions.",
+                    f"Hello {order.buyer_name},\n\nYour order from {store.name} is now {status}. Sign in to contact the store if you have questions."
+                    + (f"\n{tracking}" if tracking else ""),
                     store.id)
-    db.commit()
-    return {"order_number": order.order_number, "status": order.status}
 
 
 def client_ip(request: Request) -> str:
@@ -867,18 +1210,31 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+def ip_bucket(ip: str) -> str:
+    # an IPv6 client usually controls a whole /64, so per-address buckets would be free to rotate past
+    try:
+        addr = ipaddress.ip_address(ip)  # accepts a %zone suffix
+    except ValueError:
+        return ip
+    if addr.version == 4:
+        return str(addr)
+    if addr.ipv4_mapped:  # dual-stack hosts report IPv4 clients as ::ffff:a.b.c.d, which would all share one /64
+        return str(addr.ipv4_mapped)
+    return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+
+
 def throttle_digest(value: str) -> str:
     return hmac.new(os.getenv("MEDIA_SIGNING_KEY", "local-development-order-lookup-key").encode(), value.encode(), hashlib.sha256).hexdigest()
 
 
-def enforce_auth_limit(db: Session, scope: str, value: str) -> str:
+def enforce_auth_limit(db: Session, scope: str, value: str, message: str = "Too many attempts. Try again later.") -> str:
     """Raise 429 when the scope/value bucket is exhausted; return its key for record_auth_attempts."""
     # ponytail: count-then-insert is not atomic; concurrent bursts can overshoot by the concurrency level. Use SELECT ... FOR UPDATE / a counter row if that matters.
     limit, window = AUTH_RATE_LIMITS[scope]
     key = auth_key(scope, value)
     attempts = db.scalar(select(func.count(AuthAttempt.id)).where(AuthAttempt.key_hash == key, AuthAttempt.attempted_at >= utcnow() - timedelta(seconds=window))) or 0
     if attempts >= limit:
-        raise HTTPException(429, "Too many attempts. Try again later.", headers={"Retry-After": str(window)})
+        raise HTTPException(429, message, headers={"Retry-After": str(window)})
     return key
 
 
@@ -888,6 +1244,7 @@ def auth_key(scope: str, value: str) -> str:
 
 def record_auth_attempts(db: Session, *keys: str) -> None:
     now = utcnow()
+    # ponytail: prunes on every login, order and storefront event; sample it (e.g. 1 in 100) or move it to a scheduled job if traffic grows
     db.query(AuthAttempt).filter(AuthAttempt.attempted_at < now - timedelta(days=1)).delete(synchronize_session=False)
     db.add_all(AuthAttempt(key_hash=key, attempted_at=now) for key in keys)
     db.commit()
@@ -917,6 +1274,23 @@ def record_order_lookup_attempt(store_id: int, request: Request, db: Session) ->
     db.commit()
 
 
+def find_customer_order(db: Session, store_id: int, order_number: str, email: str, phone: str) -> Order | None:
+    """Match a customer's order only when number, email and phone all agree (call record_order_lookup_attempt first)."""
+    return db.scalars(select(Order).options(joinedload(Order.items)).where(
+        Order.store_id == store_id,
+        Order.order_number == order_number.strip().upper(),
+        Order.buyer_email == email.strip().lower(),
+        # Legacy orders kept the phone as typed; new ones store it normalized.
+        Order.buyer_phone.in_({phone.strip(), normalize_phone(phone)}),
+    )).unique().first()
+
+
+def review_display_name(buyer_name: str) -> str:
+    """Public name for a review: the buyer's first name, or "Customer" when it looks like an email, number, handle or markup."""
+    first = (strip_controls(buyer_name).split() or [""])[0]
+    return first if 0 < len(first) <= 20 and not any(c.isdigit() or c in '@"<>&`' for c in first) else "Customer"
+
+
 def conversation_access(slug: str, conversation_id: int, authorization: str | None,
                        customer_token: str | None, db: Session) -> tuple[Conversation, str, User | None]:
     conversation = db.get(Conversation, conversation_id)
@@ -940,10 +1314,7 @@ def start_conversation(slug: str, data: ConversationStart, request: Request, db:
     if not store:
         raise HTTPException(404, "This store could not be found")
     record_order_lookup_attempt(store.id, request, db)
-    order = db.scalar(select(Order).where(Order.store_id == store.id,
-                                          Order.order_number == data.order_number.strip().upper(),
-                                          Order.buyer_email == data.email.strip().lower(),
-                                          Order.buyer_phone == data.phone.strip()))
+    order = find_customer_order(db, store.id, data.order_number, data.email, data.phone)
     if not order:
         raise HTTPException(404, "Order could not be found. Check the details and try again.")
     existing = db.scalar(select(Conversation).where(Conversation.order_id == order.id))
@@ -1168,18 +1539,7 @@ def track_customer_order(
     if not store:
         raise HTTPException(404, "This store could not be found")
     record_order_lookup_attempt(store.id, request, db)
-    normalized_number = order_number.strip().upper()
-    order = db.scalars(
-        select(Order)
-        .join(Store, Order.store_id == Store.id)
-        .options(joinedload(Order.items))
-        .where(
-            Order.store_id == store.id,
-            Order.order_number == normalized_number,
-            Order.buyer_email == email.strip().lower(),
-            Order.buyer_phone == phone.strip(),
-        )
-    ).unique().first()
+    order = find_customer_order(db, store.id, order_number, email, phone)
     if not order:
         # Keep the response identical for unknown shops and mismatched credentials.
         raise HTTPException(404, "Order could not be found. Check the details and try again.")
@@ -1189,11 +1549,129 @@ def track_customer_order(
         "created_at": order.created_at.isoformat(),
         "currency": order.currency,
         "total": float(order.total),
+        "courier": order.courier,
+        "tracking_number": order.tracking_number,
         "items": [
-            {"name": item.product_name, "quantity": item.quantity}
+            {"name": item.product_name, "quantity": item.quantity, "product_id": item.product_id}
             for item in order.items
         ],
+        # Prefill for the review form's public name; only once reviews are open.
+        **({"review_name": review_display_name(order.buyer_name)} if order.status == "completed" else {}),
     }
+
+
+@app.post("/stores/{slug}/order-history/request", status_code=202)
+def request_order_history(slug: str, data: OrderHistoryRequest, request: Request, db: Session = Depends(get_db)):
+    """Email a 30-minute order history link without revealing whether the email has ordered here."""
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    # Unknown emails consume budget too, so the limits cannot be used to tell buyers apart.
+    record_auth_attempts(db, enforce_auth_limit(db, "history-ip", ip_bucket(client_ip(request))), enforce_auth_limit(db, "history-email", data.email))
+    generic = {"message": "If you have orders at this shop, we've emailed you a link to view them."}
+    if not db.scalar(select(Order.id).where(Order.store_id == store.id, Order.buyer_email == data.email).limit(1)):
+        return generic
+    # Reusable until expiry: the page strips it from the URL, and single-use would break a refresh.
+    raw_token = secrets.token_urlsafe(32)
+    db.query(OrderHistoryToken).filter(OrderHistoryToken.expires_at < utcnow()).delete(synchronize_session=False)
+    db.add(OrderHistoryToken(token_hash=token_digest(raw_token), store_id=store.id, email=data.email, expires_at=utcnow() + timedelta(minutes=30)))
+    app_url = os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/")
+    # No store_id: the live link must not show up in (or be resent from) the merchant's outbox.
+    queue_email(db, f"order-history:{store.id}:{token_digest(raw_token)[:32]}", data.email, f"Your orders at {store.name}",
+                f"View your orders at {store.name} within 30 minutes: {app_url}/store.html?slug={store.slug}#history={raw_token}")
+    db.commit()
+    return generic
+
+
+@app.post("/stores/{slug}/order-history")
+def order_history(slug: str, data: OrderHistoryExchange, db: Session = Depends(get_db)):
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    token = db.get(OrderHistoryToken, token_digest(data.token))
+    expires = token.expires_at.replace(tzinfo=timezone.utc) if token and token.expires_at.tzinfo is None else (token.expires_at if token else None)
+    if not token or token.store_id != store.id or expires <= utcnow():
+        raise HTTPException(400, "This order history link is invalid or expired. Request a new one.")
+    # ponytail: capped at 100 newest, paginate if repeat buyers exceed it
+    orders = db.scalars(select(Order).options(joinedload(Order.items))
+                        .where(Order.store_id == store.id, Order.buyer_email == token.email)
+                        .order_by(Order.created_at.desc()).limit(100)).unique().all()
+    return {"orders": [{"order_number": o.order_number, "created_at": o.created_at.isoformat(), "status": o.status, "payment_status": o.payment_status,
+                        "currency": o.currency, "subtotal": float(o.subtotal), "shipping": float(o.shipping), "tax": float(o.tax),
+                        "discount": float(o.discount), "total": float(o.total),
+                        "items": [{"name": i.product_name, "quantity": i.quantity, "unit_price": float(i.unit_price)} for i in o.items]}
+                       for o in orders]}
+@app.post("/stores/{slug}/reviews", status_code=201)
+def submit_review(slug: str, data: ReviewCreate, request: Request, db: Session = Depends(get_db)):
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    text_body = data.text.strip()
+    if not text_body:
+        raise HTTPException(422, "Write a few words about the product")
+    # Same bucket as order tracking, so review submission cannot be used to brute-force order credentials.
+    record_order_lookup_attempt(store.id, request, db)
+    order = find_customer_order(db, store.id, data.order_number, data.email, data.phone)
+    if not order:
+        raise HTTPException(404, "Order could not be found. Check the details and try again.")
+    if order.status != "completed":
+        raise HTTPException(409, "Reviews open once the order is completed")
+    if data.product_id not in {item.product_id for item in order.items}:
+        raise HTTPException(404, "That product is not part of this order")
+    if db.scalar(select(Review.id).where(Review.order_id == order.id, Review.product_id == data.product_id)):
+        raise HTTPException(409, "You already reviewed this product")
+    review = Review(store_id=store.id, product_id=data.product_id, order_id=order.id, rating=data.rating, body=text_body,
+                    display_name=data.display_name or review_display_name(order.buyer_name), status="pending")
+    db.add(review)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "You already reviewed this product")
+    return {"id": review.id, "status": "pending"}
+
+
+@app.get("/stores/{slug}/reviews")
+def merchant_reviews(slug: str, status: str = "pending", limit: int = PAGE_LIMIT_DEFAULT, before_id: int | None = None,
+                     user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db, "manage_messages")
+    if status not in {"pending", "approved", "rejected", "all"}:
+        raise HTTPException(422, "Unsupported review status")
+    stmt = select(Review).options(joinedload(Review.product), joinedload(Review.order)).where(Review.store_id == store.id)
+    if status != "all":
+        stmt = stmt.where(Review.status == status)
+    reviews, next_id = keyset_page(db, stmt, Review.id, limit, before_id)
+    return {"items": [{"id": r.id, "product_id": r.product_id, "product_name": r.product.name, "order_number": r.order.order_number,
+                       "rating": r.rating, "text": r.body, "display_name": r.display_name, "status": r.status,
+                       "created_at": r.created_at.isoformat()} for r in reviews], "next_before_id": next_id}
+
+
+@app.patch("/stores/{slug}/reviews/{review_id}")
+def moderate_review(slug: str, review_id: int, status: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if status not in {"approved", "rejected"}:
+        raise HTTPException(422, "Unsupported review status")
+    store = owner_store(slug, user, db, "manage_messages")
+    review = db.scalar(select(Review).where(Review.id == review_id, Review.store_id == store.id))
+    if not review:
+        raise HTTPException(404, "Review not found")
+    if review.status != status:
+        review.status = status
+        audit(db, store, user, f"review.{status}", "review", review.id)
+        db.commit()
+    return {"id": review.id, "status": review.status}
+
+
+@app.get("/stores/{slug}/products/{product_id}/reviews")
+def public_product_reviews(slug: str, product_id: int, limit: int = 20, before_id: int | None = None, db: Session = Depends(get_db)):
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    # Joining Product hides reviews of unpublished products; a foreign product_id simply yields no rows.
+    reviews, next_id = keyset_page(db, select(Review).join(Product, Review.product_id == Product.id).where(
+        Review.store_id == store.id, Review.product_id == product_id, Review.status == "approved",
+        Product.store_id == store.id, Product.published.is_(True)), Review.id, limit, before_id)
+    return {"items": [{"display_name": r.display_name, "rating": r.rating, "text": r.body, "created_at": r.created_at.isoformat()} for r in reviews],
+            "next_before_id": next_id}
 
 
 @app.get("/stores/{slug}/analytics")
@@ -1222,6 +1700,7 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
     completed_count = db.scalar(
         select(func.count(Order.id)).where(*filters, Order.status == "completed")
     ) or 0
+    recovered = db.scalar(select(func.count(Order.id)).where(*filters, Order.recovered_from_reminder.is_(True))) or 0
     top_products = db.execute(
         select(
             OrderItem.product_name,
@@ -1244,7 +1723,7 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
     ).all())
     store_views = int(event_counts.get("store_view", 0))
     checkout_starts = int(event_counts.get("checkout_start", 0))
-    checkout_completes = int(event_counts.get("checkout_complete", 0))
+    checkout_completes = int(order_count)  # orders are server truth; the checkout_complete event is client-reported
     return {
         "currency": store.currency,
         "order_count": int(order_count),
@@ -1263,6 +1742,7 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
             "checkout_completes": checkout_completes,
             "checkout_completion_rate": round(checkout_completes / checkout_starts, 4) if checkout_starts else 0,
             "store_conversion_rate": round(checkout_completes / store_views, 4) if store_views else 0,
+            "recovered_orders": int(recovered),
         },
     }
 
@@ -1327,9 +1807,9 @@ def export_orders(slug: str, start_date: date | None = None, end_date: date | No
     if end_date:
         filters.append(Order.created_at < datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc))
     orders = db.scalars(select(Order).options(joinedload(Order.items)).where(*filters).order_by(Order.created_at.desc())).unique().all()
-    rows = [["order_number", "created_at", "status", "payment_method", "payment_status", "buyer_name", "buyer_email", "buyer_phone", "delivery_address", "currency", "subtotal", "shipping", "tax", "discount", "total", "items"]]
-    rows.extend([[o.order_number, o.created_at.isoformat(), o.status, o.payment_method, o.payment_status, o.buyer_name, o.buyer_email, o.buyer_phone,
-                  o.delivery_address, o.currency, o.subtotal, o.shipping, o.tax, o.discount, o.total,
+    rows = [["order_number", "created_at", "status", "payment_method", "payment_status", "courier", "tracking_number", "buyer_name", "buyer_email", "buyer_phone", "delivery_address", "currency", "subtotal", "shipping", "tax", "discount", "total", "advance_due", "items"]]
+    rows.extend([[o.order_number, o.created_at.isoformat(), o.status, o.payment_method, o.payment_status, o.courier or "", o.tracking_number or "", o.buyer_name, o.buyer_email, o.buyer_phone,
+                  o.delivery_address, o.currency, o.subtotal, o.shipping, o.tax, o.discount, o.total, o.advance_due or 0,
                   "; ".join(f"{i.product_name} x{i.quantity}" for i in o.items)] for o in orders])
     audit(db, store, user, "data.exported", "orders_csv", len(orders))
     db.commit()
@@ -1398,6 +1878,8 @@ async def import_products(slug: str, request: Request, user: User = Depends(curr
     db.flush()
     for product in normalized:
         audit(db, store, user, "product.imported", "product", product.id)
+        for stocked in [product, *product.variants]:
+            record_stock(db, store.id, stocked, "import", stocked.inventory, user)
     db.commit()
     return {"imported": len(normalized), "pending_images": pending_images}
 
@@ -1415,13 +1897,61 @@ def storefront_url(store: Store, base: str, product_id: int | None = None) -> st
     return f"{base}/store.html?slug={store.slug}" + (f"&product={product_id}" if product_id else "")
 
 
+def json_for_script(value) -> str:
+    """JSON that cannot close or open markup when embedded inside a <script> element."""
+    return json.dumps(value).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
 @app.get("/sitemap.xml")
 def sitemap(request: Request, db: Session = Depends(get_db)):
-    from html import escape
-    stores = db.scalars(select(Store).order_by(Store.slug)).all()
-    base = os.getenv("PUBLIC_APP_URL", str(request.base_url)).rstrip("/")
-    urls = [f"https://{store.custom_domain}/store.html" if store.custom_domain and not store.domain_verification_token
-            else f"{base}/store.html?slug={store.slug}" for store in stores]
+    # ponytail: one sitemap capped by the protocol at 50k URLs; switch to a sitemap index paged per store past that.
+    rows = db.execute(select(Store.slug, Store.custom_domain, Store.domain_verification_token, Product.id)
+                      .outerjoin(Product, (Product.store_id == Store.id) & Product.published.is_(True))
+                      .order_by(Store.slug, Product.id)).all()
+    base = os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/")
+    urls = []
+    for i, row in enumerate(rows):  # rows are (store, product|None) sorted by slug; the store URL leads each group
+        if not i or rows[i - 1].slug != row.slug:
+            urls.append(storefront_url(row, base))
+        if row.id:
+            urls.append(storefront_url(row, base, row.id))
     xml = '<?xml version="1.0" encoding="UTF-8"?>' + '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(
         f"<url><loc>{escape(url)}</loc></url>" for url in urls) + "</urlset>"
     return Response(content=xml, media_type="application/xml", headers={"Cache-Control": "public, max-age=300"})
+
+
+@app.get("/stores/{slug}/products/{product_id}/share", response_class=HTMLResponse)
+def product_share_page(slug: str, product_id: int, request: Request, db: Session = Depends(get_db)):
+    """Static preview page for link crawlers (WhatsApp/Facebook run no JS); browsers are redirected to the storefront."""
+    product = db.scalar(select(Product).join(Store).where(Store.slug == slug.lower(), Product.id == product_id, Product.published.is_(True)))
+    if not product:
+        raise HTTPException(404, "Product not found")
+    store = product.store
+    target = storefront_url(store, os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/"), product.id)
+    # Config origin + path only: request.url is http:// behind the proxy and echoes fbclid/utm, splitting OG objects.
+    share = os.getenv("API_PUBLIC_URL", "http://127.0.0.1:8000").rstrip("/") + request.url.path  # never the Host header: this page is publicly cached
+    image = media.public_url(product.image_key) if product.image_key else None
+    variants = product.variants
+    in_stock = any(v.inventory > 0 for v in variants) if variants else product.inventory > 0
+    # Mirrors the storefront card: first variant's price when set, else the product price.
+    price = f"{variants[0].price if variants and variants[0].price is not None else product.price:.2f}"
+    description = product.description or f"{product.name} from {store.name}"
+    ld = {"@context": "https://schema.org", "@type": "Product", "name": product.name, "description": description,
+          **({"image": [image]} if image else {}), "url": target,
+          "offers": {"@type": "Offer", "price": price, "priceCurrency": store.currency,
+                     "availability": f"https://schema.org/{'InStock' if in_stock else 'OutOfStock'}", "url": target}}
+    def e(value):
+        return escape(str(value), quote=True)
+
+    title = f"{product.name} · {store.name}"
+    summary = description if len(description) <= 200 else description[:200].rsplit(" ", 1)[0].rstrip() + "…"
+    image_meta = f'<meta property="og:image" content="{e(image)}"><meta name="twitter:image" content="{e(image)}">' if image else ""
+    html = (f'<!doctype html><html><head><meta charset="utf-8"><title>{e(title)}</title>'
+            f'<meta name="description" content="{e(summary)}"><meta property="og:type" content="product">'
+            f'<meta property="og:title" content="{e(title)}"><meta property="og:description" content="{e(summary)}">'
+            f'<meta property="og:url" content="{e(share)}">{image_meta}'
+            f'<meta property="product:price:amount" content="{e(price)}"><meta property="product:price:currency" content="{e(store.currency)}">'
+            f'<meta name="twitter:card" content="{"summary_large_image" if image else "summary"}"><meta name="twitter:title" content="{e(title)}">'
+            f'<link rel="canonical" href="{e(target)}"><script type="application/ld+json">{json_for_script(ld)}</script></head>'
+            f'<body><script>location.replace({json_for_script(target)})</script><a href="{e(target)}">View {e(product.name)}</a></body></html>')
+    return HTMLResponse(html, headers={"Cache-Control": "public, max-age=300"})

@@ -1,8 +1,17 @@
 const $ = selector => document.querySelector(selector);
 const API = window.API_BASE_URL || 'http://127.0.0.1:8000';
 let slug = new URLSearchParams(location.search).get('slug');
+// The emailed order-history token rides in the fragment (never sent to servers); strip it before loadStore copies the URL.
+const historyToken = new URLSearchParams(location.hash.slice(1)).get('history');
+if (historyToken) window.history.replaceState(null, '', location.pathname + location.search);
+const productParam = Number(new URLSearchParams(location.search).get('product')) || null;
 let store = null;
 let products = [];
+const known = new Map();
+let catalogNext = null;
+let catalogGen = 0;
+let focusedProduct = null;
+let searchTimer;
 let cart = [];
 let toastTimer;
 let lastOrder = null;
@@ -30,7 +39,7 @@ async function callIceServers() {
   try { return (await request('/config/calls')).ice_servers || [{urls:'stun:stun.l.google.com:19302'}]; }
   catch { return [{urls:'stun:stun.l.google.com:19302'}]; }
 }
-const money = value => new Intl.NumberFormat(undefined, { style: 'currency', currency: store?.currency || 'USD', maximumFractionDigits: 2 }).format(Number(value || 0));
+const money = (value, currency) => new Intl.NumberFormat(undefined, { style: 'currency', currency: currency || store?.currency || 'USD', maximumFractionDigits: 2 }).format(Number(value || 0));
 const cartKey = () => `marketday:cart:${slug}`;
 const orderKey = () => `marketday:order-key:${slug}`;
 function nextOrderKey() {
@@ -41,7 +50,37 @@ function nextOrderKey() {
   }
   return key;
 }
-function safe(value) { const span = document.createElement('span'); span.textContent = value ?? ''; return span.innerHTML; }
+const cartTokenKey = () => `marketday:cart-token:${slug}`;
+const cartConsentKey = () => `marketday:cart-consent:${slug}`;
+function cartToken() {
+  let token = localStorage.getItem(cartTokenKey());
+  if (!token) {
+    token = crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    localStorage.setItem(cartTokenKey(), token);
+  }
+  return token;
+}
+function syncRecoveryCart(event) {
+  if (!slug) return;
+  const form = $('#checkout-form'), consent = form.elements.cart_reminder_consent.checked, email = form.elements.buyer_email;
+  const items = cart.map(({ product_id, variant_id, quantity }) => ({ product_id, variant_id: variant_id || null, quantity }));
+  const existing = localStorage.getItem(cartTokenKey()), cleared = event?.target === email && !email.value.trim();
+  const path = `/stores/${encodeURIComponent(slug)}/carts`;
+  if (consent && items.length && !cleared && email.value && email.checkValidity()) {
+    localStorage.setItem(cartConsentKey(), '1');
+    request(path, { method: 'POST', body: JSON.stringify({ consent: true, email: email.value.trim(), cart_token: cartToken(), items }) }).catch(() => {});
+  } else if (existing && (!consent || !items.length || cleared)) { // withdrawn, emptied bag, or cleared email
+    // The token is kept until the server confirms, so the next bag change retries a failed withdrawal.
+    // The email, when known, also withdraws a bag first saved from another device.
+    const known = !cleared && email.value && email.checkValidity() ? email.value.trim() : undefined;
+    request(path, { method: 'POST', body: JSON.stringify({ consent: false, cart_token: existing, email: known }) })
+      .then(() => { localStorage.removeItem(cartTokenKey()); localStorage.removeItem(cartConsentKey()); })
+      .catch(() => notify('We could not stop your bag reminder. Please try again.'));
+  }
+}
+function safe(value) { const span = document.createElement('span'); span.textContent = value ?? ''; return span.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
+const stars = n => '★'.repeat(Math.round(n)) + '☆'.repeat(5 - Math.round(n));
+let trackingCreds = null;
 function notify(message) { const toast = $('#toast'); toast.textContent = message; toast.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2500); }
 async function request(path, options = {}) {
   const headers = new Headers(options.headers || {});
@@ -50,24 +89,64 @@ async function request(path, options = {}) {
   let response;
   try { response = await fetch(`${API}${path}`, {...options, headers}); } catch { throw new Error('Could not reach this shop. Please try again later.'); }
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.detail || 'Could not complete your request.');
+  if (!response.ok) { const d = body.detail; throw new Error(Array.isArray(d) ? (d[0]?.msg || 'Check the form and try again.') : (d || 'Could not complete your request.')); }
   return body;
 }
-function saveCart() { localStorage.setItem(cartKey(), JSON.stringify(cart)); updateBag(); }
+function saveCart() { localStorage.setItem(cartKey(), JSON.stringify(cart)); updateBag(); if (localStorage.getItem(cartTokenKey()) || $('#checkout-form').elements.cart_reminder_consent.checked) syncRecoveryCart(); }
 function updateBag() { $('#bag-count').textContent = cart.reduce((sum, item) => sum + item.quantity, 0); }
-function renderProducts(filter = '') {
-  const visible = products.filter(p => `${p.name} ${p.category}`.toLowerCase().includes(filter.toLowerCase()));
-  $('#shop-products').innerHTML = visible.length ? visible.map(p => {
+function catalogParams() {
+  const params = new URLSearchParams();
+  const q = $('#shop-search').value.trim(), category = $('#shop-category').value, sort = $('#shop-sort').value;
+  if (q) params.set('q', q);
+  if (category) params.set('category', category);
+  if (sort !== 'newest') params.set('sort', sort);
+  if ($('#shop-in-stock').checked) params.set('in_stock', 'true');
+  return params;
+}
+function syncUrl() {
+  // Rewrite only the filter keys so ?slug= (absent on custom domains) and utm_* survive.
+  const params = new URLSearchParams(location.search);
+  ['q', 'category', 'sort', 'in_stock'].forEach(key => params.delete(key));
+  catalogParams().forEach((value, key) => params.set(key, value));
+  history.replaceState(null, '', `${location.pathname}${String(params) ? `?${params}` : ''}${location.hash}`);
+}
+async function loadCatalog(more = false) {
+  if (more && !catalogNext) return;
+  const params = catalogParams();
+  if (!more) { catalogNext = null; $('#shop-more').hidden = true; syncUrl(); }
+  const gen = more ? catalogGen : ++catalogGen;
+  params.set('limit', '24');
+  if (more && catalogNext) Object.entries(catalogNext).forEach(([key, value]) => params.set(key, value));
+  const page = await request(`/stores/${encodeURIComponent(slug)}/catalog?${params}`);
+  if (gen !== catalogGen) return;
+  products = more ? products.concat(page.items) : page.items;
+  page.items.forEach(p => known.set(p.id, p));
+  catalogNext = page.next_before_id ? {before_id: page.next_before_id} : page.next_offset ? {offset: page.next_offset} : null;
+  $('#shop-more').hidden = !catalogNext;
+  renderProducts();
+}
+async function loadFocused() {
+  // A shared ?product= link may point past the first catalog page, so fetch that product by id.
+  if (!productParam) return;
+  const [item] = (await request(`/stores/${encodeURIComponent(slug)}/catalog?ids=${productParam}&limit=1`)).items;
+  focusedProduct = item || null;
+  if (item) known.set(item.id, item);
+}
+function renderProducts() {
+  const focused = focusedProduct && !String(catalogParams()) ? focusedProduct : null;
+  const visible = focused ? [focused] : products;
+  if (focused) $('#shop-more').hidden = true;
+  $('#shop-products').innerHTML = (focused ? `<a class="view-all" href="${new URLSearchParams(location.search).has('slug') ? `store.html?slug=${encodeURIComponent(slug)}` : 'store.html'}">View all products</a>` : '') + (visible.length ? visible.map(p => {
     const variants = p.variants || [];
     const firstStock = variants.length ? variants[0].inventory : p.inventory;
     const choices = variants.length ? `<label class="variant-choice">Option<select data-variant-for="${p.id}">${variants.map(v => `<option value="${v.id}" data-stock="${v.inventory}">${safe(v.name)} · ${money(v.price ?? p.price)} · ${v.inventory} left</option>`).join('')}</select></label>` : '';
     const soldOut = variants.length ? variants.every(v => v.inventory < 1) : p.inventory < 1;
-    return `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${firstStock < 5 && firstStock > 0 ? ` · only ${firstStock} left` : ''}</div><div class="product-price">${money(variants[0]?.price ?? p.price)}</div>${choices}<button class="buy-button" data-add="${p.id}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Sold out' : 'Add to bag'}</button></div></article>`;
-  }).join('') : '<div class="shop-error"><b>No products found.</b>Try another search or check back soon.</div>';
+    return `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${firstStock < 5 && firstStock > 0 ? ` · only ${firstStock} left` : ''}</div><div class="product-price">${money(variants[0]?.price ?? p.price)}</div>${p.rating?.count ? `<details class="product-reviews" data-reviews-for="${p.id}"><summary><span aria-label="${p.rating.average} out of 5">${stars(p.rating.average)}</span> ${p.rating.count} review${p.rating.count === 1 ? '' : 's'}</summary><div></div></details>` : ''}${choices}<button class="buy-button" data-add="${p.id}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Sold out' : 'Add to bag'}</button><button type="button" class="share-button" data-share="${p.id}">Share</button></div></article>`;
+  }).join('') : '<div class="shop-error"><b>No products found.</b>Try another search or check back soon.</div>');
 }
 function renderCart() {
   const lines = cart.map(row => {
-    const product = products.find(p => p.id === row.product_id);
+    const product = known.get(row.product_id);
     const variant = product?.variants?.find(v => v.id === row.variant_id);
     return { ...row, product, variant, unitPrice: variant?.price ?? product?.price ?? 0 };
   }).filter(row => row.product);
@@ -90,15 +169,38 @@ async function loadStore() {
   store = await request(`/stores/${encodeURIComponent(slug)}`);
   document.body.dataset.palette = store.palette || 'sage';
   document.body.dataset.template = store.template || 'botanical';
-  products = store.products || [];
   $('#shop-name').textContent = store.name; $('#shop-owner').textContent = store.name;
   $('#shop-description').textContent = store.description || 'Thoughtfully chosen things, made to be part of your everyday.';
   $('#about-copy').textContent = store.description || `Welcome to ${store.name}. Take a look around and find something that feels just right.`;
   document.title = store.seo_title || `${store.name} · Marketday`;
   document.querySelector('meta[name="description"]').content = store.seo_description || store.description || `Shop ${store.name} on Marketday.`;
   let canonical = document.querySelector('link[rel="canonical"]'); if (!canonical) { canonical = document.createElement('link'); canonical.rel = 'canonical'; document.head.append(canonical); } canonical.href = location.href;
-  cart = JSON.parse(localStorage.getItem(cartKey()) || '[]').filter(line => products.some(p => p.id === line.product_id));
-  saveCart(); renderProducts();
+  (store.categories || []).forEach(category => $('#shop-category').append(new Option(category, category)));
+  const query = new URLSearchParams(location.search);
+  $('#shop-search').value = query.get('q') || '';
+  const pick = (select, value) => { if ([...select.options].some(option => option.value === value)) select.value = value; };
+  pick($('#shop-category'), query.get('category')); pick($('#shop-sort'), query.get('sort'));
+  $('#shop-in-stock').checked = query.get('in_stock') === 'true';
+  // The bag can hold products that are not on the first catalog page, so look them up by id.
+  // ponytail: one lookup of at most 200 ids (the API cap); lines past that are dropped, batch the lookup if bags ever get that big.
+  const saved = JSON.parse(localStorage.getItem(cartKey()) || '[]');
+  const ids = [...new Set(saved.map(line => line.product_id))].filter(Number.isInteger).slice(0, 200);
+  if (ids.length) (await request(`/stores/${encodeURIComponent(slug)}/catalog?${new URLSearchParams([...ids.map(id => ['ids', id]), ['limit', '200']])}`)).items.forEach(p => known.set(p.id, p));
+  await loadFocused();
+  const focused = focusedProduct;
+  if (focused) {
+    const price = focused.variants?.[0]?.price ?? focused.price, inStock = focused.variants?.length ? focused.variants.some(v => v.inventory > 0) : focused.inventory > 0;
+    document.title = `${focused.name} · ${store.name}`;
+    document.querySelector('meta[name="description"]').content = focused.description || `${focused.name} from ${store.name}`;
+    const ld = document.createElement('script'); ld.type = 'application/ld+json';
+    ld.textContent = JSON.stringify({'@context':'https://schema.org', '@type':'Product', name:focused.name, description:focused.description || `${focused.name} from ${store.name}`, ...(focused.image_url ? {image:[focused.image_url]} : {}), url:location.href,
+      offers:{'@type':'Offer', price:Number(price).toFixed(2), priceCurrency:store.currency, availability:`https://schema.org/${inStock ? 'InStock' : 'OutOfStock'}`, url:location.href}});
+    document.head.append(ld);
+  }
+  cart = saved.filter(line => known.has(line.product_id));
+  // Restore consent so unticking after a reload still withdraws the saved bag.
+  $('#checkout-form').elements.cart_reminder_consent.checked = Boolean(localStorage.getItem(cartTokenKey()) && localStorage.getItem(cartConsentKey()));
+  saveCart(); await loadCatalog();
   recordEvent('store_view');
 }
 
@@ -130,9 +232,19 @@ $('#customer-chat-form').addEventListener('submit', async event => {
   catch(error) { notify(error.message); }
 });
 $('#customer-chat-dialog').addEventListener('close', () => {});
-$('#shop-products').addEventListener('click', event => {
+$('#shop-products').addEventListener('click', async event => {
+  const share = event.target.closest('[data-share]');
+  if (share) {
+    const item = known.get(Number(share.dataset.share)); if (!item) return;
+    const url = `${API}/stores/${encodeURIComponent(slug)}/products/${item.id}/share`;
+    try {
+      if (navigator.share) await navigator.share({url, title: item.name});
+      else { await navigator.clipboard.writeText(url); notify('Link copied.'); }
+    } catch (error) { if (error.name !== 'AbortError') notify('Could not share this product.'); }
+    return;
+  }
   const button = event.target.closest('[data-add]'); if (!button) return;
-  const id = Number(button.dataset.add); const product = products.find(p => p.id === id); if (!product) return;
+  const id = Number(button.dataset.add); const product = known.get(id); if (!product) return;
   const selector = document.querySelector(`[data-variant-for="${id}"]`);
   const variantId = selector ? Number(selector.value) : null;
   const variant = product.variants?.find(v => v.id === variantId);
@@ -143,23 +255,45 @@ $('#shop-products').addEventListener('click', event => {
   if (row) row.quantity = quantity; else cart.push({ product_id: id, variant_id: variantId, quantity });
   saveCart(); recordEvent('cart_add', id); notify('Added to your bag.');
 });
-$('#shop-search').addEventListener('input', event => renderProducts(event.target.value));
+const reloadCatalog = () => loadCatalog().catch(error => notify(error.message));
+$('#shop-search').addEventListener('input', () => { $('#shop-more').hidden = true; clearTimeout(searchTimer); searchTimer = setTimeout(reloadCatalog, 250); });
+['#shop-category', '#shop-sort', '#shop-in-stock'].forEach(selector => $(selector).addEventListener('change', reloadCatalog));
+$('#shop-more').addEventListener('click', async event => {
+  const button = event.currentTarget; button.disabled = true;
+  try { await loadCatalog(true); } catch (error) { notify(error.message); } finally { button.disabled = false; }
+});
+// 'toggle' does not bubble, so listen in the capture phase; each card loads its approved reviews once.
+document.addEventListener('toggle', async event => {
+  const details = event.target;
+  if (!details.matches?.('details[data-reviews-for]') || !details.open || details.dataset.loaded) return;
+  details.dataset.loaded = '1';
+  const list = details.querySelector('div');
+  try {
+    const page = await request(`/stores/${encodeURIComponent(slug)}/products/${details.dataset.reviewsFor}/reviews`);
+    list.innerHTML = page.items.map(r => `<p>${stars(r.rating)} <b>${safe(r.display_name)}</b> ${safe(r.text)}</p>`).join('');
+  } catch (error) { delete details.dataset.loaded; list.textContent = error.message; }
+}, true);
 $('#bag-open').addEventListener('click', () => { renderCart(); $('#checkout-error').textContent = ''; $('#checkout-dialog').showModal(); if (cart.length) recordEvent('checkout_start'); });
 $('#checkout-close').addEventListener('click', () => $('#checkout-dialog').close());
 $('#cart-lines').addEventListener('click', event => { const button = event.target.closest('[data-remove]'); if (!button) return; cart = cart.filter(line => !(line.product_id === Number(button.dataset.remove) && String(line.variant_id || '') === button.dataset.variant)); saveCart(); renderCart(); });
 $('#checkout-form').addEventListener('submit', async event => {
   event.preventDefault(); $('#checkout-error').textContent = '';
   const form = new FormData(event.currentTarget);
-  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), discount_code: form.get('discount_code').trim() || null, idempotency_key: nextOrderKey(), items: cart.map(({ product_id, variant_id, quantity }) => ({ product_id, variant_id: variant_id || null, quantity })) };
+  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), discount_code: form.get('discount_code').trim() || null, idempotency_key: nextOrderKey(), cart_token: localStorage.getItem(cartTokenKey()), items: cart.map(({ product_id, variant_id, quantity }) => ({ product_id, variant_id: variant_id || null, quantity })) };
   const button = $('#checkout-form button[type="submit"]'); button.disabled = true;
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     lastOrder = {...payload, order_number:result.order_number};
     recordEvent('checkout_complete');
-    cart = []; sessionStorage.removeItem(orderKey()); saveCart(); $('#checkout-dialog').close(); $('#confirmation-message').textContent = `Order ${result.order_number} was placed for ${money(result.total)}. Pay cash when your order is delivered.`; $('#confirmation-dialog').showModal();
-    request(`/stores/${encodeURIComponent(slug)}`).then(updated => { store = updated; products = store.products || []; renderProducts($('#shop-search').value); }).catch(() => {});
+    cart = []; sessionStorage.removeItem(orderKey()); localStorage.removeItem(cartTokenKey()); localStorage.removeItem(cartConsentKey()); saveCart(); $('#checkout-dialog').close(); const advance = result.advance_due > 0;
+    $('#confirmation-message').textContent = advance ? `Order ${result.order_number} was placed for ${money(result.total)}. The store will contact you to confirm before shipping. Send an advance of ${money(result.advance_due)} using the details below; pay the rest on delivery.` : `Order ${result.order_number} was placed for ${money(result.total)}. The store will contact you to confirm before shipping. Pay cash when your order is delivered.`;
+    $('#confirmation-advance').textContent = advance ? (result.advance_instructions || 'The shop will contact you with payment details.') : ''; $('#confirmation-advance').hidden = !advance; $('#confirmation-dialog').showModal();
+    // Refresh stock on the focused product and the listing.
+    loadFocused().then(() => loadCatalog()).catch(() => {});
   } catch (error) { $('#checkout-error').textContent = error.message; } finally { button.disabled = false; }
 });
+$('#checkout-form').elements.cart_reminder_consent.addEventListener('change', syncRecoveryCart);
+$('#checkout-form').elements.buyer_email.addEventListener('change', syncRecoveryCart);
 $('#confirmation-close').addEventListener('click', () => $('#confirmation-dialog').close());
 
 $('#tracking-form').addEventListener('submit', async event => {
@@ -177,12 +311,49 @@ $('#tracking-form').addEventListener('submit', async event => {
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders/track?${query}`);
     const resultNode = $('#tracking-result');
-    resultNode.textContent = `Order ${result.order_number} · ${result.status} · ${money(result.total)} · ${new Date(result.created_at).toLocaleDateString()}`;
+    resultNode.textContent = `Order ${result.order_number} · ${statusLabel(result.status)} ·${money(result.total, result.currency)} · ${new Date(result.created_at).toLocaleDateString()}`;
+    if (result.tracking_number || result.courier) resultNode.textContent += ` · ${[result.courier, result.tracking_number].filter(Boolean).join(' ')}`;
+    trackingCreds = Object.fromEntries(query);
+    // One form per product even when the order holds several variants of it.
+    const reviewable = result.items.filter((item, index, all) => item.product_id && all.findIndex(other => other.product_id === item.product_id) === index);
+    if (result.status === 'completed') resultNode.insertAdjacentHTML('beforeend', reviewable.map(item => `<form class="review-form" data-product="${item.product_id}"><b>${safe(item.name)}</b><label>Name shown with your review<input name="display_name" maxlength="40" /></label><small>Shown publicly with your review.</small><label>Rating for ${safe(item.name)}<select name="rating">${[5,4,3,2,1].map(n => `<option value="${n}">${stars(n)} ${n}</option>`).join('')}</select></label><label>Your review of ${safe(item.name)}<textarea name="text" required maxlength="1000" rows="3"></textarea></label><button class="button dark" type="submit">Write a review</button><small role="status"></small></form>`).join(''));
+    // Prefill via the DOM, not the HTML string: safe() does not escape quotes, so an attribute would allow breakout.
+    resultNode.querySelectorAll('.review-form [name=display_name]').forEach(input => { input.value = result.review_name || ''; });
   } catch (error) {
     $('#tracking-error').textContent = error.message;
   } finally {
     button.disabled = false;
   }
+});
+$('#history-request').addEventListener('click', async event => {
+  const input = $('#tracking-form [name="email"]'), button = event.currentTarget;
+  if (!input.reportValidity()) return;
+  button.disabled = true;
+  try {
+    const result = await request(`/stores/${encodeURIComponent(slug)}/order-history/request`, { method: 'POST', body: JSON.stringify({ email: input.value.trim() }) });
+    notify(result.message);
+  } catch (error) { notify(error.message); }
+  finally { button.disabled = false; }
+});
+function statusLabel(status) {
+  return ({ unconfirmed: 'awaiting confirmation', pending: 'received' })[status] || status;
+}
+async function showOrderHistory(token) {
+  const node = $('#history-result');
+  try {
+    const { orders } = await request(`/stores/${encodeURIComponent(slug)}/order-history`, { method: 'POST', body: JSON.stringify({ token }) });
+    node.innerHTML = `<h3>Your orders</h3>${orders.length ? orders.map(o => `<div class="cart-line"><span><b>Order ${safe(o.order_number)}</b> · ${safe(new Date(o.created_at).toLocaleDateString())} · ${safe(statusLabel(o.status))}<br><small>${o.items.map(i => `${safe(i.name)} × ${safe(i.quantity)}`).join(', ')}</small></span><span>${safe(money(o.total, o.currency))}</span></div>`).join('') : '<div class="empty-products">No orders found.</div>'}`;
+  } catch (error) { $('#tracking-error').textContent = error.message; }
+  $('#tracking-form').scrollIntoView({ behavior: 'smooth' });
+}
+$('#tracking-result').addEventListener('submit', async event => {
+  const form = event.target.closest('.review-form'); if (!form || !trackingCreds) return;
+  event.preventDefault();
+  const data = new FormData(form); const button = form.querySelector('button'); button.disabled = true;
+  try {
+    await request(`/stores/${encodeURIComponent(slug)}/reviews`, {method:'POST', body:JSON.stringify({...trackingCreds, product_id:Number(form.dataset.product), rating:Number(data.get('rating')), text:String(data.get('text')).trim(), display_name:String(data.get('display_name')).trim() || null})});
+    form.replaceWith(Object.assign(document.createElement('p'), {textContent:'Thanks - your review will appear once the shop approves it.'}));
+  } catch (error) { form.querySelector('small[role="status"]').textContent = error.message; button.disabled = false; }
 });
 
 function customerCallSignal(payload) {
@@ -246,4 +417,14 @@ $('#customer-call-video').addEventListener('click',()=>joinCustomerCall('video')
 $('#customer-chat-dialog').addEventListener('close',()=>endCustomerCall());
 setInterval(pollIncomingCustomerCall,2500);
 
-loadStore().catch(error => { document.title = 'Store unavailable · Marketday'; $('#shop-name').textContent = 'Shop unavailable'; $('#shop-description').textContent = error.message; $('#shop-products').innerHTML = `<div class="shop-error"><b>We could not open this shop.</b>${safe(error.message)}</div>`; });
+// Read from the fragment, which never reaches server logs or a Referer header.
+const unsubscribeToken = new URLSearchParams(location.hash.slice(1)).get('cart_unsubscribe');
+if (unsubscribeToken) {
+  // Handled before and apart from the store, so the link works after a rename or deletion. The emailed link only opens the page;
+  // deleting needs this POST, so mail scanners that prefetch links cannot unsubscribe.
+  const showResult = message => { notify(message); if (!slug) { $('#shop-name').textContent = 'Marketday'; $('#shop-description').textContent = message; } };
+  request('/carts/unsubscribe', { method: 'POST', body: JSON.stringify({ token: unsubscribeToken }) })
+    .then(() => showResult('Bag reminders are stopped for this email at all Marketday shops.')).catch(error => showResult(error.message));
+  history.replaceState(null, '', location.pathname + location.search);
+}
+if (!unsubscribeToken || slug) loadStore().then(() => historyToken && showOrderHistory(historyToken)).catch(error => { document.title = 'Store unavailable · Marketday'; $('#shop-name').textContent = 'Shop unavailable'; $('#shop-description').textContent = error.message; $('#shop-products').innerHTML = `<div class="shop-error"><b>We could not open this shop.</b>${safe(error.message)}</div>`; });
