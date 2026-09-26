@@ -50,6 +50,7 @@ class Store(Base):
     owner: Mapped[User] = relationship(back_populates="stores")
     products: Mapped[list["Product"]] = relationship(back_populates="store", cascade="all, delete-orphan")
     orders: Mapped[list["Order"]] = relationship(back_populates="store", cascade="all, delete-orphan")
+    customers: Mapped[list["Customer"]] = relationship(cascade="all, delete-orphan")
 
 
 class Product(Base):
@@ -347,3 +348,43 @@ class StorefrontEvent(Base):
     event_type: Mapped[str] = mapped_column(String(40), index=True)
     product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
+
+
+class Customer(Base):
+    """A shopper's optional account. Scoped to one store, so the same email can shop at many shops."""
+    __tablename__ = "customers"
+    __table_args__ = (UniqueConstraint("store_id", "email"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
+    email: Mapped[str] = mapped_column(String(254), index=True)
+    password_hash: Mapped[str] = mapped_column(String(256))
+    name: Mapped[str] = mapped_column(String(120), default="")
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    addresses: Mapped[list["CustomerAddress"]] = relationship(back_populates="customer", cascade="all, delete-orphan", order_by="CustomerAddress.id")
+    tokens: Mapped[list["CustomerToken"]] = relationship(cascade="all, delete-orphan")
+
+
+class CustomerToken(Base):
+    """Sessions, email-verification and password-reset tokens for customers, split by purpose."""
+    __tablename__ = "customer_tokens"
+    __table_args__ = (Index("ix_customer_tokens_customer_purpose", "customer_id", "purpose"),)
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id", ondelete="CASCADE"), index=True)
+    purpose: Mapped[str] = mapped_column(String(16))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+class CustomerAddress(Base):
+    __tablename__ = "customer_addresses"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id", ondelete="CASCADE"), index=True)
+    label: Mapped[str] = mapped_column(String(40), default="")
+    recipient_name: Mapped[str] = mapped_column(String(120))
+    phone: Mapped[str] = mapped_column(String(40), default="")
+    address: Mapped[str] = mapped_column(String(500))
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    customer: Mapped[Customer] = relationship(back_populates="addresses")
