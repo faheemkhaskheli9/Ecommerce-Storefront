@@ -1,8 +1,8 @@
 import media
 import json
 import main as api_main
-from models import EmailOutbox
-from sqlalchemy import select
+from models import AuthAttempt, EmailOutbox
+from sqlalchemy import func, select
 from conftest import merchant, product, store
 
 
@@ -262,6 +262,137 @@ def test_customer_order_lookup_is_rate_limited(client):
     limited = client.get(path, params={"order_number":"MISSING1","email":"buyer@example.com","phone":"555"})
     assert limited.status_code == 429
     assert limited.headers["retry-after"] == "900"
+
+
+def test_login_is_rate_limited_per_email_and_ip_without_leaking_existence(client, monkeypatch):
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "login-ip", (100, 900))  # isolate the per-email-per-ip bucket
+    merchant(client)
+    for email in ("owner@example.com", "missing@example.com"):
+        for _ in range(10):
+            assert client.post("/auth/login", json={"email": email, "password": "wrong-password-00"}).status_code == 401
+    limited = client.post("/auth/login", json={"email": "owner@example.com", "password": "correct-horse-30"})
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"] == "900"
+    assert client.post("/auth/login", json={"email": "MISSING@example.com", "password": "wrong-password-00"}).status_code == 429
+
+
+def test_login_ip_limit_spans_emails(client):
+    for index in range(20):
+        assert client.post("/auth/login", json={"email": f"nobody{index}@example.com", "password": "wrong-password-00"}).status_code == 401
+    assert client.post("/auth/login", json={"email": "fresh@example.com", "password": "wrong-password-00"}).status_code == 429
+
+
+def test_successful_login_does_not_consume_and_resets_email_budget(client):
+    merchant(client)
+    for attempt in [("wrong-password-00", 401)] * 9 + [("correct-horse-30", 200)] + [("wrong-password-00", 401)] * 9:
+        password, expected = attempt
+        assert client.post("/auth/login", json={"email": "owner@example.com", "password": password}).status_code == expected
+
+
+def test_register_is_rate_limited_per_ip(client):
+    for index in range(10):
+        merchant(client, f"owner{index}@example.com")
+    limited = client.post("/auth/register", json={"email": "late@example.com", "password": "correct-horse-30"})
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"] == "3600"
+
+
+def test_password_reset_request_is_rate_limited_before_lookup(client):
+    merchant(client)
+    for index in range(10):
+        email = "owner@example.com" if index % 2 else f"missing{index}@example.com"
+        assert client.post("/auth/password-reset/request", json={"email": email}).status_code == 200
+    for email in ("owner@example.com", "missing@example.com"):
+        assert client.post("/auth/password-reset/request", json={"email": email}).status_code == 429
+
+
+def test_client_ip_prefers_trusted_headers_only_in_production(monkeypatch):
+    from starlette.requests import Request
+
+    def request(*headers):
+        return Request({"type": "http", "headers": [(name.encode(), value.encode()) for name, value in headers], "client": ("10.0.0.1", 1234)})
+
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    assert api_main.client_ip(request(("cf-connecting-ip", " 9.9.9.9 "), ("x-forwarded-for", "6.6.6.6, 1.2.3.4"))) == "9.9.9.9"
+    assert api_main.client_ip(request(("x-forwarded-for", "6.6.6.6, 1.2.3.4"))) == "1.2.3.4"
+    assert api_main.client_ip(request()) == "10.0.0.1"
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.delenv("RENDER", raising=False)
+    assert api_main.client_ip(request(("cf-connecting-ip", "9.9.9.9"), ("x-forwarded-for", "6.6.6.6"))) == "10.0.0.1"
+    monkeypatch.delenv("ENVIRONMENT")
+    monkeypatch.setenv("RENDER", "true")  # a Render deploy missing ENVIRONMENT must still see real client IPs
+    assert api_main.client_ip(request(("cf-connecting-ip", "9.9.9.9"))) == "9.9.9.9"
+    assert api_main.client_ip(request(("x-forwarded-for", "6.6.6.6, 1.2.3.4"))) == "1.2.3.4"
+
+
+def test_attacker_elsewhere_cannot_lock_owner_out(client, monkeypatch):
+    merchant(client)
+    monkeypatch.setattr(api_main, "client_ip", lambda request: "10.0.0.1")
+    for _ in range(10):
+        assert client.post("/auth/login", json={"email": "owner@example.com", "password": "wrong-password-00"}).status_code == 401
+    assert client.post("/auth/login", json={"email": "owner@example.com", "password": "correct-horse-30"}).status_code == 429
+    monkeypatch.setattr(api_main, "client_ip", lambda request: "10.0.0.2")
+    assert client.post("/auth/login", json={"email": "owner@example.com", "password": "correct-horse-30"}).status_code == 200
+
+
+def rotating_ips(monkeypatch):
+    counter = iter(range(1, 10_000))
+    monkeypatch.setattr(api_main, "client_ip", lambda request: f"10.1.0.{next(counter)}")
+
+
+def test_login_email_ceiling_stops_distributed_spraying(client, monkeypatch):
+    merchant(client)
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "login-email", (3, 900))
+    rotating_ips(monkeypatch)
+    for _ in range(3):
+        assert client.post("/auth/login", json={"email": "owner@example.com", "password": "wrong-password-00"}).status_code == 401
+    assert client.post("/auth/login", json={"email": "owner@example.com", "password": "correct-horse-30"}).status_code == 429
+
+
+def test_password_reset_clears_login_email_ceiling(client, monkeypatch):
+    merchant(client)
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "login-email", (3, 900))
+    rotating_ips(monkeypatch)
+    for _ in range(3):
+        client.post("/auth/login", json={"email": "owner@example.com", "password": "wrong-password-00"})
+    assert client.post("/auth/login", json={"email": "owner@example.com", "password": "correct-horse-30"}).status_code == 429
+    assert client.post("/auth/password-reset/request", json={"email": "owner@example.com"}).status_code == 200
+    with client.test_session_factory() as db:
+        message = db.scalar(select(EmailOutbox).where(EmailOutbox.recipient == "owner@example.com", EmailOutbox.event_key.like("password-reset:%")))
+        token = message.body.split("token=", 1)[1].split()[0]
+    assert client.post("/auth/password-reset/confirm", json={"token": token, "new_password": "new-secure-password-44"}).status_code == 204
+    assert client.post("/auth/login", json={"email": "owner@example.com", "password": "new-secure-password-44"}).status_code == 200
+
+
+def test_email_verification_request_is_rate_limited_per_user(client):
+    headers = merchant(client)
+    for _ in range(5):
+        assert client.post("/auth/email-verification/request", headers=headers).status_code == 200
+    assert client.post("/auth/email-verification/request", headers=headers).status_code == 429
+
+
+def test_rate_limited_login_records_no_attempt(client):
+    merchant(client)
+    for _ in range(10):
+        client.post("/auth/login", json={"email": "owner@example.com", "password": "wrong-password-00"})
+    with client.test_session_factory() as db:
+        before = db.scalar(select(func.count(AuthAttempt.id)))
+    assert client.post("/auth/login", json={"email": "owner@example.com", "password": "wrong-password-00"}).status_code == 429
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count(AuthAttempt.id))) == before
+
+
+def test_order_lookup_buckets_follow_forwarded_ip_in_production(client, monkeypatch):
+    owner = merchant(client)
+    shop = store(client, owner)
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    path = f"/stores/{shop['slug']}/orders/track"
+    params = {"order_number": "MISSING1", "email": "buyer@example.com", "phone": "555"}
+    for _ in range(10):
+        assert client.get(path, params=params, headers={"X-Forwarded-For": "7.7.7.7"}).status_code == 404
+    assert client.get(path, params=params, headers={"X-Forwarded-For": "7.7.7.7"}).status_code == 429
+    assert client.get(path, params=params, headers={"X-Forwarded-For": "8.8.8.8"}).status_code == 404
 
 
 def test_private_order_conversation_and_call_signaling_are_tenant_scoped(client):

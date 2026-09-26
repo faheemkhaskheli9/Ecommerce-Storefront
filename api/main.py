@@ -18,7 +18,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, joinedload
 
 from database import SessionLocal, get_db
-from models import AuditLog, CallSignal, Conversation, EmailOutbox, EmailVerificationToken, LoginSession, Message, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
+from models import AuditLog, AuthAttempt, CallSignal, Conversation, EmailOutbox, EmailVerificationToken, LoginSession, Message, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
 from schemas import CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCreate, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate
 import media
 import uuid
@@ -34,6 +34,8 @@ ROLE_PERMISSIONS = {
     "fulfillment": {"manage_products", "manage_orders", "view_analytics"},
     "support": {"manage_orders", "manage_messages"},
 }
+# scope -> (max attempts, window seconds)
+AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900)}
 if os.getenv("ENVIRONMENT", "development").lower() == "production":
     signing_key = os.getenv("MEDIA_SIGNING_KEY", "")
     if len(signing_key.encode()) < 32:
@@ -212,7 +214,8 @@ def call_config():
 
 
 @app.post("/auth/register", status_code=201)
-def register(data: Credentials, response: Response, db: Session = Depends(get_db)):
+def register(data: Credentials, request: Request, response: Response, db: Session = Depends(get_db)):
+    record_auth_attempts(db, enforce_auth_limit(db, "register-ip", client_ip(request)))
     if db.scalar(select(User.id).where(User.email == data.email)):
         raise HTTPException(409, "An account with this email already exists")
     user = User(email=data.email, password_hash=hash_password(data.password))
@@ -227,10 +230,17 @@ def register(data: Credentials, response: Response, db: Session = Depends(get_db
 
 
 @app.post("/auth/login")
-def login(data: Credentials, response: Response, db: Session = Depends(get_db)):
+def login(data: Credentials, request: Request, response: Response, db: Session = Depends(get_db)):
+    # All buckets are checked before PBKDF2 so a locked-out request never reveals whether the password was right.
+    # The strict bucket is per account per source, so an attacker elsewhere cannot lock the owner out; the loose
+    # per-email ceiling (cleared by a password reset) caps distributed spraying.
+    ip = client_ip(request)
+    keys = [enforce_auth_limit(db, "login-ip", ip), enforce_auth_limit(db, "login-email-ip", f"{data.email}|{ip}"), enforce_auth_limit(db, "login-email", data.email)]
     user = db.scalar(select(User).where(User.email == data.email))
     if not user or not verify_password(data.password, user.password_hash):
+        record_auth_attempts(db, *keys)
         raise HTTPException(401, "Email or password is incorrect")
+    db.query(AuthAttempt).filter(AuthAttempt.key_hash == keys[1]).delete(synchronize_session=False)
     raw_token = secrets.token_urlsafe(32)
     db.add(LoginSession(token_hash=token_digest(raw_token), user_id=user.id, expires_at=utcnow() + timedelta(days=SESSION_DAYS)))
     db.commit()
@@ -242,6 +252,7 @@ def login(data: Credentials, response: Response, db: Session = Depends(get_db)):
 def request_email_verification(user: User = Depends(current_user), db: Session = Depends(get_db)):
     if user.email_verified_at:
         return {"email_verified": True}
+    record_auth_attempts(db, enforce_auth_limit(db, "verify-user", str(user.id)))
     now = utcnow()
     recent = db.scalar(select(EmailOutbox.id).where(
         EmailOutbox.event_key.like(f"email-verification:{user.id}:%"),
@@ -270,8 +281,9 @@ def confirm_email_verification(data: EmailVerificationConfirm, db: Session = Dep
 
 
 @app.post("/auth/password-reset/request")
-def request_password_reset(data: PasswordResetRequest, db: Session = Depends(get_db)):
+def request_password_reset(data: PasswordResetRequest, request: Request, db: Session = Depends(get_db)):
     """Queue a one-time reset link without revealing whether the email is registered."""
+    record_auth_attempts(db, enforce_auth_limit(db, "reset-ip", client_ip(request)))
     generic = {"message": "If an account exists for that email, a reset link will be sent."}
     user = db.scalar(select(User).where(User.email == data.email))
     if not user:
@@ -320,6 +332,7 @@ def confirm_password_reset(data: PasswordResetConfirm, db: Session = Depends(get
     token.used_at = utcnow()
     user.password_hash = hash_password(data.new_password)
     db.query(LoginSession).filter(LoginSession.user_id == user.id).delete()
+    db.query(AuthAttempt).filter(AuthAttempt.key_hash == auth_key("login-email", user.email)).delete(synchronize_session=False)
     db.commit()
     return Response(status_code=204)
 
@@ -787,10 +800,52 @@ def update_order_status(slug: str, order_number: str, status: str, user: User = 
     return {"order_number": order.order_number, "status": order.status}
 
 
+def client_ip(request: Request) -> str:
+    # On Render (RENDER=true is set on its services) the browser calls the API directly on onrender.com and
+    # request.client is Render's proxy, so the socket peer would put every visitor in one bucket. Render's edge
+    # was observed to run on Cloudflare, which always overwrites CF-Connecting-IP; Render also appends the
+    # connecting IP to X-Forwarded-For, so only its rightmost entry is trustworthy (the leftmost is
+    # client-controlled). Elsewhere headers are spoofable, so use the socket peer.
+    # ponytail: this topology is unverified from the repo; confirm with a live probe (send a spoofed
+    # CF-Connecting-IP and check it is not honoured). If the edge changes, per-IP buckets may become spoofable
+    # or collapse to one shared proxy IP; the per-email login limits are IP-independent.
+    if os.getenv("ENVIRONMENT", "development").lower() == "production" or os.getenv("RENDER"):
+        if cf_ip := request.headers.get("cf-connecting-ip", "").strip():
+            return cf_ip
+        forwarded = [part.strip() for part in request.headers.get("x-forwarded-for", "").split(",") if part.strip()]
+        if forwarded:
+            return forwarded[-1]
+    return request.client.host if request.client else "unknown"
+
+
+def throttle_digest(value: str) -> str:
+    return hmac.new(os.getenv("MEDIA_SIGNING_KEY", "local-development-order-lookup-key").encode(), value.encode(), hashlib.sha256).hexdigest()
+
+
+def enforce_auth_limit(db: Session, scope: str, value: str) -> str:
+    """Raise 429 when the scope/value bucket is exhausted; return its key for record_auth_attempts."""
+    # ponytail: count-then-insert is not atomic; concurrent bursts can overshoot by the concurrency level. Use SELECT ... FOR UPDATE / a counter row if that matters.
+    limit, window = AUTH_RATE_LIMITS[scope]
+    key = auth_key(scope, value)
+    attempts = db.scalar(select(func.count(AuthAttempt.id)).where(AuthAttempt.key_hash == key, AuthAttempt.attempted_at >= utcnow() - timedelta(seconds=window))) or 0
+    if attempts >= limit:
+        raise HTTPException(429, "Too many attempts. Try again later.", headers={"Retry-After": str(window)})
+    return key
+
+
+def auth_key(scope: str, value: str) -> str:
+    return throttle_digest(f"auth:{scope}:{value}")
+
+
+def record_auth_attempts(db: Session, *keys: str) -> None:
+    now = utcnow()
+    db.query(AuthAttempt).filter(AuthAttempt.attempted_at < now - timedelta(days=1)).delete(synchronize_session=False)
+    db.add_all(AuthAttempt(key_hash=key, attempted_at=now) for key in keys)
+    db.commit()
+
+
 def record_order_lookup_attempt(store_id: int, request: Request, db: Session) -> None:
-    remote = request.client.host if request.client else "unknown"
-    signing_key = os.getenv("MEDIA_SIGNING_KEY", "local-development-order-lookup-key").encode()
-    client_hash = hmac.new(signing_key, f"{store_id}:{remote}".encode(), hashlib.sha256).hexdigest()
+    client_hash = throttle_digest(f"{store_id}:{client_ip(request)}")
     now = utcnow()
     window_start = now - timedelta(minutes=15)
     day_ago = now - timedelta(days=1)
