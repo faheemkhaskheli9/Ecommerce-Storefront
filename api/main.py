@@ -29,11 +29,14 @@ PASSWORD_ITERATIONS = 260_000
 SESSION_DAYS = 30
 SLUG_RESERVED = {"api", "admin", "login", "signup", "assets", "www", "checkout", "orders"}
 ROLE_PERMISSIONS = {
-    "owner": {"manage_settings", "manage_products", "manage_orders", "manage_messages", "manage_team", "view_analytics", "view_operations"},
-    "manager": {"manage_products", "manage_orders", "manage_messages", "view_analytics", "view_operations"},
+    "owner": {"manage_settings", "manage_products", "manage_orders", "record_payments", "manage_messages", "manage_team", "view_analytics", "view_operations"},
+    "manager": {"manage_products", "manage_orders", "record_payments", "manage_messages", "view_analytics", "view_operations"},
     "fulfillment": {"manage_products", "manage_orders", "view_analytics"},
     "support": {"manage_orders", "manage_messages"},
 }
+PAYMENT_TRANSITIONS = {"pending": {"partially_paid", "paid"}, "partially_paid": {"paid"}}
+# Undoing a mistaken receipt is owner-only so staff cannot quietly reopen a balance they already confirmed.
+PAYMENT_CORRECTIONS = {"paid": {"partially_paid", "pending"}, "partially_paid": {"pending"}}
 # scope -> (max attempts, window seconds)
 AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900)}
 if os.getenv("ENVIRONMENT", "development").lower() == "production":
@@ -150,11 +153,29 @@ def store_payload(store: Store, include_products=False):
               "discount_code": store.discount_code, "discount_percent": float(store.discount_percent or 0),
               "seo_title": store.seo_title or "", "seo_description": store.seo_description or "",
               "low_stock_threshold": store.low_stock_threshold or 0, "retention_days": store.retention_days or 0,
-              "custom_domain": store.custom_domain or "", "domain_verified": bool(store.custom_domain and not store.domain_verification_token)}
+              "custom_domain": store.custom_domain or "", "domain_verified": bool(store.custom_domain and not store.domain_verification_token),
+              "advance_mode": store.advance_mode or "off", "advance_value": float(store.advance_value or 0),
+              "advance_min_order_total": float(store.advance_min_order_total or 0), "advance_payment_instructions": store.advance_payment_instructions or ""}
     if include_products:
         result["products"] = [product_payload(p) for p in store.products if p.published]
         result["categories"] = sorted({p.category for p in store.products if p.published})
     return result
+
+
+def advance_due_for(store: Store, total: Decimal) -> Decimal:
+    """Advance the buyer prepays by bank transfer/Raast; snapshotted on the order so later setting changes never alter it."""
+    if (store.advance_mode or "off") == "off" or total < Decimal(store.advance_min_order_total or 0):
+        return Decimal("0.00")
+    value = Decimal(store.advance_value or 0)
+    due = value if store.advance_mode == "fixed" else total * value / Decimal("100")
+    return min(total, due).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def order_receipt(order: Order, message: str) -> dict:
+    return {"order_number": order.order_number, "status": order.status, "subtotal": float(order.subtotal), "shipping": float(order.shipping),
+            "tax": float(order.tax), "discount": float(order.discount), "total": float(order.total), "currency": order.currency,
+            "payment_method": order.payment_method, "payment_status": order.payment_status, "advance_due": float(order.advance_due or 0),
+            "advance_instructions": order.advance_instructions or "", "message": message}
 
 
 def queue_email(db: Session, event_key: str, recipient: str, subject: str, body: str, store_id: int | None = None):
@@ -402,6 +423,9 @@ def public_store(slug: str, db: Session = Depends(get_db)):
     result = store_payload(store, include_products=True)
     result.pop("discount_code", None)
     result.pop("low_stock_threshold", None)
+    # Bank details reach buyers only through their own order receipt, never the public catalogue.
+    for key in ("advance_mode", "advance_value", "advance_min_order_total", "advance_payment_instructions"):
+        result.pop(key, None)
     for item in result["products"]:
         item.pop("image_key", None)
         item.pop("pending_image_url", None)
@@ -454,6 +478,15 @@ def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = 
             raise HTTPException(422, "Choose another store URL")
         if db.scalar(select(Store.id).where(Store.slug == data.slug, Store.id != store.id)):
             raise HTTPException(409, "That store URL is already taken")
+    # Validate against the merged config so a partial update cannot leave advance payments on without a way to pay.
+    mode = data.advance_mode if data.advance_mode is not None else (store.advance_mode or "off")
+    value = data.advance_value if data.advance_value is not None else Decimal(store.advance_value or 0)
+    instructions = data.advance_payment_instructions if data.advance_payment_instructions is not None else (store.advance_payment_instructions or "")
+    if mode != "off" and (not instructions.strip() or value <= 0):
+        raise HTTPException(422, "Add payment instructions and an advance amount")
+    if mode == "percent" and value > 100:
+        raise HTTPException(422, "An advance percentage cannot exceed 100")
+    instructions_changed = data.advance_payment_instructions is not None and data.advance_payment_instructions.strip() != (store.advance_payment_instructions or "")
     for key, value in data.model_dump().items():
         if value is None:
             continue
@@ -461,6 +494,13 @@ def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = 
     if store.discount_code:
         store.discount_code = store.discount_code.upper()
     audit(db, store, user, "store.settings_updated", "store", store.id)
+    if instructions_changed:
+        # A hijacked session could redirect buyers' advances to another account; tell the owner out of band.
+        audit(db, store, user, "store.payment_instructions_changed", "store", store.id)
+        owner_email = db.scalar(select(User.email).where(User.id == store.owner_id))
+        queue_email(db, f"store:{store.id}:payment-instructions:{secrets.token_hex(8)}", owner_email or "",
+                    f"Payment instructions changed at {store.name}",
+                    f"Your shop's payment instructions were changed by {user.email} at {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC. If this wasn't you, reset your password.", store.id)
     db.commit()
     db.refresh(store)
     return store_payload(store)
@@ -709,12 +749,7 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
     if data.idempotency_key:
         previous = db.scalar(select(Order).where(Order.store_id == store.id, Order.idempotency_key == data.idempotency_key))
         if previous:
-            return {"order_number": previous.order_number, "status": previous.status,
-                    "subtotal": float(previous.subtotal), "shipping": float(previous.shipping),
-            "tax": float(previous.tax), "discount": float(previous.discount),
-            "total": float(previous.total), "currency": previous.currency,
-                    "payment_method": previous.payment_method, "payment_status": previous.payment_status,
-                    "message": "This order was already received."}
+            return order_receipt(previous, "This order was already received.")
     quantities = {}
     for line in data.items:
         key = (line.product_id, line.variant_id)
@@ -761,7 +796,9 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
     taxable = max(Decimal("0.00"), subtotal - discount)
     tax = (taxable * Decimal(store.tax_rate or 0) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     total = (taxable + tax + shipping).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone.strip(), delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="pending", payment_method="cash_on_delivery", payment_status="pending")
+    advance_due = advance_due_for(store, total)
+    instructions = (store.advance_payment_instructions or "") if advance_due > 0 else ""
+    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone.strip(), delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="pending", payment_method="cash_on_delivery", payment_status="pending", advance_due=advance_due, advance_instructions=instructions)
     threshold = store.low_stock_threshold or 0
     low = []
     for (product_id, variant_id), quantity in quantities.items():
@@ -777,9 +814,11 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
     db.add(order)
     db.flush()
     db.add(Notification(store_id=store.id, order_id=order.id, kind="new_order", title=f"New order #{order.order_number}", body=f"{order.buyer_name} placed an order for {store.currency} {total:.2f}."))
+    payment_note = (f"Advance due now: {store.currency} {advance_due:.2f}. Pay using:\n{instructions}\nThe balance of {store.currency} {total - advance_due:.2f} is due on delivery."
+                    if advance_due > 0 else "Payment is due on delivery.")
     queue_email(db, f"order:{order.order_number}:customer-confirmation", order.buyer_email,
                 f"Order {order.order_number} received",
-                f"Hello {order.buyer_name},\\n\\nYour order from {store.name} was received. Total: {store.currency} {total:.2f}. Payment is due on delivery.\\n\\nOrder number: {order.order_number}",
+                f"Hello {order.buyer_name},\n\nYour order from {store.name} was received. Total: {store.currency} {total:.2f}. {payment_note}\n\nOrder number: {order.order_number}",
                 store.id)
     owner_email = db.scalar(select(User.email).where(User.id == store.owner_id))
     queue_email(db, f"order:{order.order_number}:merchant-notification", owner_email or "",
@@ -789,7 +828,7 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
     alert_low_stock(db, store, owner_email or "", low, f"low-stock:order:{order.order_number}")
     db.commit()
     db.refresh(order)
-    return {"order_number": order.order_number, "status": order.status, "subtotal": float(order.subtotal), "shipping": float(order.shipping), "tax": float(order.tax), "discount": float(order.discount), "total": float(order.total), "currency": order.currency, "payment_method": order.payment_method, "payment_status": order.payment_status, "message": "Order received. Payment is due on delivery."}
+    return order_receipt(order, f"Order received. {payment_note}")
 
 
 @app.get("/stores/{slug}/orders")
@@ -800,22 +839,44 @@ def merchant_orders(slug: str, limit: int = PAGE_LIMIT_DEFAULT, before_id: int |
     return {"items": [{"order_number": order.order_number, "buyer_name": order.buyer_name, "buyer_email": order.buyer_email,
              "address": order.delivery_address, "status": order.status, "total": float(order.total), "currency": order.currency,
              "payment_method": order.payment_method, "payment_status": order.payment_status,
+             "advance_due": float(order.advance_due or 0), "awaiting_advance": (order.advance_due or 0) > 0 and order.payment_status == "pending",
              "created_at": order.created_at.isoformat(),
              "items": [{"name": item.product_name, "quantity": item.quantity, "unit_price": float(item.unit_price)} for item in order.items]} for order in orders],
             "next_before_id": next_id, "total": int(total)}
 
 
 @app.patch("/stores/{slug}/orders/{order_number}")
-def update_order_status(slug: str, order_number: str, status: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def update_order_status(slug: str, order_number: str, status: str | None = None, payment_status: str | None = None,
+                        user: User = Depends(current_user), db: Session = Depends(get_db)):
     transitions = {"pending": {"confirmed", "cancelled"}, "confirmed": {"packed", "cancelled"},
                    "packed": {"shipped", "cancelled"}, "shipped": {"completed"},
                    "completed": set(), "cancelled": set()}
-    if status not in transitions:
+    if status is None and payment_status is None:
+        raise HTTPException(422, "Provide a status or payment_status")
+    if status is not None and status not in transitions:
         raise HTTPException(422, "Unsupported order status")
-    store = owner_store(slug, user, db, "manage_orders")
-    order = db.scalar(select(Order).where(Order.store_id == store.id, Order.order_number == order_number))
+    if payment_status not in (None, "pending", "partially_paid", "paid"):
+        raise HTTPException(422, "Unsupported payment status")
+    store = owner_store(slug, user, db, "record_payments" if payment_status else "manage_orders")
+    role = store_role(store, user, db)
+    if payment_status and status is not None and "manage_orders" not in ROLE_PERMISSIONS[role]:
+        raise HTTPException(404, "Store not found")
+    order = db.scalar(select(Order).where(Order.store_id == store.id, Order.order_number == order_number).with_for_update())
     if not order:
         raise HTTPException(404, "Order not found")
+    status = status or order.status
+    if payment_status and payment_status != order.payment_status:
+        # Advance/balance receipts are bank transfers the merchant verifies by hand; no gateway confirms them.
+        old = order.payment_status
+        if status == "cancelled" or old == "cancelled":
+            raise HTTPException(409, "A cancelled order cannot be marked as paid")
+        allowed = PAYMENT_TRANSITIONS.get(old, set()) | (PAYMENT_CORRECTIONS.get(old, set()) if role == "owner" else set())
+        if payment_status not in allowed:
+            raise HTTPException(409, f"Payment cannot move from {old} to {payment_status}")
+        if payment_status == "partially_paid" and (order.advance_due or 0) <= 0:
+            raise HTTPException(409, "This order has no advance to record")
+        order.payment_status = payment_status
+        audit(db, store, user, f"order.payment_updated:{old}->{payment_status}", "order", order.order_number)
     if status != order.status and status not in transitions[order.status]:
         raise HTTPException(409, f"An order cannot move from {order.status} to {status}")
     if status == "cancelled" and order.status != "cancelled":
@@ -832,9 +893,12 @@ def update_order_status(slug: str, order_number: str, status: str, user: User = 
                 by_id[item.product_id].inventory += item.quantity
     changed = status != order.status
     order.status = status
-    if status == "completed" and order.payment_method == "cash_on_delivery":
+    # Settle COD only on the transition into completed, so an owner's later correction on a completed order sticks.
+    if changed and status == "completed" and order.payment_method == "cash_on_delivery" and order.payment_status != "paid":
+        audit(db, store, user, f"order.payment_updated:{order.payment_status}->paid", "order", order.order_number)
         order.payment_status = "paid"
     if status == "cancelled" and order.payment_status == "pending":
+        audit(db, store, user, "order.payment_updated:pending->cancelled", "order", order.order_number)
         order.payment_status = "cancelled"
     if changed:
         audit(db, store, user, "order.status_changed", "order", order.order_number)
@@ -844,7 +908,7 @@ def update_order_status(slug: str, order_number: str, status: str, user: User = 
                     f"Hello {order.buyer_name},\n\nYour order from {store.name} is now {status}. Sign in to contact the store if you have questions.",
                     store.id)
     db.commit()
-    return {"order_number": order.order_number, "status": order.status}
+    return {"order_number": order.order_number, "status": order.status, "payment_status": order.payment_status}
 
 
 def client_ip(request: Request) -> str:
@@ -1298,9 +1362,9 @@ def export_orders(slug: str, start_date: date | None = None, end_date: date | No
     if end_date:
         filters.append(Order.created_at < datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc))
     orders = db.scalars(select(Order).options(joinedload(Order.items)).where(*filters).order_by(Order.created_at.desc())).unique().all()
-    rows = [["order_number", "created_at", "status", "payment_method", "payment_status", "buyer_name", "buyer_email", "buyer_phone", "delivery_address", "currency", "subtotal", "shipping", "tax", "discount", "total", "items"]]
+    rows = [["order_number", "created_at", "status", "payment_method", "payment_status", "buyer_name", "buyer_email", "buyer_phone", "delivery_address", "currency", "subtotal", "shipping", "tax", "discount", "total", "advance_due", "items"]]
     rows.extend([[o.order_number, o.created_at.isoformat(), o.status, o.payment_method, o.payment_status, o.buyer_name, o.buyer_email, o.buyer_phone,
-                  o.delivery_address, o.currency, o.subtotal, o.shipping, o.tax, o.discount, o.total,
+                  o.delivery_address, o.currency, o.subtotal, o.shipping, o.tax, o.discount, o.total, o.advance_due or 0,
                   "; ".join(f"{i.product_name} x{i.quantity}" for i in o.items)] for o in orders])
     audit(db, store, user, "data.exported", "orders_csv", len(orders))
     db.commit()
