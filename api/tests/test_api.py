@@ -2,7 +2,7 @@ import media
 import json
 import main as api_main
 from datetime import datetime, timezone
-from models import AuthAttempt, EmailOutbox, Notification, Product
+from models import AuthAttempt, EmailOutbox, Notification, Product, Store
 from sqlalchemy import func, select
 from conftest import merchant, product, store, verification_token, verify_email
 
@@ -452,6 +452,155 @@ def test_csv_import_export_and_security_headers(client):
     assert order_export.status_code == 200 and order["order_number"] in order_export.text
     assert client.get(f"{path}/exports/orders.csv", headers=stranger).status_code == 404
     assert client.get("/sitemap.xml").headers["content-type"].startswith("application/xml")
+
+
+def test_product_share_page_has_escaped_meta_and_json_ld(client, monkeypatch):
+    monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example")
+    owner = merchant(client); shop = store(client, owner)
+    name = 'Tote </script><script>alert(1)</script> "x"'
+    item = product(client, owner, shop["slug"], name=name)
+    response = client.get(f"/stores/{shop['slug']}/products/{item['id']}/share")
+    assert response.status_code == 200 and response.headers["content-type"].startswith("text/html")
+    assert "max-age=300" in response.headers["cache-control"]
+    body = response.text
+    assert 'property="og:title"' in body and "application/ld+json" in body and "InStock" in body
+    assert f'<link rel="canonical" href="https://shop.example/store.html?slug=sunday-goods&amp;product={item["id"]}">' in body
+    assert body.count("</script>") == body.count("<script") == 2
+    assert "<script>alert(1)" not in body
+    ld = json.loads(body.split('<script type="application/ld+json">', 1)[1].split("</script>", 1)[0])
+    assert ld["name"] == name and ld["offers"]["price"] == "25.00" and ld["offers"]["priceCurrency"] == "USD"
+    assert ld["url"] == f"https://shop.example/store.html?slug=sunday-goods&product={item['id']}"
+
+
+def test_product_share_page_404s_for_unpublished_and_foreign_products(client):
+    owner = merchant(client); shop = store(client, owner)
+    other = merchant(client, "other@example.com"); store(client, other, "Other Shop", "other-shop")
+    item = product(client, owner, shop["slug"], inventory=0)
+    sold_out = client.get(f"/stores/{shop['slug']}/products/{item['id']}/share")
+    assert sold_out.status_code == 200 and "OutOfStock" in sold_out.text
+    assert client.get(f"/stores/other-shop/products/{item['id']}/share").status_code == 404
+    body = {"name": "Linen tote", "price": "25.00", "inventory": 0, "category": "", "description": "", "published": False}
+    assert client.put(f"/stores/{shop['slug']}/products/{item['id']}", headers=owner, json=body).status_code == 200
+    assert client.get(f"/stores/{shop['slug']}/products/{item['id']}/share").status_code == 404
+
+
+def test_sitemap_lists_published_product_urls(client, monkeypatch):
+    monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example")
+    owner = merchant(client); shop = store(client, owner)
+    shown = product(client, owner, shop["slug"]); hidden = product(client, owner, shop["slug"], name="Draft")
+    body = {"name": "Draft", "price": "25.00", "inventory": 4, "category": "", "description": "", "published": False}
+    assert client.put(f"/stores/{shop['slug']}/products/{hidden['id']}", headers=owner, json=body).status_code == 200
+    xml = client.get("/sitemap.xml").text
+    assert "<loc>https://shop.example/store.html?slug=sunday-goods</loc>" in xml
+    assert f"<loc>https://shop.example/store.html?slug=sunday-goods&amp;product={shown['id']}</loc>" in xml
+    assert f"product={hidden['id']}<" not in xml
+
+
+def test_product_share_page_uses_first_variant_price_in_offers_and_meta(client, monkeypatch):
+    monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example")
+    owner = merchant(client); shop = store(client, owner)
+    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
+        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
+        "variants": [{"name": "Small", "price": "20.00", "inventory": 2}, {"name": "Large", "inventory": 1}],
+    })
+    assert created.status_code == 201, created.text
+    body = client.get(f"/stores/{shop['slug']}/products/{created.json()['id']}/share").text
+    assert '<meta property="product:price:amount" content="20.00">' in body
+    ld = json.loads(body.split('<script type="application/ld+json">', 1)[1].split("</script>", 1)[0])
+    assert ld["offers"]["price"] == "20.00"
+
+
+def test_product_share_page_image_meta_is_absolute_url_with_summary_large_image(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(media, "LOCAL_MEDIA_ROOT", tmp_path)
+    owner = merchant(client); shop = store(client, owner)
+    ticket = client.post(f"/stores/{shop['slug']}/media/upload-url", headers=owner, json={"content_type": "image/jpeg", "size": 4}).json()
+    assert client.put(ticket["upload_url"], content=b"jpeg", headers=ticket["upload_headers"]).status_code == 200
+    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Linen bag", "price": "12.00", "image_key": ticket["key"]})
+    assert created.status_code == 201, created.text
+    body = client.get(f"/stores/{shop['slug']}/products/{created.json()['id']}/share").text
+    image_url = media.public_url(ticket["key"])
+    assert image_url.startswith("http")
+    assert f'<meta property="og:image" content="{image_url}">' in body
+    assert f'<meta name="twitter:image" content="{image_url}">' in body
+    assert '<meta name="twitter:card" content="summary_large_image">' in body
+    ld = json.loads(body.split('<script type="application/ld+json">', 1)[1].split("</script>", 1)[0])
+    assert ld["image"] == [image_url]
+
+
+def test_product_share_page_without_image_uses_summary_card_and_no_image_meta(client):
+    owner = merchant(client); shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    body = client.get(f"/stores/{shop['slug']}/products/{item['id']}/share").text
+    assert '<meta name="twitter:card" content="summary">' in body
+    assert "og:image" not in body and "twitter:image" not in body
+
+
+def test_product_share_page_canonical_follows_domain_verification(client, monkeypatch):
+    monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example")
+    owner = merchant(client); shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    with client.test_session_factory() as db:
+        db.query(Store).filter(Store.id == shop["id"]).update({"custom_domain": "shop.example.com", "domain_verification_token": "pending-token"})
+        db.commit()
+    unverified = client.get(f"/stores/{shop['slug']}/products/{item['id']}/share").text
+    assert f'<link rel="canonical" href="https://shop.example/store.html?slug=sunday-goods&amp;product={item["id"]}">' in unverified
+    with client.test_session_factory() as db:
+        db.query(Store).filter(Store.id == shop["id"]).update({"domain_verification_token": None})
+        db.commit()
+    verified = client.get(f"/stores/{shop['slug']}/products/{item['id']}/share").text
+    assert f'<link rel="canonical" href="https://shop.example.com/store.html?product={item["id"]}">' in verified
+
+
+def test_product_share_page_escapes_quotes_ampersand_and_angle_brackets_in_description(client, monkeypatch):
+    monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example")
+    owner = merchant(client); shop = store(client, owner)
+    description = 'He said "wow" & <tote> works!\nSecond line'
+    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Linen tote", "price": "25.00", "description": description})
+    assert created.status_code == 201, created.text
+    body = client.get(f"/stores/{shop['slug']}/products/{created.json()['id']}/share").text
+    assert 'content="He said &quot;wow&quot; &amp; &lt;tote&gt; works!\nSecond line"' in body
+    ld = json.loads(body.split('<script type="application/ld+json">', 1)[1].split("</script>", 1)[0])
+    assert ld["description"] == description
+
+
+def test_product_share_page_og_url_ignores_host_and_query_and_truncates_summary(client, monkeypatch):
+    monkeypatch.setenv("API_PUBLIC_URL", "https://api.example/")
+    monkeypatch.delenv("PUBLIC_APP_URL", raising=False)
+    owner = merchant(client); shop = store(client, owner)
+    description = "word " * 99 + "end"
+    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Linen tote", "price": "25.00", "description": description})
+    assert created.status_code == 201, created.text
+    path = f"/stores/{shop['slug']}/products/{created.json()['id']}/share"
+    body = client.get(path + "?fbclid=x&utm_source=fb", headers={"Host": "evil.example"}).text
+    assert f'<meta property="og:url" content="https://api.example{path}">' in body
+    assert "fbclid" not in body and "evil.example" not in body
+    assert f'<link rel="canonical" href="http://localhost:8788/store.html?slug=sunday-goods&amp;product={created.json()["id"]}">' in body
+    og = body.split('property="og:description" content="', 1)[1].split('"', 1)[0]
+    assert len(og) <= 201 and og.endswith("word…")
+    ld = json.loads(body.split('<script type="application/ld+json">', 1)[1].split("</script>", 1)[0])
+    assert ld["description"] == description
+
+
+def test_sitemap_ignores_host_header_without_public_app_url(client, monkeypatch):
+    monkeypatch.delenv("PUBLIC_APP_URL", raising=False)
+    owner = merchant(client); store(client, owner)
+    xml = client.get("/sitemap.xml", headers={"Host": "evil.example"}).text
+    assert "<loc>http://localhost:8788/store.html?slug=sunday-goods</loc>" in xml and "evil.example" not in xml
+
+
+def test_product_share_page_og_url_ignores_host_without_api_public_url(client, monkeypatch):
+    monkeypatch.delenv("API_PUBLIC_URL", raising=False)
+    owner = merchant(client); shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    body = client.get(f"/stores/{shop['slug']}/products/{item['id']}/share", headers={"Host": "evil.example"}).text
+    assert "evil.example" not in body and 'content="http://127.0.0.1:8000/stores/' in body
+
+
+def test_sitemap_lists_store_without_published_products_once(client, monkeypatch):
+    monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example")
+    owner = merchant(client); store(client, owner)
+    xml = client.get("/sitemap.xml").text
+    assert xml.count("<loc>https://shop.example/store.html?slug=sunday-goods</loc>") == 1 and "product=" not in xml
 
 
 def test_custom_domain_claim_stays_unroutable_until_verified(client, monkeypatch):
