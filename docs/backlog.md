@@ -3,7 +3,7 @@
 Source of truth is the GitHub issues list (priority in the title). This file is the
 ordered queue autonomous sessions pull from — one item per run, top first.
 
-- [ ] #37 [P0] Add buyer accounts, order history, and saved checkout details
+- [x] #37 [P0] Add buyer accounts, order history, and saved checkout details
 - [ ] #45 [P1] Add platform admin, support, and abuse-management console
 - [ ] #40 [P1] Add verified product ratings and reviews with moderation
 
