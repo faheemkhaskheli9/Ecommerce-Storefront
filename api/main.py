@@ -491,6 +491,10 @@ def public_store(slug: str, db: Session = Depends(get_db)):
     # Products are paged through /stores/{slug}/catalog; only the filter options ride along here.
     result["categories"] = list(db.scalars(select(Product.category).distinct().where(
         Product.store_id == store.id, Product.published.is_(True), Product.category != "").order_by(Product.category)))
+    result["options"] = list(db.scalars(select(ProductVariant.name).distinct().join(Product).where(
+        Product.store_id == store.id, Product.published.is_(True)).order_by(ProductVariant.name)))
+    result["price_range"] = [str(value) for value in db.execute(select(func.min(Product.price), func.max(Product.price)).where(
+        Product.store_id == store.id, Product.published.is_(True))).one() if value is not None]
     return result
 
 
@@ -797,6 +801,8 @@ CATALOG_OFFSET_MAX = 5000
 
 @app.get("/stores/{slug}/catalog")
 def public_catalog(slug: str, q: str = Query("", max_length=100), category: str | None = Query(None, max_length=80), in_stock: bool = False,
+                   min_price: Decimal | None = Query(None, ge=0), max_price: Decimal | None = Query(None, ge=0),
+                   option: str | None = Query(None, max_length=80),
                    sort: Literal["newest", "name", "price"] = "newest", before_id: int | None = None, offset: int = 0,
                    limit: int = PAGE_LIMIT_DEFAULT, ids: list[int] | None = Query(None), db: Session = Depends(get_db)):
     store = public_store_or_404(slug, db)
@@ -805,6 +811,16 @@ def public_catalog(slug: str, q: str = Query("", max_length=100), category: str 
         conditions.append(or_(Product.name.icontains(q.strip(), autoescape=True), Product.description.icontains(q.strip(), autoescape=True)))
     if category:
         conditions.append(Product.category == category)
+    if min_price is not None and max_price is not None and min_price > max_price:
+        raise HTTPException(422, "min_price must not exceed max_price")
+    if min_price is not None or max_price is not None:
+        def in_range(column):
+            bounds = ([column >= min_price] if min_price is not None else []) + ([column <= max_price] if max_price is not None else [])
+            return and_(*bounds)
+        # A variant with no price of its own sells at the base price, which the first arm already covers.
+        conditions.append(or_(in_range(Product.price), Product.variants.any(in_range(ProductVariant.price))))
+    if option and option.strip():
+        conditions.append(Product.variants.any(func.lower(ProductVariant.name) == option.strip().lower()))
     if in_stock:
         # Checkout requires a variant when a product has any, so base inventory only counts for variant-less products.
         conditions.append(or_(and_(~Product.variants.any(), Product.inventory > 0), Product.variants.any(ProductVariant.inventory > 0)))

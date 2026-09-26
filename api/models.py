@@ -59,7 +59,9 @@ class Store(Base):
 
 class Product(Base):
     __tablename__ = "products"
-    __table_args__ = (Index("ix_products_store_published_id", "store_id", "published", "id"),)
+    __table_args__ = (Index("ix_products_store_published_id", "store_id", "published", "id"),
+                      Index("ix_products_store_published_price", "store_id", "published", "price"),
+                      Index("ix_products_store_published_category", "store_id", "published", "category"))
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(120))
