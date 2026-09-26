@@ -3712,6 +3712,97 @@ def test_reapproving_approved_review_is_idempotent_without_second_audit_row(clie
         assert db.scalar(select(func.count(AuditLog.id)).where(AuditLog.action == "review.approved")) == 1
 
 
+def test_review_title_is_optional_cleaned_and_published(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    assert review(client, shop["slug"], number, buyer, item["id"], title="x" * 81).status_code == 422
+    created = review(client, shop["slug"], number, buyer, item["id"], title="  Worth\x00 it‮\n ")
+    assert created.status_code == 201
+    assert pending_review_fields(client, owner, shop["slug"], "title") == ["Worth it"]  # controls gone, ends trimmed
+    assert client.patch(f"/stores/{shop['slug']}/reviews/{created.json()['id']}?status=approved", headers=owner).status_code == 200
+    assert client.get(f"/stores/{shop['slug']}/products/{item['id']}/reviews").json()["items"][0]["title"] == "Worth it"
+    # A review left without a headline reads back as an empty string, never null.
+    second, buyer2 = completed_order(client, owner, shop["slug"], item)
+    assert review(client, shop["slug"], second, buyer2, item["id"]).status_code == 201
+    assert pending_review_fields(client, owner, shop["slug"], "title") == [""]
+
+
+def test_merchant_reply_is_public_editable_removable_and_leaves_review_text_alone(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    review_id = review(client, shop["slug"], number, buyer, item["id"], text="Strap frayed.").json()["id"]
+    reply_path = f"/stores/{shop['slug']}/reviews/{review_id}/reply"
+    public_path = f"/stores/{shop['slug']}/products/{item['id']}/reviews"
+    assert client.put(reply_path, json={"text": "x" * 1001}, headers=owner).status_code == 422
+    assert client.put(reply_path, json={"text": "  Sorry\x00 - a new strap‮ is on the way.  "}, headers=owner).status_code == 200
+    assert client.patch(f"/stores/{shop['slug']}/reviews/{review_id}?status=approved", headers=owner).status_code == 200
+    published = client.get(public_path).json()["items"][0]
+    assert published["reply"] == "Sorry - a new strap is on the way." and published["replied_at"]
+    assert published["text"] == "Strap frayed."  # the buyer's words are never rewritten by a reply
+    assert client.put(reply_path, json={"text": "A replacement was delivered."}, headers=owner).status_code == 200
+    assert client.get(public_path).json()["items"][0]["reply"] == "A replacement was delivered."
+    assert client.put(reply_path, json={"text": "   "}, headers=owner).json()["reply"] == ""
+    cleared = client.get(public_path).json()["items"][0]
+    assert cleared["reply"] == "" and cleared["replied_at"] is None
+    with client.test_session_factory() as db:
+        actions = db.scalars(select(AuditLog.action).where(AuditLog.action.like("review.repl%"))).all()
+    assert actions == ["review.replied", "review.replied", "review.reply_removed"]  # no audit row for the rejected 422
+
+
+def test_repeating_the_same_reply_adds_no_audit_row(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    review_id = review(client, shop["slug"], number, buyer, item["id"]).json()["id"]
+    path = f"/stores/{shop['slug']}/reviews/{review_id}/reply"
+    for _ in range(2):
+        assert client.put(path, json={"text": "Thank you!"}, headers=owner).json()["reply"] == "Thank you!"
+    assert client.put(path, json={"text": ""}, headers=owner).status_code == 200
+    assert client.put(path, json={"text": ""}, headers=owner).status_code == 200
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count(AuditLog.id)).where(AuditLog.action.like("review.repl%"))) == 2
+
+
+def test_review_reply_is_tenant_scoped_and_needs_message_permission(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    review_id = review(client, shop["slug"], number, buyer, item["id"]).json()["id"]
+    stranger = merchant(client, "stranger@example.com")
+    store(client, stranger, "Other Shop", "other-shop")
+    body = {"text": "Ours now."}
+    assert client.put(f"/stores/{shop['slug']}/reviews/{review_id}/reply", json=body, headers=stranger).status_code == 404
+    assert client.put(f"/stores/other-shop/reviews/{review_id}/reply", json=body, headers=stranger).status_code == 404
+    staff = merchant(client, "packer@example.com")
+    assert client.post(f"/stores/{shop['slug']}/team", headers=owner,
+                       json={"email": "packer@example.com", "role": "fulfillment"}).status_code == 201
+    verify_email(client, staff)
+    assert client.put(f"/stores/{shop['slug']}/reviews/{review_id}/reply", json=body, headers=staff).status_code == 404
+    with client.test_session_factory() as db:
+        assert db.scalar(select(Review.reply).where(Review.id == review_id)) == ""
+
+
+def test_share_page_carries_aggregate_rating_only_once_a_review_is_approved(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    share = f"/stores/{shop['slug']}/products/{item['id']}/share"
+    assert "aggregateRating" not in client.get(share).text
+    for rating in (5, 4):
+        number, buyer = completed_order(client, owner, shop["slug"], item)
+        review_id = review(client, shop["slug"], number, buyer, item["id"], rating=rating).json()["id"]
+        assert client.patch(f"/stores/{shop['slug']}/reviews/{review_id}?status=approved", headers=owner).status_code == 200
+    body = client.get(share).text
+    ld = json.loads(body.split('<script type="application/ld+json">', 1)[1].split("</script>", 1)[0])
+    assert ld["aggregateRating"] == {"@type": "AggregateRating", "ratingValue": 4.5, "reviewCount": 2}
+
+
 def test_buyer_can_cancel_only_their_unconfirmed_unpaid_order_and_stock_returns(client):
     owner = merchant(client)
     shop = store(client, owner)

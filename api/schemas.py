@@ -198,6 +198,7 @@ class ReviewCreate(BaseModel):
     phone: str = Field(min_length=3, max_length=40)
     product_id: int = Field(gt=0)
     rating: int = Field(ge=1, le=5)
+    title: str = Field(default="", max_length=80)
     text: str = Field(min_length=1, max_length=1000)
     display_name: str | None = Field(default=None, max_length=40)
 
@@ -206,10 +207,25 @@ class ReviewCreate(BaseModel):
     def clean_text(cls, value: str) -> str:
         return strip_controls(value, keep="\n‍")  # keep ZWJ so combined emoji stay whole
 
+    @field_validator("title")
+    @classmethod
+    def clean_title(cls, value: str) -> str:
+        return strip_controls(value).strip()  # one line, so no newline is kept
+
     @field_validator("display_name")
     @classmethod
     def clean_display_name(cls, value: str | None) -> str | None:
         return (strip_controls(value).strip() or None) if value else None
+
+
+class ReviewReply(BaseModel):
+    """The merchant's public answer to a review. Empty text removes an existing reply."""
+    text: str = Field(default="", max_length=1000)
+
+    @field_validator("text")
+    @classmethod
+    def clean_text(cls, value: str) -> str:
+        return strip_controls(value, keep="\n‍").strip()
 
 
 class MessageCreate(BaseModel):

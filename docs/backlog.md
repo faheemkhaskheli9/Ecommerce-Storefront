@@ -5,7 +5,7 @@ ordered queue autonomous sessions pull from — one item per run, top first.
 
 - [x] #37 [P0] Add buyer accounts, order history, and saved checkout details
 - [x] #45 [P1] Add platform admin, support, and abuse-management console
-- [ ] #40 [P1] Add verified product ratings and reviews with moderation
+- [x] #40 [P1] Add verified product ratings and reviews with moderation
 
 Blocked / deferred:
 

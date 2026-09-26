@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from database import SessionLocal, get_db
 from email_worker import cancel_cart_reminders, cart_reminder_key, email_hash
 from models import AbandonedCart, AbuseReport, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, Customer, CustomerAddress, CustomerToken, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Review, Store, StoreMember, StorefrontEvent, User
-from schemas import AbuseReportCreate, AbuseReportResolution, CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, CustomerAddressInput, CustomerRegister, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCancelRequest, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, ReviewCreate, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, SuspensionUpdate, normalize_phone, strip_controls
+from schemas import AbuseReportCreate, AbuseReportResolution, CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, CustomerAddressInput, CustomerRegister, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCancelRequest, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, ReviewCreate, ReviewReply, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, SuspensionUpdate, normalize_phone, strip_controls
 import media
 import uuid
 
@@ -1914,7 +1914,7 @@ def submit_review(slug: str, data: ReviewCreate, request: Request, db: Session =
     if db.scalar(select(Review.id).where(Review.order_id == order.id, Review.product_id == data.product_id)):
         raise HTTPException(409, "You already reviewed this product")
     review = Review(store_id=store.id, product_id=data.product_id, order_id=order.id, rating=data.rating, body=text_body,
-                    display_name=data.display_name or review_display_name(order.buyer_name), status="pending")
+                    title=data.title, display_name=data.display_name or review_display_name(order.buyer_name), status="pending")
     db.add(review)
     try:
         db.commit()
@@ -1935,8 +1935,8 @@ def merchant_reviews(slug: str, status: str = "pending", limit: int = PAGE_LIMIT
         stmt = stmt.where(Review.status == status)
     reviews, next_id = keyset_page(db, stmt, Review.id, limit, before_id)
     return {"items": [{"id": r.id, "product_id": r.product_id, "product_name": r.product.name, "order_number": r.order.order_number,
-                       "rating": r.rating, "text": r.body, "display_name": r.display_name, "status": r.status,
-                       "created_at": r.created_at.isoformat()} for r in reviews], "next_before_id": next_id}
+                       "rating": r.rating, "title": r.title, "text": r.body, "display_name": r.display_name, "status": r.status,
+                       "reply": r.reply, "created_at": r.created_at.isoformat()} for r in reviews], "next_before_id": next_id}
 
 
 @app.patch("/stores/{slug}/reviews/{review_id}")
@@ -1954,6 +1954,20 @@ def moderate_review(slug: str, review_id: int, status: str, user: User = Depends
     return {"id": review.id, "status": review.status}
 
 
+@app.put("/stores/{slug}/reviews/{review_id}/reply")
+def reply_to_review(slug: str, review_id: int, data: ReviewReply, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Publish, change or (with empty text) remove the shop's answer. The buyer's own words are never touched."""
+    store = owner_store(slug, user, db, "manage_messages")
+    review = db.scalar(select(Review).where(Review.id == review_id, Review.store_id == store.id))
+    if not review:
+        raise HTTPException(404, "Review not found")
+    if review.reply != data.text:
+        review.reply, review.replied_at = data.text, utcnow() if data.text else None
+        audit(db, store, user, "review.replied" if data.text else "review.reply_removed", "review", review.id)
+        db.commit()
+    return {"id": review.id, "reply": review.reply}
+
+
 @app.get("/stores/{slug}/products/{product_id}/reviews")
 def public_product_reviews(slug: str, product_id: int, limit: int = 20, before_id: int | None = None, db: Session = Depends(get_db)):
     store = public_store_or_404(slug, db)
@@ -1961,7 +1975,9 @@ def public_product_reviews(slug: str, product_id: int, limit: int = 20, before_i
     reviews, next_id = keyset_page(db, select(Review).join(Product, Review.product_id == Product.id).where(
         Review.store_id == store.id, Review.product_id == product_id, Review.status == "approved",
         Product.store_id == store.id, Product.published.is_(True)), Review.id, limit, before_id)
-    return {"items": [{"display_name": r.display_name, "rating": r.rating, "text": r.body, "created_at": r.created_at.isoformat()} for r in reviews],
+    return {"items": [{"display_name": r.display_name, "rating": r.rating, "title": r.title, "text": r.body,
+                       "created_at": r.created_at.isoformat(), "reply": r.reply,
+                       "replied_at": r.replied_at.isoformat() if r.replied_at else None} for r in reviews],
             "next_before_id": next_id}
 
 
@@ -2225,8 +2241,12 @@ def product_share_page(slug: str, product_id: int, request: Request, db: Session
     # Mirrors the storefront card: first variant's price when set, else the product price.
     price = f"{variants[0].price if variants and variants[0].price is not None else product.price:.2f}"
     description = product.description or f"{product.name} from {store.name}"
+    rating_avg, rating_count = db.execute(select(func.avg(Review.rating), func.count(Review.id)).where(
+        Review.product_id == product.id, Review.store_id == store.id, Review.status == "approved")).one()
     ld = {"@context": "https://schema.org", "@type": "Product", "name": product.name, "description": description,
           **({"image": [image]} if image else {}), "url": target,
+          **({"aggregateRating": {"@type": "AggregateRating", "ratingValue": round(float(rating_avg), 1),
+                                  "reviewCount": int(rating_count)}} if rating_count else {}),
           "offers": {"@type": "Offer", "price": price, "priceCurrency": store.currency,
                      "availability": f"https://schema.org/{'InStock' if in_stock else 'OutOfStock'}", "url": target}}
     def e(value):
