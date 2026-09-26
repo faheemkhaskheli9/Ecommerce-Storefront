@@ -39,7 +39,7 @@ function notify(message) {
   const toast = $('#toast'); toast.textContent = message; toast.classList.add('show');
   clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2600);
 }
-function safe(value) { const el = document.createElement('span'); el.textContent = value ?? ''; return el.innerHTML; }
+function safe(value) { const el = document.createElement('span'); el.textContent = value ?? ''; return el.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
 async function api(path, options = {}) {
   const headers = new Headers(options.headers || {});
   if (token) headers.set('Authorization', `Bearer ${token}`);
@@ -336,7 +336,7 @@ async function loadOrders(more = false) {
   if (tenant?.slug !== slug || gen !== ordersGen) return; // store switched or list reloaded mid-request
   orders = more ? orders.concat(page.items) : page.items; ordersNext = page.next_before_id;
   $('#order-count').textContent = page.total; $('#orders-more').hidden = !ordersNext;
-  $('#orders-list').innerHTML = orders.length ? orders.map(order => `<article class="order-row"><div><b>#${safe(order.order_number)} · ${safe(order.buyer_name)}</b><small>${safe(order.buyer_email)} · ${new Date(order.created_at).toLocaleString()}</small><small>${order.items.map(i => `${safe(i.name)} × ${i.quantity}`).join(', ')}</small></div><strong>${money(order.total)}</strong><select data-order-number="${safe(order.order_number)}"><option value="pending" ${order.status === 'pending' ? 'selected' : ''}>Pending</option>${['confirmed','packed','shipped','completed','cancelled'].map(s => `<option value="${s}" ${order.status === s ? 'selected' : ''}>${s[0].toUpperCase()+s.slice(1)}</option>`).join('')}</select></article>`).join('') : '<div class="empty-products"><b>No orders yet.</b>Orders customers place in your storefront appear here.</div>';
+  $('#orders-list').innerHTML = orders.length ? orders.map(order => `<article class="order-row"><div><b>#${safe(order.order_number)} · ${safe(order.buyer_name)}</b><small>${safe(order.buyer_email)} · ${new Date(order.created_at).toLocaleString()}</small><small>${order.items.map(i => `${safe(i.name)} × ${i.quantity}`).join(', ')}</small><form class="order-tracking-form" data-tracking-for="${safe(order.order_number)}"><input name="courier" maxlength="60" placeholder="Courier (e.g. TCS)" value="${safe(order.courier || '')}"><input name="tracking_number" maxlength="80" placeholder="Tracking number" value="${safe(order.tracking_number || '')}"><button type="submit">Save tracking</button></form></div><strong>${money(order.total)}</strong><select data-order-number="${safe(order.order_number)}"><option value="pending" ${order.status === 'pending' ? 'selected' : ''}>Pending</option>${['confirmed','packed','shipped','completed','cancelled'].map(s => `<option value="${s}" ${order.status === s ? 'selected' : ''}>${s[0].toUpperCase()+s.slice(1)}</option>`).join('')}</select></article>`).join('') : '<div class="empty-products"><b>No orders yet.</b>Orders customers place in your storefront appear here.</div>';
 }
 async function loadConversations() {
   if (!tenant) return;
@@ -487,6 +487,7 @@ $('#products-more').addEventListener('click', event => loadMore(event.currentTar
 $('#refresh-orders').addEventListener('click', () => loadOrders().catch(error => showOrdersError(error.message)));
 $('#orders-more').addEventListener('click', event => loadMore(event.currentTarget, () => loadOrders(true)));
 $('#orders-list').addEventListener('change', async event => { const select = event.target.closest('[data-order-number]'); if (!select) return; try { await api(`/stores/${encodeURIComponent(tenant.slug)}/orders/${encodeURIComponent(select.dataset.orderNumber)}?status=${encodeURIComponent(select.value)}`, { method: 'PATCH' }); await loadNotifications(); notify('Order status updated.'); } catch (error) { notify(error.message); } });
+$('#orders-list').addEventListener('submit', async event => { const form = event.target.closest('[data-tracking-for]'); if (!form) return; event.preventDefault(); try { await api(`/stores/${encodeURIComponent(tenant.slug)}/orders/${encodeURIComponent(form.dataset.trackingFor)}?${new URLSearchParams(new FormData(form))}`, { method: 'PATCH' }); notify('Tracking saved.'); } catch (error) { notify(error.message); } });
 $('#visit-store').addEventListener('click', () => { if (!tenant) return; window.open(`store.html?slug=${encodeURIComponent(tenant.slug)}`, '_blank', 'noopener'); });
 $('#shop-products').addEventListener('click', () => $('#storefront-products').scrollIntoView({ behavior: 'smooth' }));
 $('#copy-url').addEventListener('click', async () => { const url = new URL('store.html', location.href); url.searchParams.set('slug', tenant.slug); try { await navigator.clipboard.writeText(url.toString()); notify('Store link copied.'); } catch { notify(url.toString()); } });
