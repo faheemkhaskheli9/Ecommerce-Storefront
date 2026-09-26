@@ -218,6 +218,58 @@ def test_deleting_a_store_removes_its_customers(client):
         assert db.scalars(select(CustomerToken)).all() == []
 
 
+def favorites_url(shop):
+    return f"/stores/{shop['slug']}/customers/favorites"
+
+
+def test_saved_products_merge_into_the_account_at_sign_in(client):
+    """#41: the guest's browser list joins whatever the account already holds, and follows to the next device."""
+    owner, shop, first = shop_with_product(client)
+    second = product(client, owner, shop["slug"], name="Clay mug", price="12.00")
+    buyer = signed_up(client, shop["slug"])
+    headers = auth(buyer["token"])
+    client.put(favorites_url(shop), headers=headers, json={"product_ids": [second["id"]]})
+
+    # A second browser signs in with its own guest list.
+    other = client.post(f"/stores/{shop['slug']}/customers/login", json={"email": "buyer@example.com", "password": PASSWORD})
+    merged = client.put(favorites_url(shop), headers=auth(other.json()["token"]), json={"product_ids": [first["id"]], "merge": True})
+    assert merged.status_code == 200, merged.text
+    assert merged.json()["product_ids"] == sorted([first["id"], second["id"]])
+    assert client.get(favorites_url(shop), headers=headers).json()["product_ids"] == sorted([first["id"], second["id"]])
+
+
+def test_saving_without_merge_removes_what_the_browser_dropped(client):
+    owner, shop, first = shop_with_product(client)
+    second = product(client, owner, shop["slug"], name="Clay mug", price="12.00")
+    headers = auth(signed_up(client, shop["slug"])["token"])
+    client.put(favorites_url(shop), headers=headers, json={"product_ids": [first["id"], second["id"]]})
+    assert client.put(favorites_url(shop), headers=headers, json={"product_ids": [second["id"]]}).json()["product_ids"] == [second["id"]]
+    assert client.put(favorites_url(shop), headers=headers, json={"product_ids": []}).json()["product_ids"] == []
+
+
+def test_saved_products_drop_when_unpublished_or_from_another_shop(client):
+    owner, shop, saved = shop_with_product(client)
+    _, rival, rival_product = shop_with_product(client, "rival@example.com", "rival-goods")
+    headers = auth(signed_up(client, shop["slug"])["token"])
+
+    kept = client.put(favorites_url(shop), headers=headers, json={"product_ids": [saved["id"], rival_product["id"], 999999]})
+    assert kept.json()["product_ids"] == [saved["id"]], "another shop's products must never enter this account's list"
+
+    unpublish = client.put(f"/stores/{shop['slug']}/products/{saved['id']}", headers=owner,
+                           json={"name": saved["name"], "price": saved["price"], "inventory": saved["inventory"], "published": False})
+    assert unpublish.status_code == 200, unpublish.text
+    assert client.get(favorites_url(shop), headers=headers).json()["product_ids"] == []
+    assert client.get(favorites_url(rival), headers=headers).status_code == 401
+
+
+def test_deleting_a_product_clears_it_from_saved_lists(client):
+    owner, shop, saved = shop_with_product(client)
+    headers = auth(signed_up(client, shop["slug"])["token"])
+    client.put(favorites_url(shop), headers=headers, json={"product_ids": [saved["id"]]})
+    assert client.delete(f"/stores/{shop['slug']}/products/{saved['id']}", headers=owner).status_code == 204
+    assert client.get(favorites_url(shop), headers=headers).json()["product_ids"] == []
+
+
 def test_verification_email_stays_out_of_the_merchant_outbox(client):
     """A live sign-in link must not be readable from (or resendable out of) the shop's outbox."""
     owner, shop, _ = shop_with_product(client)

@@ -413,3 +413,13 @@ class CustomerAddress(Base):
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     customer: Mapped[Customer] = relationship(back_populates="addresses")
+
+
+class CustomerFavorite(Base):
+    """A saved product. Tenant isolation is inherited: a customer belongs to exactly one store."""
+    __tablename__ = "customer_favorites"
+    __table_args__ = (UniqueConstraint("customer_id", "product_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    customer_id: Mapped[int] = mapped_column(ForeignKey("customers.id", ondelete="CASCADE"), index=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)

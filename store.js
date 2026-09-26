@@ -96,12 +96,27 @@ async function request(path, options = {}) {
   if (!response.ok) { const d = body.detail; throw new Error(Array.isArray(d) ? (d[0]?.msg || 'Check the form and try again.') : (d || 'Could not complete your request.')); }
   return body;
 }
-// ponytail: favorites live in this browser only; buyer accounts exist now, so syncing them is #41.
+// Guests keep favorites in this browser; signed-in shoppers also keep them on the account, so they follow to any device.
 const savedKey = () => `marketday:saved:${slug}`;
 let favorites = new Set();
 let savedItems = null; // null = showing the catalog, array = showing the saved list
 function readSaved() { try { return new Set(JSON.parse(localStorage.getItem(savedKey()) || '[]').filter(Number.isInteger).slice(0, 200)); } catch { return new Set(); } }
 function writeSaved() { try { localStorage.setItem(savedKey(), JSON.stringify([...favorites])); } catch {} $('#saved-count').textContent = favorites.size; }
+function adoptSaved(ids) {
+  const next = new Set(ids);
+  if (next.size === favorites.size && [...next].every(id => favorites.has(id))) return;
+  favorites = next; writeSaved(); renderProducts();
+}
+async function pullSaved() {
+  if (!customerToken()) return;
+  try { adoptSaved((await accountApi('/favorites')).product_ids); } catch { /* the browser copy stands */ }
+}
+async function pushSaved(merge = false) {
+  // merge only at sign-in: afterwards the browser's list is the edit, so a removal here must remove it on the account too.
+  if (!customerToken()) return;
+  try { adoptSaved((await accountApi('/favorites', {method: 'PUT', body: JSON.stringify({product_ids: [...favorites], merge})})).product_ids); }
+  catch { /* the browser copy stands; the next change retries */ }
+}
 async function showSaved() {
   const ids = [...favorites];
   const items = ids.length ? (await request(`/stores/${encodeURIComponent(slug)}/catalog?${new URLSearchParams([...ids.map(id => ['ids', id]), ['limit', '200']])}`)).items : [];
@@ -262,7 +277,7 @@ $('#shop-products').addEventListener('click', async event => {
     if (favorites.has(id)) { favorites.delete(id); if (savedItems) savedItems = savedItems.filter(p => p.id !== id); }
     else if (favorites.size >= 200) return notify('You can save up to 200 products.');
     else favorites.add(id);
-    writeSaved(); renderProducts(); return;
+    writeSaved(); renderProducts(); pushSaved(); return;
   }
   const share = event.target.closest('[data-share]');
   if (share) {
@@ -426,7 +441,7 @@ async function loadAccount() {
   catch { localStorage.removeItem(customerTokenKey()); customer = null; }
   renderAccount();
   if (!customer) return;
-  await Promise.all([loadAccountOrders(), loadAddresses()]);
+  await Promise.all([loadAccountOrders(), loadAddresses(), pullSaved()]);
 }
 async function loadAccountOrders() {
   const node = $('#account-orders');
@@ -468,6 +483,7 @@ $('#account-form').addEventListener('submit', async event => {
     const result = await accountApi(registering ? '/register' : '/login', { method: 'POST', body: JSON.stringify(body) });
     localStorage.setItem(customerTokenKey(), result.token);
     event.target.reset();
+    await pushSaved(true);  // whatever this browser saved as a guest joins the account's list
     await loadAccount();
     notify(registering ? 'Account created - check your email for the confirmation link.' : 'Signed in.');
   } catch (error) { $('#account-error').textContent = error.message; }
