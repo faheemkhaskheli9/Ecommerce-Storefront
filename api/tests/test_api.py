@@ -2,13 +2,16 @@ import csv
 import io
 import media
 import json
+import os
+import email_worker
 import main as api_main
 from datetime import datetime, timedelta, timezone
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 import pytest
-from models import AuditLog, AuthAttempt, EmailOutbox, InventoryAdjustment, Notification, Order, OrderItem, Product, Store, StorefrontEvent
-from sqlalchemy import func, select
+from models import AbandonedCart, AuditLog, AuthAttempt, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, EmailOutbox, InventoryAdjustment, Notification, Order, OrderItem, Product, ProductVariant, Store, StorefrontEvent
+from sqlalchemy import delete, func, select
 from conftest import TEST_DATABASE_URL, merchant, product, store, verification_token, verify_email
 
 
@@ -274,7 +277,7 @@ def test_analytics_funnel_is_tenant_scoped_and_counts_orders_not_events(client):
     assert client.post(f"/stores/{shop['slug']}/orders", json=payload).status_code == 201
     funnel = client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()["funnel"]
     assert funnel == {"store_views": 2, "product_views": 1, "cart_adds": 1, "checkout_starts": 1, "checkout_completes": 1,
-                      "checkout_completion_rate": 1.0, "store_conversion_rate": 0.5}
+                      "checkout_completion_rate": 1.0, "store_conversion_rate": 0.5, "recovered_orders": 0}
     future = client.get(f"/stores/{shop['slug']}/analytics", headers=owner, params={"start_date": "2099-01-01", "end_date": "2099-01-02"}).json()["funnel"]
     assert future["store_views"] == 0 and future["checkout_completes"] == 0
 
@@ -2164,3 +2167,734 @@ def test_inventory_log_returns_newest_100_only(client):
     assert len(log) == 100
     assert [row["quantity"] for row in log] == list(range(105, 5, -1))
     assert all(row["reason"] == "edit" and row["change"] == 1 for row in log)
+
+
+def cart_payload(item, token="cart-token-0000000001", consent=True, email="shopper@example.com", variant_id=None):
+    return {"email": email, "consent": consent, "cart_token": token, "items": [{"product_id": item["id"], "variant_id": variant_id, "quantity": 2}]}
+
+
+def saved_carts(client):
+    with client.test_session_factory() as db:
+        return db.scalars(select(AbandonedCart).order_by(AbandonedCart.id)).all()
+
+
+def cart_owner(client, email="owner@example.com"):
+    """Reminders only go out for stores whose owner verified their email."""
+    owner = merchant(client, email)
+    verify_email(client, owner)
+    return owner
+
+
+def sweep(client, after):
+    # The sweep fails closed without PUBLIC_APP_URL unless ENVIRONMENT is development; tests that set ENVIRONMENT keep it.
+    with client.test_session_factory() as db, mock.patch.dict(os.environ, {"ENVIRONMENT": os.getenv("ENVIRONMENT", "development")}):
+        return email_worker.sweep_abandoned_carts(db, datetime.now(timezone.utc) + after)
+
+
+def unsubscribe_token(mail):
+    return mail.body.split("cart_unsubscribe=", 1)[1].split()[0]
+
+
+def reminders(client):
+    with client.test_session_factory() as db:
+        return db.scalars(select(EmailOutbox).where(EmailOutbox.event_key.like("cart-reminder:%")).order_by(EmailOutbox.id)).all()
+
+
+def mark_reminders_sent(client):
+    with client.test_session_factory() as db:
+        db.query(EmailOutbox).filter(EmailOutbox.event_key.like("cart-reminder:%")).update({"status": "sent"}, synchronize_session=False)
+        db.commit()
+
+
+def test_cart_save_requires_consent_and_consent_false_withdraws(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], price="12.50")
+    path = f"/stores/{shop['slug']}/carts"
+    assert client.post(path, json=cart_payload(item, consent=False)).status_code == 204
+    assert saved_carts(client) == []
+    assert client.post(path, json={**cart_payload(item), "email": None}).status_code == 422
+    assert client.post(path, json={**cart_payload(item), "items": []}).status_code == 422
+    assert client.post(path, json=cart_payload(item, email=" Shopper@Example.com ")).status_code == 204
+    [row] = saved_carts(client)
+    assert row.email == "shopper@example.com" and row.cart_token_hash == api_main.token_digest("cart-token-0000000001")
+    assert json.loads(row.items) == [{"product_id": item["id"], "variant_id": None, "quantity": 2}] and "12.5" not in row.items
+    assert client.post(path, json={"consent": False, "cart_token": "cart-token-0000000001"}).status_code == 204
+    assert saved_carts(client) == []
+
+
+def test_cart_save_rejects_foreign_unpublished_and_mismatched_variant(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    other = store(client, owner, "Other Shop", "other-shop")
+    foreign = product(client, owner, other["slug"])
+    hidden = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Hidden", "price": "5.00", "published": False}).json()
+    shirt = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Shirt", "price": "20.00", "variants": [{"name": "Small", "inventory": 3}]}).json()
+    mug = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Mug", "price": "8.00", "variants": [{"name": "Blue", "inventory": 3}]}).json()
+    path = f"/stores/{shop['slug']}/carts"
+    for item in (foreign, hidden):
+        response = client.post(path, json=cart_payload(item))
+        assert response.status_code == 422 and response.json()["detail"] == "One or more products are unavailable"
+    mismatched = client.post(path, json=cart_payload(shirt, variant_id=mug["variants"][0]["id"]))
+    assert mismatched.status_code == 422 and mismatched.json()["detail"] == "A selected product option is unavailable"
+    assert client.post("/stores/no-such-shop/carts", json=cart_payload(shirt)).status_code == 404
+    assert saved_carts(client) == []
+    assert client.post(path, json=cart_payload(shirt, variant_id=shirt["variants"][0]["id"])).status_code == 204
+
+
+def test_abandoned_cart_sweep_sends_exactly_once(client, monkeypatch):
+    monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example.com/")
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    shirt = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Shirt", "price": "20.00", "variants": [{"name": "Small", "price": "22.00", "inventory": 3}]}).json()
+    path = f"/stores/{shop['slug']}/carts"
+    assert client.post(path, json=cart_payload(shirt, variant_id=shirt["variants"][0]["id"])).status_code == 204
+    assert sweep(client, timedelta(minutes=10)) == 0 and reminders(client) == []
+    update = {"name": "Shirt", "price": "20.00", "variants": [{"name": "Small", "price": "24.00", "inventory": 3}]}
+    assert client.put(f"/stores/{shop['slug']}/products/{shirt['id']}", headers=owner, json=update).status_code == 200
+    assert sweep(client, timedelta(hours=5)) == 1
+    [email] = reminders(client)
+    row = saved_carts(client)[0]
+    assert email.event_key == f"cart-reminder:{row.id}:{row.cart_token_hash[:16]}" and email.recipient == "shopper@example.com"
+    assert email.subject == "You left items in your bag at Sunday Goods"
+    assert "- Shirt (Small) x2: USD 24.00\n" in email.body and "Prices and stock are confirmed at checkout." in email.body
+    raw = email.body.split("cart_unsubscribe=", 1)[1].split()[0]
+    assert "https://shop.example.com/store.html#cart_unsubscribe=" in email.body
+    assert "Stop bag reminders for this email at all Marketday shops and delete this saved bag: " in email.body
+    with client.test_session_factory() as db:
+        token = db.get(CartUnsubscribeToken, api_main.token_digest(raw))
+        assert token.store_id == shop["id"] and token.email_canon_hash == row.email_canon_hash == email_worker.email_hash("shopper@example.com")
+    assert row.reminded_at is not None
+    assert sweep(client, timedelta(hours=5)) == 0
+    assert client.post(path, json=cart_payload(shirt, variant_id=shirt["variants"][0]["id"])).status_code == 204
+    assert sweep(client, timedelta(hours=10)) == 0 and len(reminders(client)) == 1
+
+
+def test_cart_resave_after_reminder_does_not_rearm(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    path = f"/stores/{shop['slug']}/carts"
+    client.post(path, json=cart_payload(item))
+    assert sweep(client, timedelta(hours=5)) == 1
+    reminded_at = saved_carts(client)[0].reminded_at
+    assert client.post(path, json={**cart_payload(item), "email": "new@example.com"}).status_code == 204
+    row = saved_carts(client)[0]
+    assert row.email == "new@example.com" and row.reminded_at == reminded_at
+    assert sweep(client, timedelta(hours=10)) == 0 and len(reminders(client)) == 1
+
+
+def test_order_with_cart_token_marks_recovered_and_suppresses_reminder(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    path = f"/stores/{shop['slug']}/carts"
+    order = {"buyer_name": "Buyer Name", "buyer_email": "shopper@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    client.post(path, json=cart_payload(item, token="reminded-cart-0000001"))
+    assert sweep(client, timedelta(hours=5)) == 1
+    assert client.post(f"/stores/{shop['slug']}/orders", json={**order, "cart_token": "reminded-cart-0000001"}).status_code == 201
+    # The order cancelled the still-pending reminder.
+    assert reminders(client) == []
+    # Same email in the same store after ordering: a no-op, not a second row.
+    assert client.post(path, json=cart_payload(item, token="fresh-cart-000000001")).status_code == 204
+    assert client.post(f"/stores/{shop['slug']}/orders", json={**order, "cart_token": "fresh-cart-000000001"}).status_code == 201
+    assert client.post(f"/stores/{shop['slug']}/orders", json={**order, "cart_token": "unknown-cart-0000001"}).status_code == 201
+    assert all(row.recovered_at is not None for row in saved_carts(client)) and len(saved_carts(client)) == 1
+    assert sweep(client, timedelta(hours=5)) == 0 and reminders(client) == []
+    with client.test_session_factory() as db:
+        # The reminder was cancelled before delivery, so no order is credited to it.
+        assert db.scalars(select(Order.recovered_from_reminder)).all() == [False, False, False]
+    assert client.post(path, json=cart_payload(item, token="reminded-cart-0000001", email="late@example.com")).status_code == 204
+    assert {row.email for row in saved_carts(client)} == {"shopper@example.com"}
+    assert client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()["funnel"]["recovered_orders"] == 0
+
+
+def test_cart_unsubscribe_deletes_snapshot(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item))
+    sweep(client, timedelta(hours=5))
+    raw = unsubscribe_token(reminders(client)[0])
+    assert client.post("/carts/unsubscribe", json={"token": "x" * 43}).status_code == 204
+    assert len(saved_carts(client)) == 1
+    assert client.post("/carts/unsubscribe", json={"token": raw}).status_code == 204
+    assert saved_carts(client) == []
+    assert client.post(f"/stores/{shop['slug']}/carts/unsubscribe", json={"token": raw}).status_code in (404, 405)  # legacy route is gone
+
+
+def test_unsubscribe_with_existing_suppression_still_cancels_and_deletes(client):
+    owner, shop, other, mail = reminded_in_two_stores(client)
+    with client.test_session_factory() as db:
+        db.add(CartReminderSuppression(email_hash=email_worker.email_hash("shopper@example.com")))
+        db.commit()
+    assert client.post("/carts/unsubscribe", json={"token": unsubscribe_token(mail)}).status_code == 204
+    assert [row.status for row in reminders(client)] == ["sent"] and [row.store_id for row in saved_carts(client)] == [other["id"]]
+
+
+def test_concurrent_unsubscribe_click_retries_after_losing_suppression_insert(client, monkeypatch):
+    owner, shop, other, mail = reminded_in_two_stores(client)
+    original, raced = api_main.cancel_cart_reminders, []
+
+    def racing(db, cart):
+        if not raced:  # a second click commits the suppression row after this request checked for it
+            raced.append(True)
+            with client.test_session_factory() as rival:
+                rival.add(CartReminderSuppression(email_hash=cart.email_canon_hash))
+                rival.commit()
+        original(db, cart)
+
+    monkeypatch.setattr(api_main, "cancel_cart_reminders", racing)
+    assert client.post("/carts/unsubscribe", json={"token": unsubscribe_token(mail)}).status_code == 204
+    assert raced and [row.status for row in reminders(client)] == ["sent"] and [row.store_id for row in saved_carts(client)] == [other["id"]]
+
+
+def test_cart_token_is_store_scoped(client):
+    owner = merchant(client)
+    first = store(client, owner)
+    second = store(client, owner, "Other Shop", "other-shop")
+    first_item = product(client, owner, first["slug"])
+    second_item = product(client, owner, second["slug"])
+    client.post(f"/stores/{first['slug']}/carts", json=cart_payload(first_item))
+    client.post(f"/stores/{second['slug']}/carts", json=cart_payload(second_item, email="other@example.com"))
+    assert len(saved_carts(client)) == 2
+    order = {"buyer_name": "Buyer Name", "buyer_email": "other@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street", "cart_token": "cart-token-0000000001", "items": [{"product_id": second_item["id"], "quantity": 1}]}
+    assert client.post(f"/stores/{second['slug']}/orders", json=order).status_code == 201
+    recovered = {row.store_id: row.recovered_at is not None for row in saved_carts(client)}
+    assert recovered == {first["id"]: False, second["id"]: True}
+    assert client.post(f"/stores/{second['slug']}/carts", json={"consent": False, "cart_token": "cart-token-0000000001"}).status_code == 204
+    assert [row.store_id for row in saved_carts(client)] == [first["id"]]
+
+
+def test_cart_purged_after_30_days(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item))
+    sweep(client, timedelta(days=29))
+    assert len(saved_carts(client)) == 1
+    sweep(client, timedelta(days=31))
+    assert saved_carts(client) == []
+
+
+def test_cart_save_is_rate_limited_per_ip(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    for _ in range(30):
+        assert client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item)).status_code == 204
+    limited = client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item))
+    assert limited.status_code == 429 and limited.headers["retry-after"] == "900"
+    # Withdrawal is never charged or blocked, even with the budget exhausted.
+    assert len(saved_carts(client)) == 1
+    assert client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item, consent=False)).status_code == 204
+    assert saved_carts(client) == []
+
+
+def test_cart_save_requires_option_for_product_with_variants(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    shirt = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Shirt", "price": "20.00", "variants": [{"name": "Small", "inventory": 3}]}).json()
+    response = client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(shirt))
+    assert response.status_code == 422 and response.json()["detail"] == "Choose an option for Shirt"
+
+
+def test_one_cart_row_per_email_first_token_wins(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    path = f"/stores/{shop['slug']}/carts"
+    client.post(path, json=cart_payload(item, token="first-token-00000001"))
+    assert sweep(client, timedelta(hours=5)) == 1
+    [before] = saved_carts(client)
+    # Other tokens (and +tag aliases of the same inbox) never move or edit the first token's row.
+    for index, email in enumerate(("shopper@example.com", "Shopper+promo@example.com", "shopper+x@example.com")):
+        assert client.post(path, json={**cart_payload(item, token=f"spam-token-0000000{index}", email=email), "items": [{"product_id": item["id"], "quantity": 5}]}).status_code == 204
+    [row] = saved_carts(client)
+    assert row.id == before.id and row.reminded_at == before.reminded_at and row.cart_token_hash == api_main.token_digest("first-token-00000001")
+    assert row.items == before.items and row.email == "shopper@example.com"
+    assert sweep(client, timedelta(hours=10)) == 0 and len(reminders(client)) == 1
+    # A token row that switches to an email already saved under another token is left as it was.
+    client.post(path, json=cart_payload(item, token="other-token-00000001", email="other@example.com"))
+    assert client.post(path, json=cart_payload(item, token="other-token-00000001")).status_code == 204
+    assert [(row.cart_token_hash, row.email) for row in saved_carts(client)] == [
+        (api_main.token_digest("first-token-00000001"), "shopper@example.com"), (api_main.token_digest("other-token-00000001"), "other@example.com")]
+
+
+def test_sweep_sends_one_reminder_per_recipient_per_week_across_stores(client):
+    owner = cart_owner(client)
+    shops = [store(client, owner), store(client, owner, "Other Shop", "other-shop"), store(client, owner, "Third Shop", "third-shop")]
+    # Gmail dots, googlemail.com and +tags all reach one inbox, so they share one weekly reminder.
+    for shop, email in zip(shops, ("jane.doe@gmail.com", "JaneDoe+shop@googlemail.com", "j.a.n.e.d.o.e@gmail.com")):
+        client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(product(client, owner, shop["slug"]), email=email))
+    assert sweep(client, timedelta(hours=5)) == 3
+    [mail] = reminders(client)
+    assert mail.recipient == "jane.doe@gmail.com"  # the literal address is kept for delivery
+    assert all(row.reminded_at is not None for row in saved_carts(client))
+    # The dedupe reads the log, so it holds even after the delivered reminder is purged from the outbox.
+    with client.test_session_factory() as db:
+        assert db.scalars(select(CartReminderLog.email_canon_hash)).all() == [email_worker.email_hash("janedoe@gmail.com")]
+        db.query(EmailOutbox).delete()
+        db.query(AbandonedCart).update({"reminded_at": None})
+        db.commit()
+    assert sweep(client, timedelta(hours=5)) == 3 and reminders(client) == []
+    with client.test_session_factory() as db:
+        db.query(AbandonedCart).update({"reminded_at": None, "updated_at": datetime.now(timezone.utc) + timedelta(days=7)})
+        db.commit()
+    assert sweep(client, timedelta(days=7, hours=5)) == 3 and len(reminders(client)) == 1
+
+
+def test_canonical_email_collapses_aliases():
+    assert email_worker.canonical_email(" J.Doe+Promo@GoogleMail.com ") == "jdoe@gmail.com"
+    assert email_worker.canonical_email("j.doe+a+b@example.com") == "j.doe@example.com"
+    assert email_worker.email_hash("JDoe@gmail.com") == email_worker.email_hash("j.d.o.e+x@googlemail.com")
+    assert email_worker.email_hash("j.doe@example.com") != email_worker.email_hash("jdoe@example.com")
+
+
+def test_unsubscribe_suppresses_email_in_every_store(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    other = store(client, owner, "Other Shop", "other-shop")
+    item = product(client, owner, shop["slug"])
+    other_item = product(client, owner, other["slug"])
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item))
+    client.post(f"/stores/{other['slug']}/carts", json=cart_payload(other_item, token="other-cart-00000001"))
+    sweep(client, timedelta(hours=5))
+    raw = reminders(client)[0].body.split("cart_unsubscribe=", 1)[1].split()[0]
+    with client.test_session_factory() as db:
+        db.query(EmailOutbox).update({"status": "sent"})
+        db.commit()
+    assert client.post("/carts/unsubscribe", json={"token": raw}).status_code == 204
+    with client.test_session_factory() as db:
+        assert db.get(CartReminderSuppression, email_worker.email_hash("Shopper+alias@Example.com")) is not None
+    assert client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item, token="new-cart-0000000001", email="shopper+alias@example.com")).status_code == 204
+    assert [row.store_id for row in saved_carts(client)] == [other["id"]]
+    # A suppressed bag that slipped in before the unsubscribe is marked, never mailed.
+    with client.test_session_factory() as db:
+        db.query(EmailOutbox).delete()
+        db.query(AbandonedCart).update({"reminded_at": None})
+        db.commit()
+    assert sweep(client, timedelta(hours=5)) == 1 and reminders(client) == []
+
+
+def test_sweep_caps_reminders_per_owner_per_day_across_stores(client, monkeypatch):
+    monkeypatch.setattr(email_worker, "CART_REMINDERS_PER_OWNER_DAY", 2)
+    owner = cart_owner(client)
+    shops = [store(client, owner), store(client, owner, "Other Shop", "other-shop"), store(client, owner, "Third Shop", "third-shop")]
+    for index, shop in enumerate(shops):
+        client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(product(client, owner, shop["slug"]), token=f"cap-cart-00000000{index}", email=f"shopper{index}@example.com"))
+    assert sweep(client, timedelta(hours=5)) == 2 and len(reminders(client)) == 2
+    assert sum(row.reminded_at is None for row in saved_carts(client)) == 1
+    assert sweep(client, timedelta(hours=6)) == 0
+    # A second owner has their own budget.
+    other_owner = cart_owner(client, "second-owner@example.com")
+    other_shop = store(client, other_owner, "Second Owner", "second-owner")
+    client.post(f"/stores/{other_shop['slug']}/carts", json=cart_payload(product(client, other_owner, other_shop["slug"]), token="cap-cart-000000009", email="other@example.com"))
+    assert sweep(client, timedelta(hours=6)) == 1 and len(reminders(client)) == 3
+    # The waiting bag goes out once the owner's budget frees up (bumped so it is not past the 48h cutoff).
+    with client.test_session_factory() as db:
+        db.query(AbandonedCart).filter(AbandonedCart.reminded_at.is_(None)).update({"updated_at": datetime.now(timezone.utc) + timedelta(days=1)})
+        db.commit()
+    assert sweep(client, timedelta(days=1, hours=5)) == 1 and len(reminders(client)) == 4
+
+
+def test_sweep_skips_stores_whose_owner_is_unverified(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(product(client, owner, shop["slug"])))
+    assert sweep(client, timedelta(hours=5)) == 0 and reminders(client) == []
+    assert saved_carts(client)[0].reminded_at is None
+    verify_email(client, owner)
+    assert sweep(client, timedelta(hours=5)) == 1 and len(reminders(client)) == 1
+
+
+def test_sweep_retires_bags_too_old_to_remind(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(product(client, owner, shop["slug"])))
+    verify_email(client, owner)  # verified only after the bag sat unmailed for days
+    assert sweep(client, timedelta(hours=49)) == 1 and reminders(client) == []
+    assert saved_carts(client)[0].reminded_at is not None
+
+
+def test_withdraw_and_unsubscribe_cancel_pending_reminder(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    path = f"/stores/{shop['slug']}/carts"
+    client.post(path, json=cart_payload(item))
+    client.post(path, json=cart_payload(item, token="second-cart-0000001", email="second@example.com"))
+    sweep(client, timedelta(hours=5))
+    assert len(reminders(client)) == 2
+    assert client.post(path, json=cart_payload(item, consent=False)).status_code == 204
+    assert [mail.recipient for mail in reminders(client)] == ["second@example.com"]
+    raw = reminders(client)[0].body.split("cart_unsubscribe=", 1)[1].split()[0]
+    assert client.post("/carts/unsubscribe", json={"token": raw}).status_code == 204
+    assert reminders(client) == [] and saved_carts(client) == []
+
+
+def test_sweep_purges_old_finished_reminders_only(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item))
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item, token="second-cart-0000001", email="second@example.com"))
+    sweep(client, timedelta(hours=5))
+    with client.test_session_factory() as db:
+        first, second = db.scalars(select(EmailOutbox).order_by(EmailOutbox.id)).all()[-2:]
+        first.status = "sent"
+        db.commit()
+    sweep(client, timedelta(days=29))
+    assert len(reminders(client)) == 2
+    sweep(client, timedelta(days=31))
+    assert [mail.status for mail in reminders(client)] == ["pending"]
+
+
+def test_sweep_fails_closed_without_public_url_outside_development(client, monkeypatch):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(product(client, owner, shop["slug"])))
+    monkeypatch.delenv("PUBLIC_APP_URL", raising=False)
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    with client.test_session_factory() as db:  # unset ENVIRONMENT is not development
+        assert email_worker.sweep_abandoned_carts(db, datetime.now(timezone.utc) + timedelta(hours=5)) == 0
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    assert sweep(client, timedelta(hours=5)) == 0 and reminders(client) == []
+    assert saved_carts(client)[0].reminded_at is None
+    monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example.com")
+    assert sweep(client, timedelta(hours=5)) == 1 and "https://shop.example.com/store.html" in reminders(client)[0].body
+
+
+def test_sweep_isolates_a_failing_cart(client, monkeypatch):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item))
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item, token="second-cart-0000001", email="second@example.com"))
+    original = email_worker.queue_cart_reminder
+
+    def flaky(db, cart, now, app_url):
+        queued = original(db, cart, now, app_url)
+        db.flush()
+        if cart.email == "shopper@example.com":
+            raise ValueError("bad cart")  # after its reminder row was written, so the savepoint must undo it
+        return queued
+
+    monkeypatch.setattr(email_worker, "queue_cart_reminder", flaky)
+    assert sweep(client, timedelta(hours=5)) == 2
+    assert [mail.recipient for mail in reminders(client)] == ["second@example.com"]
+    assert all(row.reminded_at is not None for row in saved_carts(client))
+
+
+def test_sweep_marks_reminded_without_email_when_product_unpublished(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item))
+    update = {"name": item["name"], "price": "25.00", "inventory": item["inventory"], "category": "Accessories", "published": False}
+    assert client.put(f"/stores/{shop['slug']}/products/{item['id']}", headers=owner, json=update).status_code == 200
+    assert sweep(client, timedelta(hours=5)) == 1
+    assert reminders(client) == []
+    row = saved_carts(client)[0]
+    assert row.reminded_at is not None and row.recovered_at is None
+
+
+def test_sweep_skips_deleted_variant_without_crashing(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    shirt = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Shirt", "price": "20.00", "variants": [{"name": "Small", "inventory": 3}]}).json()
+    variant_id = shirt["variants"][0]["id"]
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(shirt, variant_id=variant_id))
+    with client.test_session_factory() as db:
+        db.query(ProductVariant).filter(ProductVariant.id == variant_id).delete()
+        db.commit()
+    assert sweep(client, timedelta(hours=5)) == 1
+    assert reminders(client) == []
+    row = saved_carts(client)[0]
+    assert row.reminded_at is not None
+
+
+def test_reminder_email_never_includes_another_stores_product(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    other = store(client, owner, "Other Shop", "other-shop")
+    item = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Special Item", "price": "9.99", "inventory": 5}).json()
+    other_item = client.post(f"/stores/{other['slug']}/products", headers=owner, json={"name": "Special Item", "price": "999.00", "inventory": 5}).json()
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item, token="store-a-cart-000000"))
+    client.post(f"/stores/{other['slug']}/carts", json=cart_payload(other_item, token="store-b-cart-000000", email="other@example.com"))
+    assert sweep(client, timedelta(hours=5)) == 2
+    mails = {mail.recipient: mail for mail in reminders(client)}
+    assert "999.00" not in mails["shopper@example.com"].body
+    assert "9.99" not in mails["other@example.com"].body
+
+
+def test_place_order_idempotent_replay_does_not_reprocess_cart(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item, token="idem-cart-0000000001"))
+    assert sweep(client, timedelta(hours=5)) == 1
+    mark_reminders_sent(client)
+    order = {"buyer_name": "Buyer Name", "buyer_email": "shopper@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
+             "items": [{"product_id": item["id"], "quantity": 1}], "cart_token": "idem-cart-0000000001",
+             "idempotency_key": "idem-key-0000000000000001"}
+    first = client.post(f"/stores/{shop['slug']}/orders", json=order)
+    assert first.status_code == 201 and first.json()["message"] == "Order received. The store will contact you to confirm before shipping. Payment is due on delivery."
+    replay = client.post(f"/stores/{shop['slug']}/orders", json=order)
+    assert replay.status_code == 201 and replay.json()["message"] == "This order was already received."
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count(Order.id))) == 1
+        assert db.scalar(select(func.count(Order.id)).where(Order.recovered_from_reminder.is_(True))) == 1
+    row = saved_carts(client)[0]
+    assert row.recovered_at is not None
+    assert client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()["funnel"]["recovered_orders"] == 1
+
+
+def seed_cart_before_insert(monkeypatch, store_id, token, email):
+    """Commit a conflicting row between save_cart's lookup and its insert, as a concurrent request would."""
+    original = api_main.enforce_auth_limit
+
+    def racing(db, scope, value):
+        if scope == "cart-new-email-ip":
+            db.add(AbandonedCart(store_id=store_id, cart_token_hash=api_main.token_digest(token), email=email, email_canon_hash=email_worker.email_hash(email), items="[]"))
+            db.commit()
+        return original(db, scope, value)
+
+    monkeypatch.setattr(api_main, "enforce_auth_limit", racing)
+
+
+def test_concurrent_save_for_same_token_applies_as_update(client, monkeypatch):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    seed_cart_before_insert(monkeypatch, shop["id"], "cart-token-0000000001", "shopper@example.com")
+    assert client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item)).status_code == 204
+    [row] = saved_carts(client)
+    assert json.loads(row.items) == [{"product_id": item["id"], "variant_id": None, "quantity": 2}]
+
+
+def test_concurrent_save_for_same_email_other_token_is_noop(client, monkeypatch):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    seed_cart_before_insert(monkeypatch, shop["id"], "racing-token-000000001", "shopper@example.com")
+    assert client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item)).status_code == 204
+    [row] = saved_carts(client)
+    assert row.cart_token_hash == api_main.token_digest("racing-token-000000001") and row.items == "[]"
+
+
+def test_order_from_another_device_matches_cart_by_email(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item))
+    assert sweep(client, timedelta(hours=5)) == 1 and len(reminders(client)) == 1
+    order = {"buyer_name": "Buyer Name", "buyer_email": "Shopper+phone@Example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
+             "cart_token": "phone-cart-000000001", "items": [{"product_id": item["id"], "quantity": 1}]}
+    assert client.post(f"/stores/{shop['slug']}/orders", json=order).status_code == 201
+    assert reminders(client) == [] and saved_carts(client)[0].recovered_at is not None
+    with client.test_session_factory() as db:
+        assert db.scalar(select(Order.recovered_from_reminder)) is False  # the reminder it cancelled was never delivered
+
+
+def test_withdrawal_from_second_device_deletes_row_by_email(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    path = f"/stores/{shop['slug']}/carts"
+    client.post(path, json=cart_payload(item))
+    client.post(path, json=cart_payload(item, token="bystander-cart-00001", email="bystander@example.com"))
+    sweep(client, timedelta(hours=5))
+    assert client.post(path, json={"consent": False, "cart_token": "phone-cart-000000001", "email": "SHOPPER@example.com"}).status_code == 204
+    assert [row.email for row in saved_carts(client)] == ["bystander@example.com"]
+    assert [mail.recipient for mail in reminders(client)] == ["bystander@example.com"]
+
+
+def test_new_cart_emails_are_limited_per_ip_but_bag_edits_are_not(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    path = f"/stores/{shop['slug']}/carts"
+    for index in range(5):
+        assert client.post(path, json=cart_payload(item, token=f"new-cart-00000000{index}", email=f"victim{index}@example.com")).status_code == 204
+    limited = client.post(path, json=cart_payload(item, token="new-cart-000000009", email="victim9@example.com"))
+    assert limited.status_code == 429 and limited.headers["retry-after"] == "86400"
+    # Editing an existing bag and re-saving a known email under another token do not create rows, so are not charged.
+    assert client.post(path, json={**cart_payload(item, token="new-cart-000000000", email="victim0@example.com"), "items": [{"product_id": item["id"], "quantity": 3}]}).status_code == 204
+    assert client.post(path, json=cart_payload(item, token="new-cart-000000008", email="victim1@example.com")).status_code == 204
+    assert len(saved_carts(client)) == 5
+
+
+def test_unsubscribe_link_works_after_bag_is_deleted(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    other = store(client, owner, "Other Shop", "other-shop")
+    path = f"/stores/{shop['slug']}/carts"
+    client.post(path, json=cart_payload(product(client, owner, shop["slug"])))
+    sweep(client, timedelta(hours=5))
+    raw = unsubscribe_token(reminders(client)[0])
+    assert client.post(path, json={"consent": False, "cart_token": "cart-token-0000000001"}).status_code == 204
+    assert saved_carts(client) == []
+    # A bag in another store for the same inbox has a pending reminder the global unsubscribe must cancel.
+    client.post(f"/stores/{other['slug']}/carts", json=cart_payload(product(client, owner, other["slug"]), token="other-cart-00000001"))
+    with client.test_session_factory() as db:
+        db.query(CartReminderLog).delete()
+        db.commit()
+    sweep(client, timedelta(hours=5))
+    assert [mail.store_id for mail in reminders(client)] == [other["id"]]
+    assert client.post("/carts/unsubscribe", json={"token": raw}).status_code == 204
+    with client.test_session_factory() as db:
+        assert db.get(CartReminderSuppression, email_worker.email_hash("shopper@example.com")) is not None
+        assert db.get(CartUnsubscribeToken, api_main.token_digest(raw)) is not None  # retained, hashes only
+    assert reminders(client) == [] and [row.store_id for row in saved_carts(client)] == [other["id"]]
+
+
+def test_only_a_sent_reminder_credits_the_order(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    other = store(client, owner, "Other Shop", "other-shop")
+    item = product(client, owner, shop["slug"], inventory=10)
+    other_item = product(client, owner, other["slug"], inventory=10)
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item))
+    client.post(f"/stores/{other['slug']}/carts", json=cart_payload(other_item, token="other-cart-00000001"))
+    # The other store's bag is marked reminded but skipped by the weekly cross-store dedupe, so no email exists for it.
+    assert sweep(client, timedelta(hours=5)) == 2 and [mail.store_id for mail in reminders(client)] == [shop["id"]]
+    assert all(row.reminded_at is not None for row in saved_carts(client))
+    mark_reminders_sent(client)
+    order = {"buyer_name": "Buyer Name", "buyer_email": "shopper@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street"}
+    assert client.post(f"/stores/{other['slug']}/orders", json={**order, "cart_token": "other-cart-00000001", "items": [{"product_id": other_item["id"], "quantity": 1}]}).status_code == 201
+    assert client.post(f"/stores/{shop['slug']}/orders", json={**order, "cart_token": "cart-token-0000000001", "items": [{"product_id": item["id"], "quantity": 1}]}).status_code == 201
+    with client.test_session_factory() as db:
+        assert dict(db.execute(select(Order.store_id, Order.recovered_from_reminder)).all()) == {other["id"]: False, shop["id"]: True}
+    assert all(row.recovered_at is not None for row in saved_carts(client))
+    assert client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()["funnel"]["recovered_orders"] == 1
+    assert client.get(f"/stores/{other['slug']}/analytics", headers=owner).json()["funnel"]["recovered_orders"] == 0
+
+
+def reminded_in_two_stores(client):
+    """A sent reminder from the first store plus a pending one from a second store, both to the same inbox."""
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    other = store(client, owner, "Other Shop", "other-shop")
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(product(client, owner, shop["slug"])))
+    sweep(client, timedelta(hours=5))
+    [mail] = reminders(client)
+    mark_reminders_sent(client)
+    client.post(f"/stores/{other['slug']}/carts", json=cart_payload(product(client, owner, other["slug"]), token="other-cart-00000001"))
+    with client.test_session_factory() as db:
+        db.query(CartReminderLog).delete()
+        db.commit()
+    sweep(client, timedelta(hours=5))
+    assert [(row.store_id, row.status) for row in reminders(client)] == [(shop["id"], "sent"), (other["id"], "pending")]
+    return owner, shop, other, mail
+
+
+def test_unsubscribe_link_is_slug_free_and_survives_store_rename(client):
+    owner, shop, other, mail = reminded_in_two_stores(client)
+    assert f"store.html#cart_unsubscribe={unsubscribe_token(mail)}" in mail.body and "slug=" not in mail.body.split("Stop bag reminders", 1)[1]
+    # An unknown token is answered the same way and writes nothing.
+    assert client.post("/carts/unsubscribe", json={"token": "x" * 43}).status_code == 204
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(CartReminderSuppression)) == 0
+    settings = {"currency": "USD", "slug": "renamed-goods"}
+    assert client.patch(f"/stores/{shop['slug']}/settings", headers=owner, json=settings).status_code == 200
+    assert client.post("/carts/unsubscribe", json={"token": unsubscribe_token(mail)}).status_code == 204
+    with client.test_session_factory() as db:
+        assert db.get(CartReminderSuppression, email_worker.email_hash("shopper@example.com")) is not None
+    assert [row.status for row in reminders(client)] == ["sent"] and [row.store_id for row in saved_carts(client)] == [other["id"]]
+
+
+def test_unsubscribe_link_survives_store_deletion(client):
+    owner, shop, other, mail = reminded_in_two_stores(client)
+    with client.test_session_factory() as db:
+        db.execute(delete(Store).where(Store.id == shop["id"]))
+        db.commit()
+    assert client.post("/carts/unsubscribe", json={"token": unsubscribe_token(mail)}).status_code == 204
+    with client.test_session_factory() as db:
+        assert db.get(CartReminderSuppression, email_worker.email_hash("shopper@example.com")) is not None
+        assert db.get(CartUnsubscribeToken, api_main.token_digest(unsubscribe_token(mail))) is not None
+    assert [row.status for row in reminders(client) if row.store_id == other["id"]] == []
+    assert other["id"] in [row.store_id for row in saved_carts(client)]
+
+
+@pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="SQLite in this test suite never enables FK enforcement, so ON DELETE CASCADE/SET NULL are no-ops here")
+def test_store_deletion_cascades_cart_and_nulls_unsubscribe_token_on_postgres(client):
+    """abandoned_carts.store_id is ondelete=CASCADE and cart_unsubscribe_tokens.store_id is ondelete=SET NULL;
+    a bulk `delete(Store)` (no ORM cascade) only proves those FK actions when the database itself enforces them."""
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item))
+    assert sweep(client, timedelta(hours=5)) == 1
+    raw = unsubscribe_token(reminders(client)[0])
+    token_hash = api_main.token_digest(raw)
+    with client.test_session_factory() as db:
+        db.execute(delete(Store).where(Store.id == shop["id"]))
+        db.commit()
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(AbandonedCart)) == 0  # CASCADE removed the bag with its store
+        token = db.get(CartUnsubscribeToken, token_hash)
+        assert token is not None and token.store_id is None  # SET NULL, row itself is retained
+    # The link still works and still suppresses even though its store and bag are both gone.
+    assert client.post("/carts/unsubscribe", json={"token": raw}).status_code == 204
+    with client.test_session_factory() as db:
+        assert db.get(CartReminderSuppression, email_worker.email_hash("shopper@example.com")) is not None
+
+
+def test_order_matching_two_carts_by_token_and_email_credits_recovery_once(client):
+    """One order can match two distinct AbandonedCart rows in the same store (one via cart_token, one via
+    buyer_email); recovered_from_reminder must end up True from the sent one without creating a second Order
+    or double-counting the funnel, regardless of which row the loop visits first."""
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    path = f"/stores/{shop['slug']}/carts"
+    client.post(path, json=cart_payload(item, token="token-aaaaaaaaaaaaaa", email="alice@example.com"))
+    assert sweep(client, timedelta(hours=5)) == 1
+    mark_reminders_sent(client)
+    # Never swept, so no EmailOutbox row exists for this cart at all: it cannot credit the order by itself.
+    client.post(path, json=cart_payload(item, token="token-bbbbbbbbbbbbbb", email="bob@example.com"))
+    assert len(saved_carts(client)) == 2
+    order = {"buyer_name": "Buyer Name", "buyer_email": "bob@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
+             "cart_token": "token-aaaaaaaaaaaaaa", "items": [{"product_id": item["id"], "quantity": 1}]}
+    assert client.post(f"/stores/{shop['slug']}/orders", json=order).status_code == 201
+    assert all(row.recovered_at is not None for row in saved_carts(client))
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(Order)) == 1
+        assert db.scalars(select(Order.recovered_from_reminder)).all() == [True]
+    assert client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()["funnel"]["recovered_orders"] == 1
+
+
+def test_sweep_purges_year_old_unsubscribe_tokens_but_keeps_suppressions(client):
+    now = datetime.now(timezone.utc)
+    with client.test_session_factory() as db:
+        db.add_all([CartUnsubscribeToken(token_hash="a" * 64, email_canon_hash="e" * 64, created_at=now - timedelta(days=366)),
+                    CartUnsubscribeToken(token_hash="b" * 64, email_canon_hash="e" * 64, created_at=now - timedelta(days=364)),
+                    CartReminderSuppression(email_hash="e" * 64)])
+        db.commit()
+    sweep(client, timedelta(0))
+    with client.test_session_factory() as db:
+        assert db.scalars(select(CartUnsubscribeToken.token_hash)).all() == ["b" * 64]
+        assert db.get(CartReminderSuppression, "e" * 64) is not None
+
+
+def test_idempotent_order_replay_does_not_double_count_recovered_funnel(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item, token="replay-cart-000000001"))
+    assert sweep(client, timedelta(hours=5)) == 1
+    mark_reminders_sent(client)
+    order = {"buyer_name": "Buyer Name", "buyer_email": "shopper@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
+             "cart_token": "replay-cart-000000001", "idempotency_key": "replay-key-0000000001",
+             "items": [{"product_id": item["id"], "quantity": 1}]}
+    first = client.post(f"/stores/{shop['slug']}/orders", json=order)
+    assert first.status_code == 201, first.text
+    assert client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()["funnel"]["recovered_orders"] == 1
+    # A retried submission (network retry, double click) with the same idempotency key must not re-run cart
+    # recovery a second time -- it returns the cached order and touches nothing else.
+    replay = client.post(f"/stores/{shop['slug']}/orders", json=order)
+    assert replay.status_code == 201 and replay.json()["order_number"] == first.json()["order_number"]
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(Order)) == 1
+    assert client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()["funnel"]["recovered_orders"] == 1

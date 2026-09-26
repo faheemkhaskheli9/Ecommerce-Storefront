@@ -21,7 +21,7 @@ The product is currently optimized for early sellers who need a fast path from a
 - Automatic shipping labels, carrier integrations, payouts, refunds, or settlement reports.
 - Automatic custom-domain DNS provisioning.
 - Native mobile apps.
-- Full CRM, marketing automation, or abandoned-cart recovery.
+- Full CRM or marketing automation beyond the single consent-based abandoned-cart reminder email.
 
 ## 4. Target Users
 
@@ -249,6 +249,10 @@ Core persisted entities:
 - `CallSignal`: short-lived WebRTC signaling payload.
 - `AuditLog`: tenant-scoped record of sensitive actions.
 - `StorefrontEvent`: anonymous storefront funnel event (store view, product view, cart add, checkout start/complete) keyed by a browser session id.
+- `AbandonedCart`: consented bag snapshot (no prices) kept for one reminder email per store per shopper.
+- `CartReminderSuppression`: canonical-email hash that opted out of cart reminders at every store, kept permanently.
+- `CartReminderLog`: per-canonical-email record used to cap reminders to one per inbox per week.
+- `CartUnsubscribeToken`: hash of an emailed unsubscribe token, kept after its store or bag is gone so the link keeps working.
 
 ## 10. Technical Architecture
 
@@ -328,7 +332,6 @@ Key endpoint groups:
 - Show the conversion funnel in the dashboard and count completed orders from order records.
 - Import images from captured URLs into R2 (today they are listed as missing images for re-upload).
 - Retention export before delete, and scheduled retention instead of a manual apply.
-- Abandoned cart signals.
 
 ### Future Enhancements
 

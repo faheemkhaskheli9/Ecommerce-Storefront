@@ -16,11 +16,13 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, Re
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from database import SessionLocal, get_db
-from models import AuditLog, AuthAttempt, CallSignal, Conversation, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
-from schemas import CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCreate, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, normalize_phone
+from email_worker import cancel_cart_reminders, cart_reminder_key, email_hash
+from models import AbandonedCart, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
+from schemas import CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCreate, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, normalize_phone
 import media
 import uuid
 
@@ -40,7 +42,7 @@ PAYMENT_TRANSITIONS = {"pending": {"partially_paid", "paid"}, "partially_paid": 
 PAYMENT_CORRECTIONS = {"paid": {"partially_paid", "pending"}, "partially_paid": {"pending"}}
 # scope -> (max attempts, window seconds)
 # ponytail: order-ip 10/h per IP can block shoppers sharing one CGNAT address; raise it or key per (store, ip) if that shows up
-AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900), "order-ip": (10, 3600), "discount-fail-ip": (30, 3600), "event-session": (60, 600), "event-ip": (300, 600)}
+AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900), "order-ip": (10, 3600), "discount-fail-ip": (30, 3600), "event-session": (60, 600), "event-ip": (300, 600), "cart-ip": (30, 900), "cart-new-email-ip": (5, 86400)}
 if os.getenv("ENVIRONMENT", "development").lower() == "production":
     signing_key = os.getenv("MEDIA_SIGNING_KEY", "")
     if len(signing_key.encode()) < 32:
@@ -466,6 +468,95 @@ def record_storefront_event(slug: str, data: StorefrontEventCreate, request: Req
     return Response(status_code=204)
 
 
+@app.post("/stores/{slug}/carts", status_code=204)
+def save_cart(slug: str, data: CartSave, request: Request, db: Session = Depends(get_db)):
+    """Store a consented bag snapshot for one reminder email; consent=false withdraws and deletes it."""
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    cart_hash = token_digest(data.cart_token)
+    by_token = (AbandonedCart.store_id == store.id) & (AbandonedCart.cart_token_hash == cart_hash)
+    if not data.consent:
+        # Withdrawal is never rate-limited: a shopper must always be able to take consent back. Matching the email too lets
+        # a second device withdraw; deleting only ever reduces mail. Rows are locked so a mid-flight sweep cannot re-queue.
+        match = by_token | ((AbandonedCart.store_id == store.id) & (AbandonedCart.email_canon_hash == email_hash(data.email))) if data.email else by_token
+        for cart in db.scalars(select(AbandonedCart).where(match).order_by(AbandonedCart.id).with_for_update()).all():
+            cancel_cart_reminders(db, cart)
+            db.delete(cart)
+        db.commit()
+        return Response(status_code=204)
+    record_auth_attempts(db, enforce_auth_limit(db, "cart-ip", client_ip(request)))
+    if not data.email or not data.items:
+        raise HTTPException(422, "Enter your email and add an item to save this bag")
+    product_ids = {line.product_id for line in data.items}
+    products = {product.id: product for product in db.scalars(select(Product).options(joinedload(Product.variants)).where(
+        Product.store_id == store.id, Product.id.in_(product_ids), Product.published.is_(True))).unique().all()}
+    if len(products) != len(product_ids):
+        raise HTTPException(422, "One or more products are unavailable")
+    for line in data.items:
+        variant_ids = {variant.id for variant in products[line.product_id].variants}
+        if line.variant_id is not None and line.variant_id not in variant_ids:
+            raise HTTPException(422, "A selected product option is unavailable")
+        if variant_ids and line.variant_id is None:
+            raise HTTPException(422, f"Choose an option for {products[line.product_id].name}")
+    canon_hash = email_hash(data.email)
+    # Silent no-op so the response does not reveal which emails unsubscribed.
+    if db.get(CartReminderSuppression, canon_hash):
+        return Response(status_code=204)
+    for _ in range(2):  # the second pass re-reads after a concurrent save won the insert, and applies as an update
+        cart = db.scalar(select(AbandonedCart).where(by_token))
+        by_email = db.scalar(select(AbandonedCart).where(AbandonedCart.store_id == store.id, AbandonedCart.email_canon_hash == canon_hash))
+        # First token wins: another token's row for this email is never moved or edited, and an ordered bag stays closed.
+        if (by_email and by_email is not cart) or (cart and cart.recovered_at):
+            return Response(status_code=204)
+        if not cart:
+            # Only new rows cost this budget, so one IP cannot seed reminders to many inboxes; bag edits are free.
+            record_auth_attempts(db, enforce_auth_limit(db, "cart-new-email-ip", client_ip(request)))
+            cart = AbandonedCart(store_id=store.id, cart_token_hash=cart_hash)
+            db.add(cart)
+        # reminded_at is deliberately kept: editing the bag after the one reminder must not re-arm another.
+        cart.email = data.email
+        cart.email_canon_hash = canon_hash
+        cart.items = json.dumps([line.model_dump() for line in data.items])
+        cart.updated_at = utcnow()
+        try:
+            db.commit()
+            break
+        except IntegrityError:
+            db.rollback()
+    return Response(status_code=204)
+
+
+def apply_cart_unsubscribe(db: Session, token_hash: str) -> None:
+    for attempt in range(2):  # the second pass runs after a concurrent click won the suppression insert, and finds it
+        token = db.get(CartUnsubscribeToken, token_hash)
+        if not token:
+            return
+        if not db.get(CartReminderSuppression, token.email_canon_hash):
+            db.add(CartReminderSuppression(email_hash=token.email_canon_hash))
+        # Suppression is global, so cancel this inbox's pending reminders everywhere; only the emailing store's bag is deleted.
+        # Locked in id order (no deadlock between concurrent requests) so a sweep mid-transaction cannot commit a reminder after this.
+        for cart in db.scalars(select(AbandonedCart).where(AbandonedCart.email_canon_hash == token.email_canon_hash).order_by(AbandonedCart.id).with_for_update()).all():
+            cancel_cart_reminders(db, cart)
+            if cart.store_id == token.store_id:
+                db.delete(cart)
+        try:
+            db.commit()
+            return
+        except IntegrityError:
+            db.rollback()
+            if attempt:
+                raise
+
+
+@app.post("/carts/unsubscribe", status_code=204)
+def unsubscribe_cart_by_token(data: CartUnsubscribe, db: Session = Depends(get_db)):
+    # Slug-free so the emailed link survives a store rename or deletion; 204 either way, so tokens cannot be probed.
+    # POST from the storefront, never GET: mail scanners prefetch links and must not delete bags.
+    apply_cart_unsubscribe(db, token_digest(data.token))
+    return Response(status_code=204)
+
+
 @app.patch("/stores/{slug}/design")
 def update_store_design(slug: str, data: StoreDesignUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db, "manage_settings")
@@ -867,6 +958,17 @@ def place_order(slug: str, data: OrderCreate, request: Request, db: Session = De
     db.flush()
     for stocked, quantity in moved:
         record_stock(db, store.id, stocked, "order", -quantity, None, order.id)
+    # Match by email as well as token, so ordering from another device still closes the bag and cancels its reminder.
+    match = AbandonedCart.email_canon_hash == email_hash(order.buyer_email)
+    if data.cart_token:
+        match = match | (AbandonedCart.cart_token_hash == token_digest(data.cart_token))
+    for cart in db.scalars(select(AbandonedCart).where(AbandonedCart.store_id == store.id, AbandonedCart.recovered_at.is_(None), match).order_by(AbandonedCart.id).with_for_update()).all():
+        cart.recovered_at = utcnow()
+        # Credit only a delivered reminder: reminded_at is also set for skipped, retired and still-pending ones. Read before the cancel.
+        # On Postgres a worker mid-send has not yet committed "sent", so that rare order is undercounted; it is never over-credited.
+        order.recovered_from_reminder = order.recovered_from_reminder or db.scalar(select(EmailOutbox.id).where(
+            EmailOutbox.event_key == cart_reminder_key(cart), EmailOutbox.status == "sent").limit(1)) is not None
+        cancel_cart_reminders(db, cart)
     db.add(Notification(store_id=store.id, order_id=order.id, kind="new_order", title=f"New order #{order.order_number}", body=f"{order.buyer_name} placed an order for {store.currency} {total:.2f}."))
     payment_note = (f"Advance due now: {store.currency} {advance_due:.2f}. Pay using:\n{instructions}\nThe balance of {store.currency} {total - advance_due:.2f} is due on delivery."
                     if advance_due > 0 else "Payment is due on delivery.")
@@ -1409,6 +1511,7 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
     completed_count = db.scalar(
         select(func.count(Order.id)).where(*filters, Order.status == "completed")
     ) or 0
+    recovered = db.scalar(select(func.count(Order.id)).where(*filters, Order.recovered_from_reminder.is_(True))) or 0
     top_products = db.execute(
         select(
             OrderItem.product_name,
@@ -1450,6 +1553,7 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
             "checkout_completes": checkout_completes,
             "checkout_completion_rate": round(checkout_completes / checkout_starts, 4) if checkout_starts else 0,
             "store_conversion_rate": round(checkout_completes / store_views, 4) if store_views else 0,
+            "recovered_orders": int(recovered),
         },
     }
 
