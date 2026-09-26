@@ -2,12 +2,13 @@ import os
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from database import Base, get_db
 from main import app
+from models import EmailOutbox
 
 # CI sets this to a PostgreSQL URL so tests also run against the production database engine.
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
@@ -54,3 +55,19 @@ def product(client, headers, slug, name="Linen tote", price="25.00", inventory=4
     response = client.post(f"/stores/{slug}/products", headers=headers, json={"name": name, "price": price, "inventory": inventory, "category": "Accessories"})
     assert response.status_code == 201, response.text
     return response.json()
+
+
+def verification_token(client, headers):
+    """Requests a verification email for the given user's headers and returns the raw token from the outbox."""
+    user_id = client.get("/auth/me", headers=headers).json()["id"]
+    assert client.post("/auth/email-verification/request", headers=headers).status_code == 200
+    with client.test_session_factory() as db:
+        message = db.scalar(select(EmailOutbox).where(EmailOutbox.event_key.like(f"email-verification:{user_id}:%")).order_by(EmailOutbox.id.desc()))
+        return message.body.split("verify_email=", 1)[1].split()[0]
+
+
+def verify_email(client, headers):
+    """Drives the real email-verification token flow (request -> outbox -> confirm) for the given user's headers."""
+    confirmed = client.post("/auth/email-verification/confirm", headers=headers, json={"token": verification_token(client, headers)})
+    assert confirmed.status_code == 200, confirmed.text
+    return confirmed.json()
