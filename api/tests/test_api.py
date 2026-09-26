@@ -253,6 +253,27 @@ def test_merchant_analytics_are_tenant_scoped_and_include_order_totals(client):
     assert client.get(f"/stores/{shop['slug']}/analytics", headers=other).status_code == 404
 
 
+def test_analytics_funnel_is_tenant_scoped_and_counts_orders_not_events(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    other_shop = store(client, merchant(client, "other@example.com"), "Other Shop", "other-shop")
+    item = product(client, owner, shop["slug"], inventory=10)
+    def event(slug, event_type, **extra):
+        assert client.post(f"/stores/{slug}/events", json={"session_id": "session-0001", "event_type": event_type, **extra}).status_code == 204
+    for event_type in ("store_view", "store_view", "cart_add", "checkout_start", "checkout_complete", "checkout_complete", "checkout_complete"):
+        event(shop["slug"], event_type)
+    event(shop["slug"], "product_view", product_id=item["id"])
+    for event_type in ("store_view",) * 5 + ("checkout_complete",):
+        event(other_shop["slug"], event_type)
+    payload = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "555-0100", "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    assert client.post(f"/stores/{shop['slug']}/orders", json=payload).status_code == 201
+    funnel = client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()["funnel"]
+    assert funnel == {"store_views": 2, "product_views": 1, "cart_adds": 1, "checkout_starts": 1, "checkout_completes": 1,
+                      "checkout_completion_rate": 1.0, "store_conversion_rate": 0.5}
+    future = client.get(f"/stores/{shop['slug']}/analytics", headers=owner, params={"start_date": "2099-01-01", "end_date": "2099-01-02"}).json()["funnel"]
+    assert future["store_views"] == 0 and future["checkout_completes"] == 0
+
+
 def test_customer_order_lookup_is_rate_limited(client):
     owner = merchant(client)
     shop = store(client, owner)

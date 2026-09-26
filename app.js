@@ -323,7 +323,9 @@ async function loadAnalytics() {
   if (orderNote) orderNote.textContent = `${data.completed_order_count} completed · ${data.top_products.length} products sold`;
   const daily = data.daily_sales.length ? data.daily_sales.map(row => `<div class="notification-item"><b>${safe(row.date)}</b><span>${money(row.sales)}</span></div>`).join('') : '<p class="field-hint">No completed sales in this date range.</p>';
   const top = data.top_products.length ? data.top_products.map(row => `<div class="notification-item"><b>${safe(row.name)}</b><span>${row.units_sold} sold · ${money(row.sales)}</span></div>`).join('') : '<p class="field-hint">No best-selling products in this date range.</p>';
-  $('#analytics-breakdown').innerHTML = `<div class="form-row"><div><h3>Daily completed sales</h3>${daily}</div><div><h3>Top products</h3>${top}</div></div>`;
+  const f = data.funnel, steps = [['Store views', f.store_views], ['Product views', f.product_views], ['Cart adds', f.cart_adds], ['Checkout starts', f.checkout_starts], ['Orders', f.checkout_completes]];
+  const funnel = steps.map(([label, n], i) => `<div class="notification-item"><b>${label}</b><span>${n}${i ? ` · ${steps[i - 1][1] ? `${Math.round(n / steps[i - 1][1] * 100)}%` : '—'} of previous` : ''}</span></div>`).join('') + `<p class="field-hint">Store views to orders: ${(f.store_conversion_rate * 100).toFixed(1)}%</p>`;
+  $('#analytics-breakdown').innerHTML = `<div class="form-row analytics-columns"><div><h3>Shopper funnel</h3>${funnel}</div><div><h3>Daily completed sales</h3>${daily}</div><div><h3>Top products</h3>${top}</div></div>`;
 }
 async function loadOrders(more = false) {
   if (!tenant || (more && !ordersNext)) return;

@@ -1244,7 +1244,7 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
     ).all())
     store_views = int(event_counts.get("store_view", 0))
     checkout_starts = int(event_counts.get("checkout_start", 0))
-    checkout_completes = int(event_counts.get("checkout_complete", 0))
+    checkout_completes = int(order_count)  # orders are server truth; the checkout_complete event is client-reported
     return {
         "currency": store.currency,
         "order_count": int(order_count),
