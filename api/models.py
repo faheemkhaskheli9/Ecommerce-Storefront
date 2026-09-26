@@ -16,6 +16,7 @@ class User(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     email: Mapped[str] = mapped_column(String(254), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(256))
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     stores: Mapped[list["Store"]] = relationship(back_populates="owner", cascade="all, delete-orphan")
 
@@ -38,6 +39,8 @@ class Store(Base):
     seo_description: Mapped[str] = mapped_column(String(160), default="")
     custom_domain: Mapped[str | None] = mapped_column(String(253), nullable=True, unique=True)
     domain_verification_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    low_stock_threshold: Mapped[int] = mapped_column(Integer, default=0)
+    retention_days: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     owner: Mapped[User] = relationship(back_populates="stores")
     products: Mapped[list["Product"]] = relationship(back_populates="store", cascade="all, delete-orphan")
@@ -54,6 +57,7 @@ class Product(Base):
     price: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     inventory: Mapped[int] = mapped_column(Integer, default=0)
     image_key: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    pending_image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     published: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     store: Mapped[Store] = relationship(back_populates="products")
@@ -96,6 +100,10 @@ class Order(Base):
     tax: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))
     discount: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))
     currency: Mapped[str] = mapped_column(String(3), default="USD")
+    payment_method: Mapped[str] = mapped_column(String(40), default="cash_on_delivery")
+    payment_status: Mapped[str] = mapped_column(String(24), default="pending")
+    payment_provider: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    payment_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     store: Mapped[Store] = relationship(back_populates="orders")
@@ -131,6 +139,7 @@ class Notification(Base):
 class EmailOutbox(Base):
     __tablename__ = "email_outbox"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_id: Mapped[int | None] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), nullable=True, index=True)
     event_key: Mapped[str] = mapped_column(String(120), unique=True, index=True)
     recipient: Mapped[str] = mapped_column(String(254))
     subject: Mapped[str] = mapped_column(String(200))
@@ -149,6 +158,26 @@ class PasswordResetToken(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+class EmailVerificationToken(Base):
+    __tablename__ = "email_verification_tokens"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+class StoreMember(Base):
+    __tablename__ = "store_members"
+    __table_args__ = (UniqueConstraint("store_id", "email"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    email: Mapped[str] = mapped_column(String(254), index=True)
+    role: Mapped[str] = mapped_column(String(24))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 
@@ -179,6 +208,9 @@ class Message(Base):
     conversation_id: Mapped[int] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), index=True)
     sender: Mapped[str] = mapped_column(String(12))
     body: Mapped[str] = mapped_column(String(2000))
+    attachment_key: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    attachment_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    attachment_type: Mapped[str | None] = mapped_column(String(60), nullable=True)
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
     conversation: Mapped[Conversation] = relationship(back_populates="messages")
@@ -202,4 +234,14 @@ class CallSignal(Base):
     call_id: Mapped[str] = mapped_column(String(36), index=True)
     sender: Mapped[str] = mapped_column(String(12))
     payload: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
+
+
+class StorefrontEvent(Base):
+    __tablename__ = "storefront_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
+    session_id: Mapped[str] = mapped_column(String(80), index=True)
+    event_type: Mapped[str] = mapped_column(String(40), index=True)
+    product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)

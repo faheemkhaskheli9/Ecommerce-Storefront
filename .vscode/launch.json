@@ -17,11 +17,20 @@
     },
     {
       "name": "Storefront (127.0.0.1:5500)",
-      "type": "msedge",
+      "type": "debugpy",
       "request": "launch",
-      "url": "http://127.0.0.1:5500",
-      "webRoot": "${workspaceFolder}/dist",
-      "preLaunchTask": "serve"
+      "module": "http.server",
+      "args": ["5500", "--bind", "127.0.0.1", "--directory", "dist"],
+      "cwd": "${workspaceFolder}",
+      "python": "${workspaceFolder}/api/.venv/Scripts/python.exe",
+      "env": { "PYTHONUNBUFFERED": "1" },
+      "serverReadyAction": {
+        "pattern": "Serving HTTP on .* port (\\d+)",
+        "uriFormat": "http://127.0.0.1:%s",
+        "action": "debugWithEdge",
+        "webRoot": "${workspaceFolder}/dist"
+      },
+      "preLaunchTask": "build-frontend"
     }
   ],
   "compounds": [

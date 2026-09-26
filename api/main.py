@@ -13,12 +13,13 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response, Request
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import ValidationError
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, joinedload
 
 from database import SessionLocal, get_db
-from models import AuditLog, CallSignal, Conversation, EmailOutbox, LoginSession, Message, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, User
-from schemas import CommerceSettingsUpdate, ConversationStart, Credentials, MediaUploadRequest, MessageCreate, OrderCreate, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, StoreCreate, StoreDesignUpdate, StoreUpdate
+from models import AuditLog, CallSignal, Conversation, EmailOutbox, EmailVerificationToken, LoginSession, Message, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
+from schemas import CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCreate, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate
 import media
 import uuid
 
@@ -27,6 +28,12 @@ origins = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "http://loc
 PASSWORD_ITERATIONS = 260_000
 SESSION_DAYS = 30
 SLUG_RESERVED = {"api", "admin", "login", "signup", "assets", "www", "checkout", "orders"}
+ROLE_PERMISSIONS = {
+    "owner": {"manage_settings", "manage_products", "manage_orders", "manage_messages", "manage_team", "view_analytics", "view_operations"},
+    "manager": {"manage_products", "manage_orders", "manage_messages", "view_analytics", "view_operations"},
+    "fulfillment": {"manage_products", "manage_orders", "view_analytics"},
+    "support": {"manage_orders", "manage_messages"},
+}
 if os.getenv("ENVIRONMENT", "development").lower() == "production":
     signing_key = os.getenv("MEDIA_SIGNING_KEY", "")
     if len(signing_key.encode()) < 32:
@@ -107,9 +114,19 @@ def current_user(authorization: str | None = Header(default=None), db: Session =
     return user
 
 
-def owner_store(slug: str, user: User, db: Session) -> Store:
-    store = db.scalar(select(Store).where(Store.slug == slug, Store.owner_id == user.id))
+def store_role(store: Store, user: User, db: Session) -> str | None:
+    if store.owner_id == user.id:
+        return "owner"
+    membership = db.scalar(select(StoreMember).where(StoreMember.store_id == store.id, StoreMember.user_id == user.id))
+    return membership.role if membership else None
+
+
+def owner_store(slug: str, user: User, db: Session, permission: str | None = None) -> Store:
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
     if not store:
+        raise HTTPException(404, "Store not found")
+    role = store_role(store, user, db)
+    if not role or (permission and permission not in ROLE_PERMISSIONS[role]):
         raise HTTPException(404, "Store not found")
     return store
 
@@ -117,7 +134,8 @@ def owner_store(slug: str, user: User, db: Session) -> Store:
 def product_payload(product: Product):
     return {"id": product.id, "name": product.name, "description": product.description, "category": product.category,
             "price": float(product.price), "inventory": product.inventory, "image_url": media.public_url(product.image_key) if product.image_key else None,
-            "image_key": product.image_key, "published": product.published, "variants": [{"id": v.id, "name": v.name, "sku": v.sku, "price": float(v.price) if v.price is not None else None, "inventory": v.inventory} for v in product.variants]}
+            "image_key": product.image_key, "pending_image_url": product.pending_image_url, "published": product.published,
+            "variants": [{"id": v.id, "name": v.name, "sku": v.sku, "price": float(v.price) if v.price is not None else None, "inventory": v.inventory} for v in product.variants]}
 
 
 def store_payload(store: Store, include_products=False):
@@ -126,6 +144,7 @@ def store_payload(store: Store, include_products=False):
               "shipping_fee": float(store.shipping_fee or 0), "tax_rate": float(store.tax_rate or 0),
               "discount_code": store.discount_code, "discount_percent": float(store.discount_percent or 0),
               "seo_title": store.seo_title or "", "seo_description": store.seo_description or "",
+              "low_stock_threshold": store.low_stock_threshold or 0, "retention_days": store.retention_days or 0,
               "custom_domain": store.custom_domain or "", "domain_verified": bool(store.custom_domain and not store.domain_verification_token)}
     if include_products:
         result["products"] = [product_payload(p) for p in store.products if p.published]
@@ -133,9 +152,32 @@ def store_payload(store: Store, include_products=False):
     return result
 
 
-def queue_email(db: Session, event_key: str, recipient: str, subject: str, body: str):
+def queue_email(db: Session, event_key: str, recipient: str, subject: str, body: str, store_id: int | None = None):
     if recipient:
-        db.add(EmailOutbox(event_key=event_key, recipient=recipient, subject=subject, body=body))
+        db.add(EmailOutbox(store_id=store_id, event_key=event_key, recipient=recipient, subject=subject, body=body))
+
+
+def queue_email_verification(db: Session, user: User) -> str:
+    raw_token = secrets.token_urlsafe(32)
+    now = utcnow()
+    db.query(EmailVerificationToken).filter(
+        EmailVerificationToken.user_id == user.id,
+        EmailVerificationToken.used_at.is_(None),
+    ).update({EmailVerificationToken.used_at: now})
+    db.add(EmailVerificationToken(
+        token_hash=token_digest(raw_token),
+        user_id=user.id,
+        expires_at=now + timedelta(days=2),
+    ))
+    app_url = os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/")
+    queue_email(
+        db,
+        f"email-verification:{user.id}:{int(now.timestamp() // 60)}",
+        user.email,
+        "Verify your Marketday email",
+        f"Verify your Marketday email within 48 hours: {app_url}/index.html?verify_email={raw_token}",
+    )
+    return raw_token
 
 
 def validate_variant_options(variants) -> None:
@@ -153,6 +195,22 @@ def health(db: Session = Depends(get_db)):
     return {"status": "ok", "database": "ready"}
 
 
+@app.get("/config/calls")
+def call_config():
+    servers = [{"urls": "stun:stun.l.google.com:19302"}]
+    turn_urls = [url.strip() for url in os.getenv("TURN_URLS", "").split(",") if url.strip()]
+    if turn_urls:
+        turn_server = {"urls": turn_urls}
+        username = os.getenv("TURN_USERNAME")
+        credential = os.getenv("TURN_CREDENTIAL")
+        if username:
+            turn_server["username"] = username
+        if credential:
+            turn_server["credential"] = credential
+        servers.append(turn_server)
+    return {"ice_servers": servers}
+
+
 @app.post("/auth/register", status_code=201)
 def register(data: Credentials, response: Response, db: Session = Depends(get_db)):
     if db.scalar(select(User.id).where(User.email == data.email)):
@@ -160,11 +218,12 @@ def register(data: Credentials, response: Response, db: Session = Depends(get_db
     user = User(email=data.email, password_hash=hash_password(data.password))
     db.add(user)
     db.flush()
+    db.query(StoreMember).filter(StoreMember.email == user.email, StoreMember.user_id.is_(None)).update({StoreMember.user_id: user.id})
     raw_token = secrets.token_urlsafe(32)
     db.add(LoginSession(token_hash=token_digest(raw_token), user_id=user.id, expires_at=utcnow() + timedelta(days=SESSION_DAYS)))
     db.commit()
     response.headers["Cache-Control"] = "no-store"
-    return {"token": raw_token, "user": {"id": user.id, "email": user.email}}
+    return {"token": raw_token, "user": {"id": user.id, "email": user.email, "email_verified": bool(user.email_verified_at)}}
 
 
 @app.post("/auth/login")
@@ -176,7 +235,37 @@ def login(data: Credentials, response: Response, db: Session = Depends(get_db)):
     db.add(LoginSession(token_hash=token_digest(raw_token), user_id=user.id, expires_at=utcnow() + timedelta(days=SESSION_DAYS)))
     db.commit()
     response.headers["Cache-Control"] = "no-store"
-    return {"token": raw_token, "user": {"id": user.id, "email": user.email}}
+    return {"token": raw_token, "user": {"id": user.id, "email": user.email, "email_verified": bool(user.email_verified_at)}}
+
+
+@app.post("/auth/email-verification/request")
+def request_email_verification(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if user.email_verified_at:
+        return {"email_verified": True}
+    now = utcnow()
+    recent = db.scalar(select(EmailOutbox.id).where(
+        EmailOutbox.event_key.like(f"email-verification:{user.id}:%"),
+        EmailOutbox.created_at >= now - timedelta(minutes=1),
+    ).limit(1))
+    if not recent:
+        queue_email_verification(db, user)
+        db.commit()
+    return {"email_verified": False, "message": "Verification email queued."}
+
+
+@app.post("/auth/email-verification/confirm")
+def confirm_email_verification(data: EmailVerificationConfirm, db: Session = Depends(get_db)):
+    token = db.get(EmailVerificationToken, token_digest(data.token))
+    expires = token.expires_at.replace(tzinfo=timezone.utc) if token and token.expires_at.tzinfo is None else (token.expires_at if token else None)
+    if not token or token.used_at or expires <= utcnow():
+        raise HTTPException(400, "This verification link is invalid or expired. Request a new one.")
+    user = db.get(User, token.user_id)
+    if not user:
+        raise HTTPException(400, "This verification link is invalid or expired. Request a new one.")
+    token.used_at = utcnow()
+    user.email_verified_at = utcnow()
+    db.commit()
+    return {"email_verified": True}
 
 
 
@@ -237,7 +326,7 @@ def confirm_password_reset(data: PasswordResetConfirm, db: Session = Depends(get
 
 @app.get("/auth/me")
 def me(user: User = Depends(current_user)):
-    return {"id": user.id, "email": user.email}
+    return {"id": user.id, "email": user.email, "email_verified": bool(user.email_verified_at)}
 
 
 @app.post("/auth/logout", status_code=204)
@@ -250,8 +339,18 @@ def logout(authorization: str | None = Header(default=None), db: Session = Depen
 
 @app.get("/stores")
 def list_stores(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    stores = db.scalars(select(Store).where(Store.owner_id == user.id).order_by(Store.id)).all()
-    return [store_payload(store) for store in stores]
+    owned = db.scalars(select(Store).where(Store.owner_id == user.id)).all()
+    member_rows = db.scalars(select(StoreMember).where(StoreMember.user_id == user.id)).all()
+    member_stores = db.scalars(select(Store).where(Store.id.in_([row.store_id for row in member_rows]))).all() if member_rows else []
+    roles = {store.id: "owner" for store in owned}
+    roles.update({row.store_id: row.role for row in member_rows})
+    stores = sorted({store.id: store for store in [*owned, *member_stores]}.values(), key=lambda store: store.id)
+    result = []
+    for store in stores:
+        payload = store_payload(store)
+        payload["role"] = roles.get(store.id, "staff")
+        result.append(payload)
+    return result
 
 
 @app.post("/stores", status_code=201)
@@ -277,14 +376,27 @@ def public_store(slug: str, db: Session = Depends(get_db)):
     result.pop("discount_code", None)
     for item in result["products"]:
         item.pop("image_key", None)
+        item.pop("pending_image_url", None)
         for variant in item.get("variants", []):
             variant.pop("sku", None)
     return result
 
 
+@app.post("/stores/{slug}/events", status_code=204)
+def record_storefront_event(slug: str, data: StorefrontEventCreate, db: Session = Depends(get_db)):
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    if data.product_id and not db.scalar(select(Product.id).where(Product.id == data.product_id, Product.store_id == store.id, Product.published.is_(True))):
+        raise HTTPException(422, "Product is unavailable")
+    db.add(StorefrontEvent(store_id=store.id, session_id=data.session_id, event_type=data.event_type, product_id=data.product_id))
+    db.commit()
+    return Response(status_code=204)
+
+
 @app.patch("/stores/{slug}/design")
 def update_store_design(slug: str, data: StoreDesignUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "manage_settings")
     store.template = data.template
     store.palette = data.palette
     audit(db, store, user, "store.design_updated", "store", store.id)
@@ -295,7 +407,7 @@ def update_store_design(slug: str, data: StoreDesignUpdate, user: User = Depends
 
 @app.patch("/stores/{slug}")
 def update_store(slug: str, data: StoreUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "manage_settings")
     store.name = data.name.strip()
     store.description = data.description.strip()
     audit(db, store, user, "store.profile_updated", "store", store.id)
@@ -306,7 +418,7 @@ def update_store(slug: str, data: StoreUpdate, user: User = Depends(current_user
 
 @app.patch("/stores/{slug}/settings")
 def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "manage_settings")
     if data.discount_percent > 0 and not data.discount_code:
         raise HTTPException(422, "Set a discount code when the discount is greater than zero")
     if data.slug is not None:
@@ -328,7 +440,7 @@ def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = 
 
 @app.post("/stores/{slug}/domain")
 async def claim_custom_domain(slug: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "manage_settings")
     body = await request.json()
     domain = str(body.get("domain", "")).strip().lower().rstrip(".")
     if len(domain) > 253 or "." not in domain or not re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", domain):
@@ -345,7 +457,7 @@ async def claim_custom_domain(slug: str, request: Request, user: User = Depends(
 
 @app.post("/stores/{slug}/domain/verify")
 def verify_custom_domain(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "manage_settings")
     if not store.custom_domain or not store.domain_verification_token:
         raise HTTPException(409, "Claim a custom domain before verifying it")
     query = urllib.parse.urlencode({"name": f"_marketday-challenge.{store.custom_domain}", "type": "TXT"})
@@ -366,10 +478,49 @@ def verify_custom_domain(slug: str, user: User = Depends(current_user), db: Sess
 
 @app.delete("/stores/{slug}/domain", status_code=204)
 def remove_custom_domain(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "manage_settings")
     store.custom_domain = None
     store.domain_verification_token = None
     audit(db, store, user, "store.domain_removed", "store", store.id)
+    db.commit()
+    return Response(status_code=204)
+
+
+@app.get("/stores/{slug}/team")
+def list_store_team(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db, "manage_team")
+    rows = db.scalars(select(StoreMember).where(StoreMember.store_id == store.id).order_by(StoreMember.created_at)).all()
+    return [{"id": row.id, "email": row.email, "role": row.role, "active": bool(row.user_id), "created_at": row.created_at.isoformat()} for row in rows]
+
+
+@app.post("/stores/{slug}/team", status_code=201)
+def add_store_member(slug: str, data: StoreMemberCreate, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db, "manage_team")
+    if data.email == user.email:
+        raise HTTPException(422, "You already own this store")
+    existing_user = db.scalar(select(User).where(User.email == data.email))
+    member = db.scalar(select(StoreMember).where(StoreMember.store_id == store.id, StoreMember.email == data.email))
+    if member:
+        member.role = data.role
+        member.user_id = existing_user.id if existing_user else None
+    else:
+        member = StoreMember(store_id=store.id, email=data.email, role=data.role, user_id=existing_user.id if existing_user else None)
+        db.add(member)
+    audit(db, store, user, "team.member_upserted", "member", data.email)
+    queue_email(db, f"team:{store.id}:{data.email}:{data.role}", data.email, f"You were added to {store.name}", f"You can now help manage {store.name} on Marketday as {data.role}.", store.id)
+    db.commit()
+    db.refresh(member)
+    return {"id": member.id, "email": member.email, "role": member.role, "active": bool(member.user_id)}
+
+
+@app.delete("/stores/{slug}/team/{member_id}", status_code=204)
+def remove_store_member(slug: str, member_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db, "manage_team")
+    member = db.scalar(select(StoreMember).where(StoreMember.id == member_id, StoreMember.store_id == store.id))
+    if not member:
+        raise HTTPException(404, "Team member not found")
+    audit(db, store, user, "team.member_removed", "member", member.email)
+    db.delete(member)
     db.commit()
     return Response(status_code=204)
 
@@ -408,7 +559,7 @@ def store_products(slug: str, user: User = Depends(current_user), db: Session = 
 
 @app.post("/stores/{slug}/media/upload-url")
 def media_upload_url(slug: str, data: MediaUploadRequest, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "manage_products")
     extension = media.CONTENT_TYPES[data.content_type]
     key = f"products/{store.id}/{uuid.uuid4().hex}.{extension}"
     return {"key": key, **media.create_upload(key, data.content_type, data.size)}
@@ -441,7 +592,7 @@ def serve_local_media(key: str):
 
 @app.post("/stores/{slug}/products", status_code=201)
 def create_product(slug: str, data: ProductCreate, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "manage_products")
     validate_variant_options(data.variants)
     if data.image_key and (not media.valid_key_for_store(data.image_key, store.id) or not media.object_exists(data.image_key)):
         raise HTTPException(422, "Upload a valid product image for this store first")
@@ -459,7 +610,7 @@ def create_product(slug: str, data: ProductCreate, user: User = Depends(current_
 
 @app.put("/stores/{slug}/products/{product_id}")
 def update_product(slug: str, product_id: int, data: ProductUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "manage_products")
     product = db.scalar(select(Product).where(Product.id == product_id, Product.store_id == store.id))
     if not product:
         raise HTTPException(404, "Product not found")
@@ -486,7 +637,7 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
 
 @app.delete("/stores/{slug}/products/{product_id}", status_code=204)
 def delete_product(slug: str, product_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "manage_products")
     product = db.scalar(select(Product).where(Product.id == product_id, Product.store_id == store.id))
     if not product:
         raise HTTPException(404, "Product not found")
@@ -506,9 +657,10 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
         if previous:
             return {"order_number": previous.order_number, "status": previous.status,
                     "subtotal": float(previous.subtotal), "shipping": float(previous.shipping),
-                    "tax": float(previous.tax), "discount": float(previous.discount),
-                    "total": float(previous.total), "currency": previous.currency,
-                    "payment_method": "cash_on_delivery", "message": "This order was already received."}
+            "tax": float(previous.tax), "discount": float(previous.discount),
+            "total": float(previous.total), "currency": previous.currency,
+                    "payment_method": previous.payment_method, "payment_status": previous.payment_status,
+                    "message": "This order was already received."}
     quantities = {}
     for line in data.items:
         key = (line.product_id, line.variant_id)
@@ -555,7 +707,7 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
     taxable = max(Decimal("0.00"), subtotal - discount)
     tax = (taxable * Decimal(store.tax_rate or 0) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     total = (taxable + tax + shipping).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone.strip(), delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="pending")
+    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone.strip(), delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="pending", payment_method="cash_on_delivery", payment_status="pending")
     for (product_id, variant_id), quantity in quantities.items():
         product = by_id[product_id]
         variant = by_variant.get(variant_id) if variant_id is not None else None
@@ -570,22 +722,25 @@ def place_order(slug: str, data: OrderCreate, db: Session = Depends(get_db)):
     db.add(Notification(store_id=store.id, order_id=order.id, kind="new_order", title=f"New order #{order.order_number}", body=f"{order.buyer_name} placed an order for {store.currency} {total:.2f}."))
     queue_email(db, f"order:{order.order_number}:customer-confirmation", order.buyer_email,
                 f"Order {order.order_number} received",
-                f"Hello {order.buyer_name},\\n\\nYour order from {store.name} was received. Total: {store.currency} {total:.2f}. Payment is due on delivery.\\n\\nOrder number: {order.order_number}")
+                f"Hello {order.buyer_name},\\n\\nYour order from {store.name} was received. Total: {store.currency} {total:.2f}. Payment is due on delivery.\\n\\nOrder number: {order.order_number}",
+                store.id)
     owner_email = db.scalar(select(User.email).where(User.id == store.owner_id))
     queue_email(db, f"order:{order.order_number}:merchant-notification", owner_email or "",
                 f"New order {order.order_number} at {store.name}",
-                f"{order.buyer_name} placed a new order for {store.currency} {total:.2f}. Sign in to Marketday to review and fulfill it.")
+                f"{order.buyer_name} placed a new order for {store.currency} {total:.2f}. Sign in to Marketday to review and fulfill it.",
+                store.id)
     db.commit()
     db.refresh(order)
-    return {"order_number": order.order_number, "status": order.status, "subtotal": float(order.subtotal), "shipping": float(order.shipping), "tax": float(order.tax), "discount": float(order.discount), "total": float(order.total), "currency": order.currency, "payment_method": "cash_on_delivery", "message": "Order received. Payment is due on delivery."}
+    return {"order_number": order.order_number, "status": order.status, "subtotal": float(order.subtotal), "shipping": float(order.shipping), "tax": float(order.tax), "discount": float(order.discount), "total": float(order.total), "currency": order.currency, "payment_method": order.payment_method, "payment_status": order.payment_status, "message": "Order received. Payment is due on delivery."}
 
 
 @app.get("/stores/{slug}/orders")
 def merchant_orders(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "manage_orders")
     orders = db.scalars(select(Order).options(joinedload(Order.items)).where(Order.store_id == store.id).order_by(Order.created_at.desc())).unique().all()
     return [{"order_number": order.order_number, "buyer_name": order.buyer_name, "buyer_email": order.buyer_email,
              "address": order.delivery_address, "status": order.status, "total": float(order.total), "currency": order.currency,
+             "payment_method": order.payment_method, "payment_status": order.payment_status,
              "created_at": order.created_at.isoformat(),
              "items": [{"name": item.product_name, "quantity": item.quantity, "unit_price": float(item.unit_price)} for item in order.items]} for order in orders]
 
@@ -597,7 +752,7 @@ def update_order_status(slug: str, order_number: str, status: str, user: User = 
                    "completed": set(), "cancelled": set()}
     if status not in transitions:
         raise HTTPException(422, "Unsupported order status")
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "manage_orders")
     order = db.scalar(select(Order).where(Order.store_id == store.id, Order.order_number == order_number))
     if not order:
         raise HTTPException(404, "Order not found")
@@ -617,12 +772,17 @@ def update_order_status(slug: str, order_number: str, status: str, user: User = 
                 by_id[item.product_id].inventory += item.quantity
     changed = status != order.status
     order.status = status
+    if status == "completed" and order.payment_method == "cash_on_delivery":
+        order.payment_status = "paid"
+    if status == "cancelled" and order.payment_status == "pending":
+        order.payment_status = "cancelled"
     if changed:
         audit(db, store, user, "order.status_changed", "order", order.order_number)
         db.add(Notification(store_id=store.id, order_id=order.id, kind="order_status", title=f"Order #{order.order_number} updated", body=f"Order status changed to {status}.", is_read=False))
         queue_email(db, f"order:{order.order_number}:status:{status}", order.buyer_email,
                     f"Order {order.order_number} update",
-                    f"Hello {order.buyer_name},\n\nYour order from {store.name} is now {status}. Sign in to contact the store if you have questions.")
+                    f"Hello {order.buyer_name},\n\nYour order from {store.name} is now {status}. Sign in to contact the store if you have questions.",
+                    store.id)
     db.commit()
     return {"order_number": order.order_number, "status": order.status}
 
@@ -661,7 +821,8 @@ def conversation_access(slug: str, conversation_id: int, authorization: str | No
         raise HTTPException(404, "Conversation not found")
     if authorization:
         user = current_user(authorization, db)
-        if store.owner_id != user.id:
+        role = store_role(store, user, db)
+        if not role or "manage_messages" not in ROLE_PERMISSIONS[role]:
             raise HTTPException(404, "Conversation not found")
         return conversation, "merchant", user
     if customer_token and hmac.compare_digest(conversation.customer_token_hash, token_digest(customer_token)):
@@ -702,7 +863,7 @@ def start_conversation(slug: str, data: ConversationStart, request: Request, db:
 
 @app.get("/stores/{slug}/conversations")
 def merchant_conversations(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "manage_messages")
     rows = db.scalars(select(Conversation).where(Conversation.store_id == store.id)
                       .order_by(Conversation.updated_at.desc()).limit(100)).all()
     result = []
@@ -720,11 +881,53 @@ def merchant_conversations(slug: str, user: User = Depends(current_user), db: Se
 
 @app.get("/stores/{slug}/audit-logs")
 def merchant_audit_logs(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "view_operations")
     rows = db.scalars(select(AuditLog).where(AuditLog.store_id == store.id)
                       .order_by(AuditLog.created_at.desc()).limit(200)).all()
     return [{"action": row.action, "resource_type": row.resource_type,
              "resource_id": row.resource_id, "created_at": row.created_at.isoformat()} for row in rows]
+
+
+@app.post("/stores/{slug}/retention/apply")
+def apply_retention_policy(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db, "view_operations")
+    if not store.retention_days:
+        return {"deleted_messages": 0, "deleted_audit_logs": 0, "retention_days": 0}
+    cutoff = utcnow() - timedelta(days=store.retention_days)
+    conversation_ids = select(Conversation.id).where(Conversation.store_id == store.id)
+    deleted_messages = db.query(Message).filter(Message.conversation_id.in_(conversation_ids), Message.created_at < cutoff).delete(synchronize_session=False)
+    deleted_audit = db.query(AuditLog).filter(AuditLog.store_id == store.id, AuditLog.created_at < cutoff).delete(synchronize_session=False)
+    audit(db, store, user, "retention.applied", "store", store.id)
+    db.commit()
+    return {"deleted_messages": deleted_messages, "deleted_audit_logs": deleted_audit, "retention_days": store.retention_days}
+
+
+@app.get("/stores/{slug}/email-outbox")
+def store_email_outbox(slug: str, status: str = "failed", user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db, "view_operations")
+    if status not in {"pending", "failed", "sent", "all"}:
+        raise HTTPException(422, "Unsupported email status")
+    filters = [EmailOutbox.store_id == store.id]
+    if status != "all":
+        filters.append(EmailOutbox.status == status)
+    rows = db.scalars(select(EmailOutbox).where(*filters).order_by(EmailOutbox.created_at.desc()).limit(100)).all()
+    return [{"id": row.id, "event_key": row.event_key, "recipient": row.recipient, "subject": row.subject,
+             "status": row.status, "attempts": row.attempts, "last_error": row.last_error,
+             "next_attempt_at": row.next_attempt_at.isoformat(), "created_at": row.created_at.isoformat()} for row in rows]
+
+
+@app.post("/stores/{slug}/email-outbox/{email_id}/retry")
+def retry_store_email(slug: str, email_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db, "view_operations")
+    row = db.scalar(select(EmailOutbox).where(EmailOutbox.id == email_id, EmailOutbox.store_id == store.id))
+    if not row:
+        raise HTTPException(404, "Email record not found")
+    row.status = "pending"
+    row.next_attempt_at = utcnow()
+    row.last_error = None
+    audit(db, store, user, "email.retry_requested", "email_outbox", row.id)
+    db.commit()
+    return {"id": row.id, "status": row.status}
 
 
 @app.get("/stores/{slug}/conversations/{conversation_id}/messages")
@@ -738,7 +941,19 @@ def list_conversation_messages(slug: str, conversation_id: int, authorization: s
                                  Message.is_read.is_(False)).update({Message.is_read: True})
         db.commit()
     return [{"id": row.id, "sender": row.sender, "body": row.body,
+             "attachment_url": media.public_url(row.attachment_key) if row.attachment_key else None,
+             "attachment_name": row.attachment_name, "attachment_type": row.attachment_type,
              "created_at": row.created_at.isoformat(), "is_read": row.is_read} for row in rows]
+
+
+@app.post("/stores/{slug}/conversations/{conversation_id}/attachments/upload-url")
+def conversation_attachment_upload_url(slug: str, conversation_id: int, data: MediaUploadRequest,
+                                       authorization: str | None = Header(default=None),
+                                       x_conversation_token: str | None = Header(default=None), db: Session = Depends(get_db)):
+    conversation, _, _ = conversation_access(slug, conversation_id, authorization, x_conversation_token, db)
+    extension = media.CONTENT_TYPES[data.content_type]
+    key = f"messages/{conversation.store_id}/{uuid.uuid4().hex}.{extension}"
+    return {"key": key, **media.create_upload(key, data.content_type, data.size)}
 
 
 @app.post("/stores/{slug}/conversations/{conversation_id}/messages", status_code=201)
@@ -751,14 +966,20 @@ def send_conversation_message(slug: str, conversation_id: int, data: MessageCrea
                                    Message.sender == actor, Message.created_at >= cutoff)) or 0
     if recent_count >= 20:
         raise HTTPException(429, "Too many messages. Try again in one minute.", headers={"Retry-After": "60"})
-    message = Message(conversation_id=conversation.id, sender=actor, body=data.body.strip())
+    if data.attachment_key and (not media.valid_key_for_store(data.attachment_key, conversation.store_id) or not data.attachment_key.startswith("messages/") or not media.object_exists(data.attachment_key)):
+        raise HTTPException(422, "Upload a valid message attachment first")
+    message = Message(conversation_id=conversation.id, sender=actor, body=data.body.strip(),
+                      attachment_key=data.attachment_key, attachment_name=data.attachment_name, attachment_type=data.attachment_type)
     conversation.updated_at = utcnow()
     db.add(message)
     if actor == "merchant":
         db.add(Notification(store_id=conversation.store_id, kind="customer_message", title="Message sent",
                             body=f"A reply was sent to {conversation.customer_name}."))
     db.commit()
-    return {"id": message.id, "sender": actor, "body": message.body, "created_at": message.created_at.isoformat()}
+    return {"id": message.id, "sender": actor, "body": message.body,
+            "attachment_url": media.public_url(message.attachment_key) if message.attachment_key else None,
+            "attachment_name": message.attachment_name, "attachment_type": message.attachment_type,
+            "created_at": message.created_at.isoformat()}
 
 
 @app.post("/stores/{slug}/conversations/{conversation_id}/calls/{call_id}/signals", status_code=201)
@@ -874,7 +1095,7 @@ def track_customer_order(
 @app.get("/stores/{slug}/analytics")
 def store_analytics(slug: str, start_date: date | None = None, end_date: date | None = None,
                     user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "view_analytics")
     if start_date and end_date and start_date > end_date:
         raise HTTPException(422, "start_date must be on or before end_date")
     filters = [Order.store_id == store.id]
@@ -882,6 +1103,11 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
         filters.append(Order.created_at >= datetime.combine(start_date, datetime.min.time(), tzinfo=timezone.utc))
     if end_date:
         filters.append(Order.created_at < datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc))
+    event_filters = [StorefrontEvent.store_id == store.id]
+    if start_date:
+        event_filters.append(StorefrontEvent.created_at >= datetime.combine(start_date, datetime.min.time(), tzinfo=timezone.utc))
+    if end_date:
+        event_filters.append(StorefrontEvent.created_at < datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc))
     order_count = db.scalar(select(func.count(Order.id)).where(*filters)) or 0
     sales = db.scalar(
         select(func.coalesce(func.sum(Order.total), 0)).where(
@@ -909,6 +1135,12 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
         .where(*filters, Order.status == "completed")
         .group_by(func.date(Order.created_at)).order_by(func.date(Order.created_at).desc()).limit(31)
     ).all()
+    event_counts = dict(db.execute(
+        select(StorefrontEvent.event_type, func.count(StorefrontEvent.id)).where(*event_filters).group_by(StorefrontEvent.event_type)
+    ).all())
+    store_views = int(event_counts.get("store_view", 0))
+    checkout_starts = int(event_counts.get("checkout_start", 0))
+    checkout_completes = int(event_counts.get("checkout_complete", 0))
     return {
         "currency": store.currency,
         "order_count": int(order_count),
@@ -919,6 +1151,15 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
             for name, units, product_sales in top_products
         ],
         "daily_sales": [{"date": str(day), "sales": float(amount)} for day, amount in daily_sales],
+        "funnel": {
+            "store_views": store_views,
+            "product_views": int(event_counts.get("product_view", 0)),
+            "cart_adds": int(event_counts.get("cart_add", 0)),
+            "checkout_starts": checkout_starts,
+            "checkout_completes": checkout_completes,
+            "checkout_completion_rate": round(checkout_completes / checkout_starts, 4) if checkout_starts else 0,
+            "store_conversion_rate": round(checkout_completes / store_views, 4) if store_views else 0,
+        },
     }
 
 
@@ -933,10 +1174,11 @@ def csv_response(filename: str, rows: list[list[object]]):
 
 @app.get("/stores/{slug}/exports/products.csv")
 def export_products(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "view_operations")
     products = db.scalars(select(Product).where(Product.store_id == store.id).order_by(Product.id)).all()
-    rows = [["name", "description", "category", "price", "inventory", "published"]]
-    rows.extend([[p.name, p.description, p.category, p.price, p.inventory, str(p.published).lower()] for p in products])
+    rows = [["name", "description", "category", "price", "inventory", "published", "image_url", "variants"]]
+    rows.extend([[p.name, p.description, p.category, p.price, p.inventory, str(p.published).lower(), p.pending_image_url or "",
+                  "; ".join("|".join([v.name, v.sku or "", str(v.price or ""), str(v.inventory)]) for v in p.variants)] for p in products])
     audit(db, store, user, "data.exported", "products_csv", len(products))
     db.commit()
     return csv_response(f"{store.slug}-products.csv", rows)
@@ -945,7 +1187,7 @@ def export_products(slug: str, user: User = Depends(current_user), db: Session =
 @app.get("/stores/{slug}/exports/orders.csv")
 def export_orders(slug: str, start_date: date | None = None, end_date: date | None = None,
                   user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "view_operations")
     if start_date and end_date and start_date > end_date:
         raise HTTPException(422, "start_date must be on or before end_date")
     filters = [Order.store_id == store.id]
@@ -954,8 +1196,8 @@ def export_orders(slug: str, start_date: date | None = None, end_date: date | No
     if end_date:
         filters.append(Order.created_at < datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc))
     orders = db.scalars(select(Order).options(joinedload(Order.items)).where(*filters).order_by(Order.created_at.desc())).unique().all()
-    rows = [["order_number", "created_at", "status", "buyer_name", "buyer_email", "buyer_phone", "delivery_address", "currency", "subtotal", "shipping", "tax", "discount", "total", "items"]]
-    rows.extend([[o.order_number, o.created_at.isoformat(), o.status, o.buyer_name, o.buyer_email, o.buyer_phone,
+    rows = [["order_number", "created_at", "status", "payment_method", "payment_status", "buyer_name", "buyer_email", "buyer_phone", "delivery_address", "currency", "subtotal", "shipping", "tax", "discount", "total", "items"]]
+    rows.extend([[o.order_number, o.created_at.isoformat(), o.status, o.payment_method, o.payment_status, o.buyer_name, o.buyer_email, o.buyer_phone,
                   o.delivery_address, o.currency, o.subtotal, o.shipping, o.tax, o.discount, o.total,
                   "; ".join(f"{i.product_name} x{i.quantity}" for i in o.items)] for o in orders])
     audit(db, store, user, "data.exported", "orders_csv", len(orders))
@@ -965,7 +1207,7 @@ def export_orders(slug: str, start_date: date | None = None, end_date: date | No
 
 @app.post("/stores/{slug}/products/import.csv", status_code=201)
 async def import_products(slug: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
-    store = owner_store(slug, user, db)
+    store = owner_store(slug, user, db, "manage_products")
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "text/csv":
         raise HTTPException(415, "Upload a text/csv file")
     if request.headers.get("content-length") and int(request.headers["content-length"]) > 1024 * 1024:
@@ -987,6 +1229,7 @@ async def import_products(slug: str, request: Request, user: User = Depends(curr
     if not rows or len(rows) > 500:
         raise HTTPException(422, "Import between 1 and 500 products at a time")
     normalized = []
+    pending_images = []
     for number, row in enumerate(rows, start=2):
         row = {str(k).strip().lower(): (v or "").strip() for k, v in row.items() if k}
         try:
@@ -996,17 +1239,43 @@ async def import_products(slug: str, request: Request, user: User = Depends(curr
             if len(name) < 2 or len(name) > 120 or price <= 0 or price > Decimal("99999999.99") or inventory < 0 or inventory > 1000000:
                 raise ValueError
             published = row.get("published", "true").lower() not in {"false", "0", "no"}
-            normalized.append(Product(store_id=store.id, name=name, description=row.get("description", "")[:1000],
-                                      category=(row.get("category") or "Other")[:80], price=price,
-                                      inventory=inventory, published=published))
-        except (ValueError, ArithmeticError):
+            image_url = (row.get("image_url") or "")[:500]
+            product = Product(store_id=store.id, name=name, description=row.get("description", "")[:1000],
+                              category=(row.get("category") or "Other")[:80], price=price,
+                              inventory=inventory, pending_image_url=image_url or None,
+                              published=published)
+            variants = []
+            for raw_variant in [part.strip() for part in row.get("variants", "").split(";") if part.strip()]:
+                parts = [part.strip() for part in raw_variant.split("|")]
+                if len(parts) not in {1, 2, 3, 4}:
+                    raise ValueError
+                variant_name = parts[0]
+                sku = parts[1] if len(parts) > 1 and parts[1] else None
+                variant_price = Decimal(parts[2]) if len(parts) > 2 and parts[2] else None
+                variant_inventory = int(parts[3]) if len(parts) > 3 and parts[3] else 0
+                variant = ProductVariantInput(name=variant_name, sku=sku, price=variant_price, inventory=variant_inventory)
+                variants.append(variant)
+            validate_variant_options(variants)
+            for variant in variants:
+                product.variants.append(ProductVariant(**variant.model_dump()))
+            normalized.append(product)
+            if product.pending_image_url:
+                pending_images.append({"name": product.name, "image_url": product.pending_image_url})
+        except (ValueError, ArithmeticError, ValidationError):
             raise HTTPException(422, f"Invalid product data on CSV row {number}")
     db.add_all(normalized)
     db.flush()
     for product in normalized:
         audit(db, store, user, "product.imported", "product", product.id)
     db.commit()
-    return {"imported": len(normalized)}
+    return {"imported": len(normalized), "pending_images": pending_images}
+
+
+@app.get("/stores/{slug}/products/missing-images")
+def missing_product_images(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db, "manage_products")
+    rows = db.scalars(select(Product).where(Product.store_id == store.id, Product.image_key.is_(None)).order_by(Product.created_at.desc())).all()
+    return [{"id": product.id, "name": product.name, "pending_image_url": product.pending_image_url} for product in rows]
 
 
 @app.get("/sitemap.xml")

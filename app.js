@@ -28,6 +28,10 @@ let recordingConsentPending = false;
 let callSignalTimer = null;
 const handledCalls = new Set();
 const money = value => new Intl.NumberFormat(undefined, { style: 'currency', currency: tenant?.currency || 'USD', maximumFractionDigits: 2 }).format(Number(value || 0));
+async function callIceServers() {
+  try { return (await api('/config/calls')).ice_servers || [{urls:'stun:stun.l.google.com:19302'}]; }
+  catch { return [{urls:'stun:stun.l.google.com:19302'}]; }
+}
 
 function notify(message) {
   const toast = $('#toast'); toast.textContent = message; toast.classList.add('show');
@@ -65,7 +69,7 @@ function render() {
   $('#sales-value').textContent = '—';
   $('#product-currency').textContent = tenant.currency || 'USD';
   const settings = $('#settings-form');
-  if (settings) for (const [key, value] of Object.entries({name:tenant.name, slug:tenant.slug, description:tenant.description, currency:tenant.currency || 'USD', shipping_fee:tenant.shipping_fee || 0, tax_rate:tenant.tax_rate || 0, discount_code:tenant.discount_code || '', discount_percent:tenant.discount_percent || 0, seo_title:tenant.seo_title || '', seo_description:tenant.seo_description || ''})) settings.elements[key].value = value;
+  if (settings) for (const [key, value] of Object.entries({name:tenant.name, slug:tenant.slug, description:tenant.description, currency:tenant.currency || 'USD', shipping_fee:tenant.shipping_fee || 0, tax_rate:tenant.tax_rate || 0, discount_code:tenant.discount_code || '', discount_percent:tenant.discount_percent || 0, seo_title:tenant.seo_title || '', seo_description:tenant.seo_description || '', low_stock_threshold:tenant.low_stock_threshold || 0, retention_days:tenant.retention_days || 0})) if (settings.elements[key]) settings.elements[key].value = value;
   loadNotifications().catch(() => {});
   loadAnalytics().catch(() => {});
   $('#design-store-name').textContent = tenant.name;
@@ -106,6 +110,10 @@ async function afterAuth(session) {
   $('#owner-email').textContent = session.user.email;
   $('#auth-dialog').close();
   await reloadStores();
+  if (!session.user.email_verified) {
+    api('/auth/email-verification/request', {method:'POST'}).catch(() => {});
+    notify('Check your email to verify this merchant account.');
+  }
   if (tenant) notify('You are signed in.');
 }
 async function logout(message = true) {
@@ -218,7 +226,7 @@ async function joinCall() {
     if (videoCall) $('#local-video').classList.add('show');
     $('#call-placeholder').style.display = 'none'; $('#call-status').textContent = 'Connecting to customer…';
     if (!activeConversationId || !callId) throw new Error('Select a customer conversation before calling.');
-    callPeer = new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+    callPeer = new RTCPeerConnection({iceServers: await callIceServers()});
     mediaStream.getTracks().forEach(track => callPeer.addTrack(track, mediaStream));
     callPeer.ontrack = event => { const remote = $('#remote-video'); remote.srcObject = event.streams[0]; remote.hidden = false; remote.classList.add('show'); $('#call-status').textContent = 'Connected'; };
     callPeer.onicecandidate = event => { if (event.candidate) sendCallSignal({type:'ice', candidate:event.candidate.toJSON()}).catch(() => {}); };
@@ -394,7 +402,7 @@ $('#store-form [name="slug"]').addEventListener('input', event => { event.target
 $('#settings-form').addEventListener('submit', async event => {
   event.preventDefault(); const form = new FormData(event.currentTarget); const error = $('#settings-error'); error.textContent = '';
   try {
-    tenant = await api(`/stores/${encodeURIComponent(tenant.slug)}/settings`, {method:'PATCH', body:JSON.stringify({name:form.get('name'), slug:form.get('slug'), description:form.get('description'), currency:form.get('currency'), shipping_fee:Number(form.get('shipping_fee')), tax_rate:Number(form.get('tax_rate')), discount_code:form.get('discount_code').trim() || null, discount_percent:Number(form.get('discount_percent')), seo_title:form.get('seo_title'), seo_description:form.get('seo_description')})});
+    tenant = await api(`/stores/${encodeURIComponent(tenant.slug)}/settings`, {method:'PATCH', body:JSON.stringify({name:form.get('name'), slug:form.get('slug'), description:form.get('description'), currency:form.get('currency'), shipping_fee:Number(form.get('shipping_fee')), tax_rate:Number(form.get('tax_rate')), discount_code:form.get('discount_code').trim() || null, discount_percent:Number(form.get('discount_percent')), seo_title:form.get('seo_title'), seo_description:form.get('seo_description'), low_stock_threshold:Number(form.get('low_stock_threshold') || 0), retention_days:Number(form.get('retention_days') || 0)})});
     stores = stores.map(s => s.id === tenant.id ? tenant : s); sessionStorage.setItem('marketday:active-store', tenant.slug); render(); notify('Store settings saved.');
   } catch (err) { error.textContent = err.message; }
 });
@@ -459,7 +467,7 @@ $('#products-import').addEventListener('change', async event => {
     const response = await fetch(`${API}/stores/${encodeURIComponent(tenant.slug)}/products/import.csv`, {method:'POST', headers:{Authorization:`Bearer ${token}`, 'Content-Type':'text/csv'}, body:file});
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.detail || 'CSV import failed.');
-    await loadProducts(); render(); notify(`${data.imported} products imported.`);
+    await loadProducts(); render(); notify(`${data.imported} products imported.${data.pending_images?.length ? ' Some images need upload follow-up.' : ''}`);
   } catch(error) { notify(error.message); }
 });
 
@@ -500,6 +508,16 @@ setInterval(async () => {
 
 (async function start() {
   setAuthMode('login');
+  const verifyToken = new URLSearchParams(location.search).get('verify_email');
+  if (verifyToken) {
+    try {
+      await api('/auth/email-verification/confirm', {method:'POST', body:JSON.stringify({token:verifyToken})});
+      history.replaceState({}, '', location.pathname);
+      notify('Email verified. You can sign in now.');
+    } catch (error) {
+      notify(error.message);
+    }
+  }
   const host = location.hostname.toLowerCase();
   const localHost = host === 'localhost' || host === '127.0.0.1' || host.endsWith('.pages.dev');
   if (location.pathname === '/' && !localHost) {

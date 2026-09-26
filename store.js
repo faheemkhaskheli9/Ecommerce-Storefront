@@ -13,6 +13,23 @@ let customerCallTimer = null;
 let customerCallId = null;
 let customerCallCursor = 0;
 let handledIncomingCall = '';
+const eventSessionKey = () => `marketday:event-session:${slug || location.hostname}`;
+function eventSessionId() {
+  let value = sessionStorage.getItem(eventSessionKey());
+  if (!value) {
+    value = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}:${Math.random().toString(36).slice(2)}`;
+    sessionStorage.setItem(eventSessionKey(), value);
+  }
+  return value;
+}
+function recordEvent(event_type, product_id = null) {
+  if (!slug) return;
+  request(`/stores/${encodeURIComponent(slug)}/events`, {method:'POST', body:JSON.stringify({session_id:eventSessionId(), event_type, product_id})}).catch(() => {});
+}
+async function callIceServers() {
+  try { return (await request('/config/calls')).ice_servers || [{urls:'stun:stun.l.google.com:19302'}]; }
+  catch { return [{urls:'stun:stun.l.google.com:19302'}]; }
+}
 const money = value => new Intl.NumberFormat(undefined, { style: 'currency', currency: store?.currency || 'USD', maximumFractionDigits: 2 }).format(Number(value || 0));
 const cartKey = () => `marketday:cart:${slug}`;
 const orderKey = () => `marketday:order-key:${slug}`;
@@ -82,6 +99,7 @@ async function loadStore() {
   let canonical = document.querySelector('link[rel="canonical"]'); if (!canonical) { canonical = document.createElement('link'); canonical.rel = 'canonical'; document.head.append(canonical); } canonical.href = location.href;
   cart = JSON.parse(localStorage.getItem(cartKey()) || '[]').filter(line => products.some(p => p.id === line.product_id));
   saveCart(); renderProducts();
+  recordEvent('store_view');
 }
 
 function conversationStorageKey() { return `marketday:conversation:${slug}`; }
@@ -123,10 +141,10 @@ $('#shop-products').addEventListener('click', event => {
   const quantity = (row?.quantity || 0) + 1;
   if (quantity > stock) return notify('There is not enough stock for that option.');
   if (row) row.quantity = quantity; else cart.push({ product_id: id, variant_id: variantId, quantity });
-  saveCart(); notify('Added to your bag.');
+  saveCart(); recordEvent('cart_add', id); notify('Added to your bag.');
 });
 $('#shop-search').addEventListener('input', event => renderProducts(event.target.value));
-$('#bag-open').addEventListener('click', () => { renderCart(); $('#checkout-error').textContent = ''; $('#checkout-dialog').showModal(); });
+$('#bag-open').addEventListener('click', () => { renderCart(); $('#checkout-error').textContent = ''; $('#checkout-dialog').showModal(); if (cart.length) recordEvent('checkout_start'); });
 $('#checkout-close').addEventListener('click', () => $('#checkout-dialog').close());
 $('#cart-lines').addEventListener('click', event => { const button = event.target.closest('[data-remove]'); if (!button) return; cart = cart.filter(line => !(line.product_id === Number(button.dataset.remove) && String(line.variant_id || '') === button.dataset.variant)); saveCart(); renderCart(); });
 $('#checkout-form').addEventListener('submit', async event => {
@@ -137,6 +155,7 @@ $('#checkout-form').addEventListener('submit', async event => {
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     lastOrder = {...payload, order_number:result.order_number};
+    recordEvent('checkout_complete');
     cart = []; sessionStorage.removeItem(orderKey()); saveCart(); $('#checkout-dialog').close(); $('#confirmation-message').textContent = `Order ${result.order_number} was placed for ${money(result.total)}. Pay cash when your order is delivered.`; $('#confirmation-dialog').showModal();
     request(`/stores/${encodeURIComponent(slug)}`).then(updated => { store = updated; products = store.products || []; renderProducts($('#shop-search').value); }).catch(() => {});
   } catch (error) { $('#checkout-error').textContent = error.message; } finally { button.disabled = false; }
@@ -177,7 +196,7 @@ async function joinCustomerCall(type, incoming = null) {
     customerCallStream = await navigator.mediaDevices.getUserMedia({audio:true, video:type === 'video'});
     const localVideo=$('#customer-local-video');
     if(type==='video'){localVideo.srcObject=customerCallStream;localVideo.style.display='block';}
-    customerCallPeer = new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+    customerCallPeer = new RTCPeerConnection({iceServers: await callIceServers()});
     customerCallStream.getTracks().forEach(track => customerCallPeer.addTrack(track, customerCallStream));
     customerCallPeer.ontrack = event => { const video=$('#customer-remote-video'); video.srcObject=event.streams[0]; video.style.display='block'; };
     customerCallPeer.onicecandidate = event => { if(event.candidate) customerCallSignal({type:'ice',candidate:event.candidate.toJSON()}).catch(()=>{}); };
