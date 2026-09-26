@@ -50,7 +50,7 @@ async function request(path, options = {}) {
   let response;
   try { response = await fetch(`${API}${path}`, {...options, headers}); } catch { throw new Error('Could not reach this shop. Please try again later.'); }
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.detail || 'Could not complete your request.');
+  if (!response.ok) { const d = body.detail; throw new Error(Array.isArray(d) ? (d[0]?.msg || 'Check the form and try again.') : (d || 'Could not complete your request.')); }
   return body;
 }
 function saveCart() { localStorage.setItem(cartKey(), JSON.stringify(cart)); updateBag(); }
@@ -156,7 +156,7 @@ $('#checkout-form').addEventListener('submit', async event => {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     lastOrder = {...payload, order_number:result.order_number};
     recordEvent('checkout_complete');
-    cart = []; sessionStorage.removeItem(orderKey()); saveCart(); $('#checkout-dialog').close(); $('#confirmation-message').textContent = `Order ${result.order_number} was placed for ${money(result.total)}. Pay cash when your order is delivered.`; $('#confirmation-dialog').showModal();
+    cart = []; sessionStorage.removeItem(orderKey()); saveCart(); $('#checkout-dialog').close(); $('#confirmation-message').textContent = `Order ${result.order_number} was placed for ${money(result.total)}. The store will contact you to confirm before shipping. Pay cash when your order is delivered.`; $('#confirmation-dialog').showModal();
     request(`/stores/${encodeURIComponent(slug)}`).then(updated => { store = updated; products = store.products || []; renderProducts($('#shop-search').value); }).catch(() => {});
   } catch (error) { $('#checkout-error').textContent = error.message; } finally { button.disabled = false; }
 });
@@ -177,7 +177,7 @@ $('#tracking-form').addEventListener('submit', async event => {
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders/track?${query}`);
     const resultNode = $('#tracking-result');
-    resultNode.textContent = `Order ${result.order_number} · ${result.status} · ${money(result.total)} · ${new Date(result.created_at).toLocaleDateString()}`;
+    resultNode.textContent = `Order ${result.order_number} · ${({unconfirmed:'awaiting confirmation', pending:'received'})[result.status] || result.status} · ${money(result.total)} · ${new Date(result.created_at).toLocaleDateString()}`;
     if (result.tracking_number || result.courier) resultNode.textContent += ` · ${[result.courier, result.tracking_number].filter(Boolean).join(' ')}`;
   } catch (error) {
     $('#tracking-error').textContent = error.message;

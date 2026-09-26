@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from database import SessionLocal, get_db
 from models import AuditLog, AuthAttempt, CallSignal, Conversation, EmailOutbox, EmailVerificationToken, LoginSession, Message, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
-from schemas import CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCreate, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate
+from schemas import CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCreate, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, normalize_phone
 import media
 import uuid
 
@@ -151,6 +151,7 @@ def store_payload(store: Store, include_products=False):
               "discount_code": store.discount_code, "discount_percent": float(store.discount_percent or 0),
               "seo_title": store.seo_title or "", "seo_description": store.seo_description or "",
               "low_stock_threshold": store.low_stock_threshold or 0, "retention_days": store.retention_days or 0,
+              "unconfirmed_cancel_hours": store.unconfirmed_cancel_hours or 0,
               "custom_domain": store.custom_domain or "", "domain_verified": bool(store.custom_domain and not store.domain_verification_token)}
     if include_products:
         result["products"] = [product_payload(p) for p in store.products if p.published]
@@ -406,6 +407,7 @@ def public_store(slug: str, db: Session = Depends(get_db)):
     result = store_payload(store, include_products=True)
     result.pop("discount_code", None)
     result.pop("low_stock_threshold", None)
+    result.pop("unconfirmed_cancel_hours", None)
     for item in result["products"]:
         item.pop("image_key", None)
         item.pop("pending_image_url", None)
@@ -777,7 +779,7 @@ def place_order(slug: str, data: OrderCreate, request: Request, db: Session = De
     taxable = max(Decimal("0.00"), subtotal - discount)
     tax = (taxable * Decimal(store.tax_rate or 0) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     total = (taxable + tax + shipping).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone.strip(), delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="pending", payment_method="cash_on_delivery", payment_status="pending")
+    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone, delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="unconfirmed", payment_method="cash_on_delivery", payment_status="pending")
     threshold = store.low_stock_threshold or 0
     low = []
     for (product_id, variant_id), quantity in quantities.items():
@@ -795,7 +797,7 @@ def place_order(slug: str, data: OrderCreate, request: Request, db: Session = De
     db.add(Notification(store_id=store.id, order_id=order.id, kind="new_order", title=f"New order #{order.order_number}", body=f"{order.buyer_name} placed an order for {store.currency} {total:.2f}."))
     queue_email(db, f"order:{order.order_number}:customer-confirmation", order.buyer_email,
                 f"Order {order.order_number} received",
-                f"Hello {order.buyer_name},\\n\\nYour order from {store.name} was received. Total: {store.currency} {total:.2f}. Payment is due on delivery.\\n\\nOrder number: {order.order_number}",
+                f"Hello {order.buyer_name},\n\nYour order from {store.name} was received. Total: {store.currency} {total:.2f}. The store will contact you to confirm before shipping. Payment is due on delivery.\n\nOrder number: {order.order_number}",
                 store.id)
     owner_email = db.scalar(select(User.email).where(User.id == store.owner_id))
     queue_email(db, f"order:{order.order_number}:merchant-notification", owner_email or "",
@@ -805,7 +807,7 @@ def place_order(slug: str, data: OrderCreate, request: Request, db: Session = De
     alert_low_stock(db, store, owner_email or "", low, f"low-stock:order:{order.order_number}")
     record_auth_attempts(db, *keys)  # records only placed orders, in the order's transaction
     db.refresh(order)
-    return {"order_number": order.order_number, "status": order.status, "subtotal": float(order.subtotal), "shipping": float(order.shipping), "tax": float(order.tax), "discount": float(order.discount), "total": float(order.total), "currency": order.currency, "payment_method": order.payment_method, "payment_status": order.payment_status, "message": "Order received. Payment is due on delivery."}
+    return {"order_number": order.order_number, "status": order.status, "subtotal": float(order.subtotal), "shipping": float(order.shipping), "tax": float(order.tax), "discount": float(order.discount), "total": float(order.total), "currency": order.currency, "payment_method": order.payment_method, "payment_status": order.payment_status, "message": "Order received. The store will contact you to confirm before shipping. Payment is due on delivery."}
 
 
 @app.get("/stores/{slug}/orders")
@@ -817,27 +819,77 @@ def merchant_orders(slug: str, limit: int = PAGE_LIMIT_DEFAULT, before_id: int |
              "address": order.delivery_address, "status": order.status, "total": float(order.total), "currency": order.currency,
              "payment_method": order.payment_method, "payment_status": order.payment_status,
              "courier": order.courier, "tracking_number": order.tracking_number,
+             "buyer_phone": order.buyer_phone, "whatsapp_url": whatsapp_link(store, order) if order.status == "unconfirmed" else None,
              "created_at": order.created_at.isoformat(),
              "items": [{"name": item.product_name, "quantity": item.quantity, "unit_price": float(item.unit_price)} for item in order.items]} for order in orders],
             "next_before_id": next_id, "total": int(total)}
+
+
+def whatsapp_link(store: Store, order: Order) -> str | None:
+    digits = re.sub(r"\D", "", order.buyer_phone or "")
+    if not digits:
+        return None
+    # wa.me needs the international form; PKR stores get local 03xx numbers, so assume +92 for the link only.
+    # ponytail: non-PKR stores with local leading-0 numbers get an unusable link; a country-aware rewrite is the upgrade path.
+    if store.currency == "PKR" and digits.startswith("0"):
+        digits = "92" + digits[1:]
+    text = (f"Hello {order.buyer_name}, please confirm your cash-on-delivery order #{order.order_number} from {store.name} "
+            f"for {order.currency} {order.total:.2f}. Reply YES to confirm or NO to cancel.")
+    return f"https://wa.me/{digits}?text=" + urllib.parse.quote(text)
 
 
 @app.patch("/stores/{slug}/orders/{order_number}")
 def update_order_status(slug: str, order_number: str, status: str | None = None,
                         courier: str | None = Query(None, max_length=60), tracking_number: str | None = Query(None, max_length=80),
                         user: User = Depends(current_user), db: Session = Depends(get_db)):
-    transitions = {"pending": {"confirmed", "cancelled"}, "confirmed": {"packed", "cancelled"},
-                   "packed": {"shipped", "cancelled"}, "shipped": {"completed"},
+    transitions = {"unconfirmed": {"confirmed", "cancelled"}, "pending": {"confirmed", "cancelled"},
+                   "confirmed": {"packed", "cancelled"}, "packed": {"shipped", "cancelled"}, "shipped": {"completed"},
                    "completed": set(), "cancelled": set()}
     if status is not None and status not in transitions:
         raise HTTPException(422, "Unsupported order status")
     store = owner_store(slug, user, db, "manage_orders")
-    order = db.scalar(select(Order).where(Order.store_id == store.id, Order.order_number == order_number))
+    # Row lock so a merchant confirm and the auto-cancel sweep cannot both act on the same order.
+    order = db.scalar(select(Order).where(Order.store_id == store.id, Order.order_number == order_number).with_for_update())
     if not order:
         raise HTTPException(404, "Order not found")
     status = order.status if status is None else status
     if status != order.status and status not in transitions[order.status]:
         raise HTTPException(409, f"An order cannot move from {order.status} to {status}")
+    # None = leave unchanged; blank after strip = clear.
+    tracking_before = (order.courier, order.tracking_number)
+    if courier is not None:
+        order.courier = courier.strip() or None
+    if tracking_number is not None:
+        order.tracking_number = tracking_number.strip() or None
+    if (order.courier, order.tracking_number) != tracking_before:
+        audit(db, store, user, "order.tracking_updated", "order", order.order_number)
+    apply_order_status(db, store, order, status, user)
+    db.commit()
+    return {"order_number": order.order_number, "status": order.status, "courier": order.courier, "tracking_number": order.tracking_number}
+
+
+def cancel_stale_unconfirmed_orders(db: Session, now: datetime | None = None) -> int:
+    """Cancel and restock unconfirmed orders older than each store's auto-cancel window; returns the count."""
+    now = now or utcnow()
+    cancelled = 0
+    for store_id, hours in db.execute(select(Store.id, Store.unconfirmed_cancel_hours).where(Store.unconfirmed_cancel_hours > 0)).all():
+        # Commit per store so one store's failure does not roll back the others.
+        try:
+            store = db.get(Store, store_id)
+            stale = db.scalars(select(Order).where(Order.store_id == store_id, Order.status == "unconfirmed",
+                                                   Order.created_at < now - timedelta(hours=hours)).with_for_update(skip_locked=True)).all()
+            for order in stale:
+                apply_order_status(db, store, order, "cancelled", None)
+            db.commit()
+            cancelled += len(stale)
+        except Exception as error:
+            db.rollback()
+            print(f"Unconfirmed order sweep failed for store {store_id}: {type(error).__name__}", flush=True)
+    return cancelled
+
+
+def apply_order_status(db: Session, store: Store, order: Order, status: str, actor: User | None) -> None:
+    """Move an already-validated order to status: restock on cancel, settle payment, audit, notify. Caller commits."""
     if status == "cancelled" and order.status != "cancelled":
         product_ids = {item.product_id for item in order.items if item.product_id is not None}
         variant_ids = {item.variant_id for item in order.items if item.variant_id is not None}
@@ -850,14 +902,6 @@ def update_order_status(slug: str, order_number: str, status: str | None = None,
                 by_variant[item.variant_id].inventory += item.quantity
             elif item.variant_id is None and item.product_id in by_id:
                 by_id[item.product_id].inventory += item.quantity
-    # None = leave unchanged; blank after strip = clear.
-    tracking_before = (order.courier, order.tracking_number)
-    if courier is not None:
-        order.courier = courier.strip() or None
-    if tracking_number is not None:
-        order.tracking_number = tracking_number.strip() or None
-    if (order.courier, order.tracking_number) != tracking_before:
-        audit(db, store, user, "order.tracking_updated", "order", order.order_number)
     changed = status != order.status
     order.status = status
     if status == "completed" and order.payment_method == "cash_on_delivery":
@@ -865,7 +909,7 @@ def update_order_status(slug: str, order_number: str, status: str | None = None,
     if status == "cancelled" and order.payment_status == "pending":
         order.payment_status = "cancelled"
     if changed:
-        audit(db, store, user, "order.status_changed", "order", order.order_number)
+        audit(db, store, actor, "order.status_changed", "order", order.order_number)
         db.add(Notification(store_id=store.id, order_id=order.id, kind="order_status", title=f"Order #{order.order_number} updated", body=f"Order status changed to {status}.", is_read=False))
         tracking = "".join(f"\n{label}: {value}" for label, value in (("Courier", order.courier), ("Tracking number", order.tracking_number)) if value)
         queue_email(db, f"order:{order.order_number}:status:{status}", order.buyer_email,
@@ -873,8 +917,6 @@ def update_order_status(slug: str, order_number: str, status: str | None = None,
                     f"Hello {order.buyer_name},\n\nYour order from {store.name} is now {status}. Sign in to contact the store if you have questions."
                     + (f"\n{tracking}" if tracking else ""),
                     store.id)
-    db.commit()
-    return {"order_number": order.order_number, "status": order.status, "courier": order.courier, "tracking_number": order.tracking_number}
 
 
 def client_ip(request: Request) -> str:
@@ -985,7 +1027,7 @@ def start_conversation(slug: str, data: ConversationStart, request: Request, db:
     order = db.scalar(select(Order).where(Order.store_id == store.id,
                                           Order.order_number == data.order_number.strip().upper(),
                                           Order.buyer_email == data.email.strip().lower(),
-                                          Order.buyer_phone == data.phone.strip()))
+                                          Order.buyer_phone.in_({data.phone.strip(), normalize_phone(data.phone)})))
     if not order:
         raise HTTPException(404, "Order could not be found. Check the details and try again.")
     existing = db.scalar(select(Conversation).where(Conversation.order_id == order.id))
@@ -1219,7 +1261,8 @@ def track_customer_order(
             Order.store_id == store.id,
             Order.order_number == normalized_number,
             Order.buyer_email == email.strip().lower(),
-            Order.buyer_phone == phone.strip(),
+            # Legacy orders kept the phone as typed; new ones store it normalized.
+            Order.buyer_phone.in_({phone.strip(), normalize_phone(phone)}),
         )
     ).unique().first()
     if not order:

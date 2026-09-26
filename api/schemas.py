@@ -3,6 +3,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from decimal import Decimal
 
 
+def normalize_phone(value: str) -> str:
+    return re.sub(r"[\s().-]", "", value.strip())
+
+
 class Credentials(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     password: str = Field(min_length=10, max_length=128)
@@ -45,6 +49,7 @@ class CommerceSettingsUpdate(BaseModel):
     seo_description: str = Field(default="", max_length=160)
     low_stock_threshold: int | None = Field(default=None, ge=0, le=1000000)
     retention_days: int | None = Field(default=None, ge=0, le=3650)
+    unconfirmed_cancel_hours: int | None = Field(default=None, ge=0, le=720)
 
 
 class ProductVariantInput(BaseModel):
@@ -76,11 +81,19 @@ class OrderLine(BaseModel):
 class OrderCreate(BaseModel):
     buyer_name: str = Field(min_length=2, max_length=120)
     buyer_email: str = Field(min_length=5, max_length=254)
-    buyer_phone: str = Field(default="", max_length=40)
+    buyer_phone: str = Field(min_length=7, max_length=40)
     delivery_address: str = Field(min_length=5, max_length=500)
     items: list[OrderLine] = Field(min_length=1, max_length=30)
     discount_code: str | None = Field(default=None, max_length=32)
     idempotency_key: str | None = Field(default=None, min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+    @field_validator("buyer_phone")
+    @classmethod
+    def validate_phone(cls, value: str) -> str:
+        value = normalize_phone(value)
+        if not re.fullmatch(r"\+?\d{7,15}", value):
+            raise ValueError("Enter a valid phone number with 7-15 digits")
+        return value
 
 
 class ProductUpdate(BaseModel):
