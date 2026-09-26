@@ -166,9 +166,13 @@ def owner_store(slug: str, user: User, db: Session, permission: str | None = Non
     return store
 
 
+def stock_threshold(store: Store, product: Product) -> int:
+    return (store.low_stock_threshold or 0) if product.low_stock_threshold is None else product.low_stock_threshold
+
+
 def product_payload(product: Product):
     return {"id": product.id, "name": product.name, "description": product.description, "category": product.category,
-            "price": float(product.price), "inventory": product.inventory, "image_url": media.public_url(product.image_key) if product.image_key else None,
+            "price": float(product.price), "inventory": product.inventory, "low_stock_threshold": product.low_stock_threshold, "image_url": media.public_url(product.image_key) if product.image_key else None,
             "image_key": product.image_key, "pending_image_url": product.pending_image_url, "published": product.published,
             "variants": [{"id": v.id, "name": v.name, "sku": v.sku, "price": float(v.price) if v.price is not None else None, "inventory": v.inventory} for v in product.variants]}
 
@@ -177,6 +181,7 @@ def public_product_payload(product: Product):
     result = product_payload(product)
     result.pop("image_key", None)
     result.pop("pending_image_url", None)
+    result.pop("low_stock_threshold", None)
     for variant in result["variants"]:
         variant.pop("sku", None)
     return result
@@ -247,9 +252,9 @@ def alert_low_stock(db: Session, store: Store, owner_email: str, items: list[tup
     lines = "\n".join(f"- {label}: {left} left" for label, left in items)
     title = f"Low stock: {items[0][0]}" + (f" and {len(items) - 1} more" if len(items) > 1 else "")
     db.add(Notification(store_id=store.id, kind="low_stock", title=title[:160],
-                        body=f"Stock fell below your alert level of {store.low_stock_threshold}.\n{lines}"))
+                        body=f"Stock fell below your alert level.\n{lines}"))
     queue_email(db, event_key, owner_email, f"Low stock at {store.name}",
-                f"These items fell below your alert level of {store.low_stock_threshold}:\n{lines}\n\nSign in to Marketday to restock.", store.id)
+                f"These items fell below your alert level:\n{lines}\n\nSign in to Marketday to restock.", store.id)
 
 
 def validate_variant_options(variants) -> None:
@@ -906,7 +911,7 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
     record_stock(db, store.id, product, "edit", product.inventory - before_product, user)
     for variant in product.variants:
         record_stock(db, store.id, variant, "edit", variant.inventory - before_variants.get(variant.id, 0), user)
-    threshold = store.low_stock_threshold or 0
+    threshold = stock_threshold(store, product)
     low = [(f"{product.name} — {v.name}", v.inventory) for v in product.variants
            if v.id in before_variants and before_variants[v.id] >= threshold > v.inventory]
     if not product.variants and before_product >= threshold > product.inventory:
@@ -1011,11 +1016,11 @@ def place_order(slug: str, data: OrderCreate, request: Request, db: Session = De
     advance_due = advance_due_for(store, total)
     instructions = (store.advance_payment_instructions or "") if advance_due > 0 else ""
     order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone, delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="unconfirmed", payment_method="cash_on_delivery", payment_status="pending", advance_due=advance_due, advance_instructions=instructions)
-    threshold = store.low_stock_threshold or 0
     low = []
     moved = []
     for (product_id, variant_id), quantity in quantities.items():
         product = by_id[product_id]
+        threshold = stock_threshold(store, product)
         variant = by_variant.get(variant_id) if variant_id is not None else None
         label = f"{product.name} — {variant.name}" if variant else product.name
         order.items.append(OrderItem(product_id=product.id, variant_id=variant.id if variant else None, product_name=label, quantity=quantity, unit_price=line_prices[(product_id, variant_id)]))

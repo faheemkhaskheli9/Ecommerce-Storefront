@@ -71,6 +71,7 @@ class ProductCreate(BaseModel):
     category: str = Field(default="Other", max_length=80)
     price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
     inventory: int = Field(default=0, ge=0, le=1000000)
+    low_stock_threshold: int | None = Field(default=None, ge=0, le=1000000)
     image_key: str | None = Field(default=None, max_length=180)
     pending_image_url: str | None = Field(default=None, max_length=500)
     published: bool = True
@@ -131,6 +132,7 @@ class ProductUpdate(BaseModel):
     category: str = Field(default="Other", max_length=80)
     price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
     inventory: int = Field(default=0, ge=0, le=1000000)
+    low_stock_threshold: int | None = Field(default=None, ge=0, le=1000000)
     image_key: str | None = Field(default=None, max_length=180)
     pending_image_url: str | None = Field(default=None, max_length=500)
     published: bool = True
