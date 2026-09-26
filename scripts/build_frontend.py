@@ -15,8 +15,8 @@ if parsed_url.scheme != "https" and not (parsed_url.scheme == "http" and parsed_
 if OUTPUT.exists():
     shutil.rmtree(OUTPUT)
 OUTPUT.mkdir(parents=True)
-for filename in ("index.html", "store.html", "reset-password.html", "styles.css", "store.css", "app.js", "store.js",
-                 "sw.js", "offline.html", "manifest.webmanifest", "icon-192.png", "icon-512.png"):
+for filename in ("index.html", "store.html", "admin.html", "reset-password.html", "styles.css", "store.css", "app.js",
+                 "store.js", "admin.js", "sw.js", "offline.html", "manifest.webmanifest", "icon-192.png", "icon-512.png"):
     shutil.copy2(ROOT / filename, OUTPUT / filename)
 (OUTPUT / "config.js").write_text(f"window.API_BASE_URL = {API_URL!r};\n", encoding="utf-8")
 shutil.copy2(ROOT / "_headers", OUTPUT / "_headers")

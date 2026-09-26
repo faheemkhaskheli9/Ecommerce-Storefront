@@ -25,8 +25,8 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from database import SessionLocal, get_db
 from email_worker import cancel_cart_reminders, cart_reminder_key, email_hash
-from models import AbandonedCart, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, Customer, CustomerAddress, CustomerToken, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Review, Store, StoreMember, StorefrontEvent, User
-from schemas import CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, CustomerAddressInput, CustomerRegister, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCancelRequest, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, ReviewCreate, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, normalize_phone, strip_controls
+from models import AbandonedCart, AbuseReport, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, Customer, CustomerAddress, CustomerToken, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Review, Store, StoreMember, StorefrontEvent, User
+from schemas import AbuseReportCreate, AbuseReportResolution, CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, CustomerAddressInput, CustomerRegister, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCancelRequest, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, ReviewCreate, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, SuspensionUpdate, normalize_phone, strip_controls
 import media
 import uuid
 
@@ -56,7 +56,8 @@ PAYMENT_CORRECTIONS = {"paid": {"partially_paid", "pending"}, "partially_paid": 
 AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900), "order-ip": (10, 3600), "discount-fail-ip": (30, 3600), "event-session": (60, 600), "event-ip": (300, 600), "cart-ip": (30, 900), "cart-new-email-ip": (5, 86400), "history-ip": (10, 900), "history-email": (5, 900),
                     # Customer buckets are keyed per store so a busy storefront can never lock the merchant out of their own login.
                     "cust-register-ip": (10, 3600), "cust-login-ip": (20, 900), "cust-login-email-ip": (10, 900),
-                    "cust-verify": (5, 900), "cust-reset-ip": (10, 900), "cust-reset-email": (5, 900)}
+                    "cust-verify": (5, 900), "cust-reset-ip": (10, 900), "cust-reset-email": (5, 900),
+                    "report-ip": (10, 3600), "admin-reauth": (5, 900)}
 
 
 def check_production_config():
@@ -147,7 +148,13 @@ def current_user(authorization: str | None = Header(default=None), db: Session =
     user = db.get(User, session.user_id)
     if not user:
         raise HTTPException(401, "Your session is no longer valid")
+    if user.suspended_at:  # one guard here covers every signed-in route
+        raise HTTPException(403, suspension_message("This account is suspended", user.suspension_reason))
     return user
+
+
+def suspension_message(prefix: str, reason: str) -> str:
+    return f"{prefix}: {reason}" if reason else f"{prefix}. Contact support."
 
 
 def store_role(store: Store, user: User, db: Session) -> str | None:
@@ -166,6 +173,19 @@ def owner_store(slug: str, user: User, db: Session, permission: str | None = Non
     role = store_role(store, user, db)
     if not role or (permission and permission not in ROLE_PERMISSIONS[role]):
         raise HTTPException(404, "Store not found")
+    # A suspended store is frozen, not hidden: /stores still lists it with the reason so the team can appeal.
+    if store.suspended_at:
+        raise HTTPException(403, suspension_message("This store is suspended", store.suspension_reason))
+    return store
+
+
+def public_store_or_404(slug: str, db: Session) -> Store:
+    """Every public storefront route resolves its store here, so one check freezes a suspended shop everywhere."""
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    if store.suspended_at:
+        raise HTTPException(403, suspension_message("This store is suspended", store.suspension_reason))
     return store
 
 
@@ -195,7 +215,8 @@ def store_payload(store: Store):
               "unconfirmed_cancel_hours": store.unconfirmed_cancel_hours or 0,
               "custom_domain": store.custom_domain or "", "domain_verified": bool(store.custom_domain and not store.domain_verification_token),
               "advance_mode": store.advance_mode or "off", "advance_value": float(store.advance_value or 0),
-              "advance_min_order_total": float(store.advance_min_order_total or 0), "advance_payment_instructions": store.advance_payment_instructions or ""}
+              "advance_min_order_total": float(store.advance_min_order_total or 0), "advance_payment_instructions": store.advance_payment_instructions or "",
+              "suspended": bool(store.suspended_at), "suspension_reason": store.suspension_reason or ""}
     return result
 
 
@@ -313,6 +334,8 @@ def login(data: Credentials, request: Request, response: Response, db: Session =
     if not user or not verify_password(data.password, user.password_hash):
         record_auth_attempts(db, *keys)
         raise HTTPException(401, "Email or password is incorrect")
+    if user.suspended_at:
+        raise HTTPException(403, suspension_message("This account is suspended", user.suspension_reason))
     db.query(AuthAttempt).filter(AuthAttempt.key_hash == keys[1]).delete(synchronize_session=False)
     raw_token = secrets.token_urlsafe(32)
     db.add(LoginSession(token_hash=token_digest(raw_token), user_id=user.id, expires_at=utcnow() + timedelta(days=SESSION_DAYS)))
@@ -457,9 +480,7 @@ def create_store(data: StoreCreate, user: User = Depends(current_user), db: Sess
 
 @app.get("/stores/{slug}")
 def public_store(slug: str, db: Session = Depends(get_db)):
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
-    if not store:
-        raise HTTPException(404, "This store could not be found")
+    store = public_store_or_404(slug, db)
     result = store_payload(store)
     result.pop("discount_code", None)
     result.pop("low_stock_threshold", None)
@@ -475,9 +496,7 @@ def public_store(slug: str, db: Session = Depends(get_db)):
 
 @app.post("/stores/{slug}/events", status_code=204)
 def record_storefront_event(slug: str, data: StorefrontEventCreate, request: Request, db: Session = Depends(get_db)):
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
-    if not store:
-        raise HTTPException(404, "This store could not be found")
+    store = public_store_or_404(slug, db)
     if data.product_id and not db.scalar(select(Product.id).where(Product.id == data.product_id, Product.store_id == store.id, Product.published.is_(True))):
         raise HTTPException(422, "Product is unavailable")
     try:
@@ -492,9 +511,7 @@ def record_storefront_event(slug: str, data: StorefrontEventCreate, request: Req
 @app.post("/stores/{slug}/carts", status_code=204)
 def save_cart(slug: str, data: CartSave, request: Request, db: Session = Depends(get_db)):
     """Store a consented bag snapshot for one reminder email; consent=false withdraws and deletes it."""
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
-    if not store:
-        raise HTTPException(404, "This store could not be found")
+    store = public_store_or_404(slug, db)
     cart_hash = token_digest(data.cart_token)
     by_token = (AbandonedCart.store_id == store.id) & (AbandonedCart.cart_token_hash == cart_hash)
     if not data.consent:
@@ -782,9 +799,7 @@ CATALOG_OFFSET_MAX = 5000
 def public_catalog(slug: str, q: str = Query("", max_length=100), category: str | None = Query(None, max_length=80), in_stock: bool = False,
                    sort: Literal["newest", "name", "price"] = "newest", before_id: int | None = None, offset: int = 0,
                    limit: int = PAGE_LIMIT_DEFAULT, ids: list[int] | None = Query(None), db: Session = Depends(get_db)):
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
-    if not store:
-        raise HTTPException(404, "This store could not be found")
+    store = public_store_or_404(slug, db)
     conditions = [Product.store_id == store.id, Product.published.is_(True)]
     if q.strip():
         conditions.append(or_(Product.name.icontains(q.strip(), autoescape=True), Product.description.icontains(q.strip(), autoescape=True)))
@@ -953,6 +968,8 @@ def place_order(slug: str, data: OrderCreate, request: Request, db: Session = De
     store = db.scalar(select(Store).where(Store.slug == slug.lower()).with_for_update())
     if not store:
         raise HTTPException(404, "This store could not be found")
+    if store.suspended_at:  # row is locked here, so this cannot use public_store_or_404
+        raise HTTPException(403, suspension_message("This store is suspended", store.suspension_reason))
     if data.idempotency_key:
         previous = db.scalar(select(Order).where(Order.store_id == store.id, Order.idempotency_key == data.idempotency_key))
         if previous:
@@ -1313,9 +1330,7 @@ def conversation_access(slug: str, conversation_id: int, authorization: str | No
 
 @app.post("/stores/{slug}/conversations", status_code=201)
 def start_conversation(slug: str, data: ConversationStart, request: Request, db: Session = Depends(get_db)):
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
-    if not store:
-        raise HTTPException(404, "This store could not be found")
+    store = public_store_or_404(slug, db)
     record_order_lookup_attempt(store.id, request, db)
     order = find_customer_order(db, store.id, data.order_number, data.email, data.phone)
     if not order:
@@ -1538,9 +1553,7 @@ def track_customer_order(
     db: Session = Depends(get_db),
 ):
     """Return limited order progress after matching all customer-provided identifiers."""
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
-    if not store:
-        raise HTTPException(404, "This store could not be found")
+    store = public_store_or_404(slug, db)
     record_order_lookup_attempt(store.id, request, db)
     order = find_customer_order(db, store.id, order_number, email, phone)
     if not order:
@@ -1566,9 +1579,7 @@ def track_customer_order(
 @app.post("/stores/{slug}/orders/{order_number}/cancel")
 def cancel_customer_order(slug: str, order_number: str, data: OrderCancelRequest, request: Request, db: Session = Depends(get_db)):
     """Let the buyer cancel (and restock) an order the shop has not confirmed yet and nothing has been paid on."""
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
-    if not store:
-        raise HTTPException(404, "This store could not be found")
+    store = public_store_or_404(slug, db)
     record_order_lookup_attempt(store.id, request, db)
     found = find_customer_order(db, store.id, order_number, data.email, data.phone)
     if not found:
@@ -1589,9 +1600,7 @@ def cancel_customer_order(slug: str, order_number: str, data: OrderCancelRequest
 @app.post("/stores/{slug}/order-history/request", status_code=202)
 def request_order_history(slug: str, data: OrderHistoryRequest, request: Request, db: Session = Depends(get_db)):
     """Email a 30-minute order history link without revealing whether the email has ordered here."""
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
-    if not store:
-        raise HTTPException(404, "This store could not be found")
+    store = public_store_or_404(slug, db)
     # Unknown emails consume budget too, so the limits cannot be used to tell buyers apart.
     record_auth_attempts(db, enforce_auth_limit(db, "history-ip", ip_bucket(client_ip(request))), enforce_auth_limit(db, "history-email", data.email))
     generic = {"message": "If you have orders at this shop, we've emailed you a link to view them."}
@@ -1611,9 +1620,7 @@ def request_order_history(slug: str, data: OrderHistoryRequest, request: Request
 
 @app.post("/stores/{slug}/order-history")
 def order_history(slug: str, data: OrderHistoryExchange, db: Session = Depends(get_db)):
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
-    if not store:
-        raise HTTPException(404, "This store could not be found")
+    store = public_store_or_404(slug, db)
     token = db.get(OrderHistoryToken, token_digest(data.token))
     expires = token.expires_at.replace(tzinfo=timezone.utc) if token and token.expires_at.tzinfo is None else (token.expires_at if token else None)
     if not token or token.store_id != store.id or expires <= utcnow():
@@ -1642,13 +1649,6 @@ def as_utc(value: datetime | None) -> datetime | None:
     if value is not None and value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value
-
-
-def public_store_or_404(slug: str, db: Session) -> Store:
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
-    if not store:
-        raise HTTPException(404, "This store could not be found")
-    return store
 
 
 def customer_payload(customer: Customer) -> dict:
@@ -1898,9 +1898,7 @@ def delete_customer_address(slug: str, address_id: int, authorization: str | Non
 
 @app.post("/stores/{slug}/reviews", status_code=201)
 def submit_review(slug: str, data: ReviewCreate, request: Request, db: Session = Depends(get_db)):
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
-    if not store:
-        raise HTTPException(404, "This store could not be found")
+    store = public_store_or_404(slug, db)
     text_body = data.text.strip()
     if not text_body:
         raise HTTPException(422, "Write a few words about the product")
@@ -1958,9 +1956,7 @@ def moderate_review(slug: str, review_id: int, status: str, user: User = Depends
 
 @app.get("/stores/{slug}/products/{product_id}/reviews")
 def public_product_reviews(slug: str, product_id: int, limit: int = 20, before_id: int | None = None, db: Session = Depends(get_db)):
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
-    if not store:
-        raise HTTPException(404, "This store could not be found")
+    store = public_store_or_404(slug, db)
     # Joining Product hides reviews of unpublished products; a foreign product_id simply yields no rows.
     reviews, next_id = keyset_page(db, select(Review).join(Product, Review.product_id == Product.id).where(
         Review.store_id == store.id, Review.product_id == product_id, Review.status == "approved",
@@ -2057,9 +2053,7 @@ def csv_response(filename: str, rows: list[list[object]]):
 
 @app.get("/stores/{slug}/feeds/meta.csv")
 def meta_product_feed(slug: str, db: Session = Depends(get_db)):
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
-    if not store:
-        raise HTTPException(404, "This store could not be found")
+    store = public_store_or_404(slug, db)
     base = os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/")
     currency = store.currency or "USD"
     # Meta and Google reject items without image_link, so photo-less products are left out.
@@ -2250,3 +2244,201 @@ def product_share_page(slug: str, product_id: int, request: Request, db: Session
             f'<link rel="canonical" href="{e(target)}"><script type="application/ld+json">{json_for_script(ld)}</script></head>'
             f'<body><script>location.replace({json_for_script(target)})</script><a href="{e(target)}">View {e(product.name)}</a></body></html>')
     return HTMLResponse(html, headers={"Cache-Control": "public, max-age=300"})
+
+
+# --- Abuse reporting and the platform-admin console ---
+
+@app.post("/stores/{slug}/reports", status_code=202)
+def report_store(slug: str, data: AbuseReportCreate, request: Request, db: Session = Depends(get_db)):
+    """Anyone can report a store or product; the report is only ever readable by platform admins."""
+    store = public_store_or_404(slug, db)
+    record_auth_attempts(db, enforce_auth_limit(db, "report-ip", client_ip(request)))
+    product_id = data.product_id if data.product_id and db.scalar(
+        select(Product.id).where(Product.id == data.product_id, Product.store_id == store.id)) else None
+    db.add(AbuseReport(store_id=store.id, product_id=product_id, reporter_email=data.reporter_email,
+                       reason=data.reason, details=data.details))
+    db.commit()
+    return {"received": True}
+
+
+def platform_admin_emails() -> set[str]:
+    """Operators are named in the environment, so no tenant-side record can hand out this role."""
+    return {email.strip().lower() for email in os.getenv("PLATFORM_ADMIN_EMAILS", "").split(",") if email.strip()}
+
+
+def platform_admin(request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> User:
+    """Gate and access log for every /admin route. 404, so the console never advertises itself to tenant users."""
+    if not user.email_verified_at or user.email.lower() not in platform_admin_emails():
+        raise HTTPException(404, "Not found")
+    target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    db.add(AuditLog(store_id=None, actor_user_id=user.id, action="admin.access",
+                    resource_type=request.method, resource_id=target[:80]))
+    db.commit()  # logged before the handler runs, so a failed or denied attempt is still on the record
+    return user
+
+
+def admin_audit(db: Session, admin: User, action: str, resource_type: str, resource_id) -> None:
+    # store_id stays null: a tenant under investigation must not see platform actions in their own audit view.
+    db.add(AuditLog(store_id=None, actor_user_id=admin.id, action=action,
+                    resource_type=resource_type, resource_id=str(resource_id)[:80]))
+
+
+def reauthenticate(db: Session, admin: User, password: str) -> None:
+    key = enforce_auth_limit(db, "admin-reauth", str(admin.id))
+    if not verify_password(password, admin.password_hash):
+        record_auth_attempts(db, key)
+        raise HTTPException(403, "Password is incorrect")
+
+
+def mask_email(email: str) -> str:
+    """Least privilege: an admin sees enough of a shopper's address to match a support ticket, not to contact them."""
+    name, _, domain = (email or "").partition("@")
+    return f"{name[:1]}{'*' * max(len(name) - 1, 1)}@{domain}" if domain else ""
+
+
+def admin_store_row(store: Store, owner_email: str) -> dict:
+    return {"id": store.id, "slug": store.slug, "name": store.name, "owner_email": owner_email,
+            "currency": store.currency, "custom_domain": store.custom_domain or "",
+            "domain_verified": bool(store.custom_domain and not store.domain_verification_token),
+            "suspended": bool(store.suspended_at), "suspension_reason": store.suspension_reason or "",
+            "created_at": store.created_at.isoformat()}
+
+
+def admin_user_row(user: User) -> dict:
+    return {"id": user.id, "email": user.email, "email_verified": bool(user.email_verified_at),
+            "suspended": bool(user.suspended_at), "suspension_reason": user.suspension_reason or "",
+            "created_at": user.created_at.isoformat()}
+
+
+@app.get("/admin/search")
+def admin_search(q: str = Query(min_length=2, max_length=120), admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    like = f"%{q.strip().lower()}%"
+    stores = db.execute(select(Store, User.email).join(User, Store.owner_id == User.id)
+                        .where(or_(func.lower(Store.slug).like(like), func.lower(Store.name).like(like),
+                                   func.lower(User.email).like(like), func.lower(func.coalesce(Store.custom_domain, "")).like(like)))
+                        .order_by(Store.id).limit(25)).all()
+    users = db.scalars(select(User).where(func.lower(User.email).like(like)).order_by(User.id).limit(25)).all()
+    orders = db.execute(select(Order, Store.slug).join(Store, Order.store_id == Store.id)
+                        .where(or_(func.lower(Order.order_number).like(like), func.lower(Order.buyer_email).like(like)))
+                        .order_by(Order.id.desc()).limit(25)).all()
+    return {"stores": [admin_store_row(store, email) for store, email in stores],
+            "accounts": [admin_user_row(user) for user in users],
+            "orders": [{"order_number": order.order_number, "store_slug": slug, "status": order.status,
+                        "payment_status": order.payment_status, "total": float(order.total), "currency": order.currency,
+                        "buyer_email": mask_email(order.buyer_email), "created_at": order.created_at.isoformat()}
+                       for order, slug in orders]}
+
+
+@app.get("/admin/stores/{slug}")
+def admin_store_detail(slug: str, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))  # suspended stores must stay visible here
+    if not store:
+        raise HTTPException(404, "Store not found")
+    owner = db.get(User, store.owner_id)
+    counts = {name: db.scalar(select(func.count()).select_from(model).where(model.store_id == store.id))
+              for name, model in (("products", Product), ("orders", Order), ("customers", Customer))}
+    counts["open_reports"] = db.scalar(select(func.count()).select_from(AbuseReport).where(
+        AbuseReport.store_id == store.id, AbuseReport.status.in_(["open", "reviewing"])))
+    return {**admin_store_row(store, owner.email if owner else ""), "owner": admin_user_row(owner) if owner else None,
+            "counts": counts,
+            "failed_emails": db.scalar(select(func.count()).select_from(EmailOutbox)
+                                       .where(EmailOutbox.store_id == store.id, EmailOutbox.status == "failed")),
+            "team": [{"email": member.email, "role": member.role} for member in
+                     db.scalars(select(StoreMember).where(StoreMember.store_id == store.id).order_by(StoreMember.id))]}
+
+
+def apply_suspension(db: Session, admin: User, target: Store | User, data: SuspensionUpdate, kind: str, label) -> dict:
+    reauthenticate(db, admin, data.password)
+    if data.suspended and not data.reason:
+        raise HTTPException(422, "Give a reason for the suspension")
+    target.suspended_at = utcnow() if data.suspended else None
+    target.suspension_reason = data.reason if data.suspended else ""
+    admin_audit(db, admin, f"admin.{kind}.{'suspended' if data.suspended else 'reactivated'}", kind, f"{label}|{data.reason}")
+    db.commit()
+    return {"suspended": bool(target.suspended_at), "reason": target.suspension_reason}
+
+
+@app.post("/admin/stores/{slug}/suspension")
+def admin_suspend_store(slug: str, data: SuspensionUpdate, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "Store not found")
+    return apply_suspension(db, admin, store, data, "store", store.slug)
+
+
+@app.post("/admin/accounts/{user_id}/suspension")
+def admin_suspend_account(user_id: int, data: SuspensionUpdate, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    target = db.get(User, user_id)
+    if not target:
+        raise HTTPException(404, "Account not found")
+    if target.id == admin.id:
+        raise HTTPException(422, "You cannot suspend your own account")
+    if data.suspended:  # a suspended account must not keep working through an already-issued session token
+        db.query(LoginSession).filter(LoginSession.user_id == target.id).delete(synchronize_session=False)
+    return apply_suspension(db, admin, target, data, "account", target.email)
+
+
+@app.get("/admin/reports")
+def admin_reports(status: str = "open", limit: int = PAGE_LIMIT_DEFAULT, before_id: int | None = None,
+                  admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    if status not in {"open", "reviewing", "resolved", "dismissed", "all"}:
+        raise HTTPException(422, "Unsupported report status")
+    stmt = select(AbuseReport, Store.slug).join(Store, AbuseReport.store_id == Store.id)
+    if status != "all":
+        stmt = stmt.where(AbuseReport.status == status)
+    if before_id:
+        stmt = stmt.where(AbuseReport.id < before_id)
+    rows = db.execute(stmt.order_by(AbuseReport.id.desc()).limit(min(max(limit, 1), PAGE_LIMIT_MAX))).all()
+    return [{"id": report.id, "store_slug": slug, "product_id": report.product_id, "reason": report.reason,
+             "details": report.details, "reporter_email": mask_email(report.reporter_email), "status": report.status,
+             "resolution": report.resolution, "created_at": report.created_at.isoformat(),
+             "resolved_at": report.resolved_at.isoformat() if report.resolved_at else None} for report, slug in rows]
+
+
+@app.patch("/admin/reports/{report_id}")
+def admin_resolve_report(report_id: int, data: AbuseReportResolution, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    report = db.get(AbuseReport, report_id)
+    if not report:
+        raise HTTPException(404, "Report not found")
+    if data.status in {"resolved", "dismissed"} and not data.resolution:
+        raise HTTPException(422, "Record what you did before closing a report")
+    report.status = data.status
+    report.resolution = data.resolution
+    report.resolved_by_user_id = admin.id
+    report.resolved_at = utcnow() if data.status in {"resolved", "dismissed"} else None
+    admin_audit(db, admin, f"admin.report.{data.status}", "abuse_report", report.id)
+    db.commit()
+    return {"id": report.id, "status": report.status, "resolution": report.resolution}
+
+
+@app.get("/admin/diagnostics")
+def admin_diagnostics(admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    """Support view of what is silently broken across tenants: undelivered mail, stuck jobs, unverified domains."""
+    stuck_since = utcnow() - timedelta(hours=1)
+    failed = db.execute(select(EmailOutbox, Store.slug).outerjoin(Store, EmailOutbox.store_id == Store.id)
+                        .where(EmailOutbox.status == "failed").order_by(EmailOutbox.id.desc()).limit(25)).all()
+    pending_domains = db.scalars(select(Store).where(Store.custom_domain.is_not(None),
+                                                     Store.domain_verification_token.is_not(None)).order_by(Store.id).limit(50)).all()
+    return {
+        "email_failed": db.scalar(select(func.count()).select_from(EmailOutbox).where(EmailOutbox.status == "failed")),
+        "email_stuck_pending": db.scalar(select(func.count()).select_from(EmailOutbox).where(
+            EmailOutbox.status == "pending", EmailOutbox.next_attempt_at < stuck_since)),
+        "open_reports": db.scalar(select(func.count()).select_from(AbuseReport).where(AbuseReport.status.in_(["open", "reviewing"]))),
+        "suspended_stores": db.scalar(select(func.count()).select_from(Store).where(Store.suspended_at.is_not(None))),
+        "suspended_accounts": db.scalar(select(func.count()).select_from(User).where(User.suspended_at.is_not(None))),
+        "unverified_domains": [{"slug": store.slug, "custom_domain": store.custom_domain} for store in pending_domains],
+        "recent_failures": [{"id": row.id, "store_slug": slug or "", "subject": row.subject, "attempts": row.attempts,
+                             "last_error": row.last_error or "", "recipient": mask_email(row.recipient),
+                             "created_at": row.created_at.isoformat()} for row, slug in failed],
+    }
+
+
+@app.get("/admin/audit-logs")
+def admin_audit_logs(limit: int = PAGE_LIMIT_DEFAULT, before_id: int | None = None,
+                     admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    stmt = select(AuditLog, User.email).outerjoin(User, AuditLog.actor_user_id == User.id).where(AuditLog.store_id.is_(None))
+    if before_id:
+        stmt = stmt.where(AuditLog.id < before_id)
+    rows = db.execute(stmt.order_by(AuditLog.id.desc()).limit(min(max(limit, 1), PAGE_LIMIT_MAX))).all()
+    return [{"id": row.id, "actor_email": email or "", "action": row.action, "resource_type": row.resource_type,
+             "resource_id": row.resource_id, "created_at": row.created_at.isoformat()} for row, email in rows]

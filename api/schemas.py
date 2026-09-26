@@ -265,3 +265,45 @@ class StorefrontEventCreate(BaseModel):
     session_id: str = Field(min_length=8, max_length=80, pattern=r"^[A-Za-z0-9_.:-]+$")
     event_type: str = Field(pattern=r"^(store_view|product_view|cart_add|checkout_start|checkout_complete)$")
     product_id: int | None = Field(default=None, gt=0)
+
+
+class AbuseReportCreate(BaseModel):
+    reason: str = Field(pattern=r"^(counterfeit|prohibited|scam|offensive|spam|other)$")
+    details: str = Field(default="", max_length=1000)
+    reporter_email: str = Field(default="", max_length=254)
+    product_id: int | None = Field(default=None, gt=0)
+
+    @field_validator("details")
+    @classmethod
+    def clean_details(cls, value: str) -> str:
+        return strip_controls(value, keep="\n").strip()
+
+    @field_validator("reporter_email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+            raise ValueError("Enter a valid email address")
+        return value
+
+
+class SuspensionUpdate(BaseModel):
+    """Suspending or reactivating is high risk, so the admin re-enters their own password every time."""
+    suspended: bool
+    reason: str = Field(default="", max_length=200)
+    password: str = Field(min_length=10, max_length=128)
+
+    @field_validator("reason")
+    @classmethod
+    def clean_reason(cls, value: str) -> str:
+        return strip_controls(value).strip()
+
+
+class AbuseReportResolution(BaseModel):
+    status: str = Field(pattern=r"^(reviewing|resolved|dismissed)$")
+    resolution: str = Field(default="", max_length=500)
+
+    @field_validator("resolution")
+    @classmethod
+    def clean_resolution(cls, value: str) -> str:
+        return strip_controls(value, keep="\n").strip()
