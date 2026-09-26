@@ -152,7 +152,7 @@ async function afterAuth(session) {
 }
 async function logout(message = true) {
   const oldToken = token; token = ''; sessionStorage.removeItem(TOKEN_KEY); sessionStorage.removeItem('marketday:active-store'); tenant = null; products = []; productsNext = null; productsTotal = 0; orders = []; ordersNext = null; productsGen++; ordersGen++;
-  $('#products-more').hidden = true; $('#orders-more').hidden = true; $('#orders-list').innerHTML = ''; $('#catalog-products').innerHTML = ''; $('#overview-products').innerHTML = '';
+  $('#products-more').hidden = true; $('#orders-more').hidden = true; $('#orders-list').innerHTML = ''; $('#reviews-panel').hidden = true; $('#catalog-products').innerHTML = ''; $('#overview-products').innerHTML = '';
   if (oldToken) fetch(`${API}/auth/logout`, { method: 'POST', headers: { Authorization: `Bearer ${oldToken}` } }).catch(() => {});
   if (message) notify('You have signed out.');
   if ($('#auth-dialog') && !$('#auth-dialog').open) $('#auth-dialog').showModal();
@@ -336,9 +336,20 @@ async function loadAnalytics() {
   const funnel = steps.map(([label, n], i) => `<div class="notification-item"><b>${label}</b><span>${n}${i ? ` · ${steps[i - 1][1] ? `${Math.round(n / steps[i - 1][1] * 100)}%` : '—'} of previous` : ''}</span></div>`).join('') + `<p class="field-hint">Store views to orders: ${(f.store_conversion_rate * 100).toFixed(1)}%</p>`;
   $('#analytics-breakdown').innerHTML = `<div class="form-row analytics-columns"><div><h3>Shopper funnel</h3>${funnel}</div><div><h3>Daily completed sales</h3>${daily}</div><div><h3>Top products</h3>${top}</div></div>`;
 }
+const stars = n => '★'.repeat(Math.round(n)) + '☆'.repeat(5 - Math.round(n));
+// Needs manage_messages, which some staff roles lack: a 404 simply hides the panel.
+async function loadReviews() {
+  const slug = tenant?.slug; if (!slug) return;
+  try {
+    const page = await api(`/stores/${encodeURIComponent(slug)}/reviews?status=pending`);
+    if (tenant?.slug !== slug) return;
+    $('#reviews-list').innerHTML = page.items.length ? page.items.map(r => `<article class="order-row"><div><b>${stars(r.rating)} ${safe(r.product_name)}</b><small>${safe(r.display_name)} · order #${safe(r.order_number)} · ${new Date(r.created_at).toLocaleString()}</small><small>${safe(r.text)}</small></div><button class="button secondary" data-review-id="${r.id}" data-review-status="approved">Approve</button><button class="button secondary" data-review-id="${r.id}" data-review-status="rejected">Reject</button></article>`).join('') : '<p class="field-hint">No reviews waiting for approval.</p>';
+    $('#reviews-panel').hidden = false;
+  } catch { $('#reviews-panel').hidden = true; }
+}
 async function loadOrders(more = false) {
   if (!tenant || (more && !ordersNext)) return;
-  if (!more) ordersGen++;
+  if (!more) { ordersGen++; loadReviews(); }
   const slug = tenant.slug, gen = ordersGen;
   const page = await api(`/stores/${encodeURIComponent(slug)}/orders${more ? `?before_id=${ordersNext}` : ''}`);
   if (tenant?.slug !== slug || gen !== ordersGen) return; // store switched or list reloaded mid-request
@@ -494,6 +505,12 @@ $('#product-search').addEventListener('input', () => renderProducts($('#catalog-
 $('#products-more').addEventListener('click', event => loadMore(event.currentTarget, async () => { await loadProducts(true); renderProducts($('#catalog-products'), products, $('#product-search').value, true); $('#products-more').hidden = !productsNext; }));
 $('#refresh-orders').addEventListener('click', () => loadOrders().catch(error => showOrdersError(error.message)));
 $('#orders-more').addEventListener('click', event => loadMore(event.currentTarget, () => loadOrders(true)));
+$('#reviews-list').addEventListener('click', async event => {
+  const button = event.target.closest('[data-review-id]'); if (!button || !tenant) return;
+  button.disabled = true;
+  try { await api(`/stores/${encodeURIComponent(tenant.slug)}/reviews/${button.dataset.reviewId}?status=${button.dataset.reviewStatus}`, {method:'PATCH'}); notify(button.dataset.reviewStatus === 'approved' ? 'Review published.' : 'Review rejected.'); await loadReviews(); }
+  catch (error) { button.disabled = false; notify(error.message); }
+});
 $('#orders-list').addEventListener('change', async event => {
   const payment = event.target.closest('[data-payment-order]');
   if (payment) { try { await api(`/stores/${encodeURIComponent(tenant.slug)}/orders/${encodeURIComponent(payment.dataset.paymentOrder)}?payment_status=${encodeURIComponent(payment.value)}`, { method: 'PATCH' }); notify('Payment status updated.'); } catch (error) { notify(error.message); } await loadOrders().catch(() => {}); return; }

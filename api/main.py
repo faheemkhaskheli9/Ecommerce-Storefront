@@ -24,8 +24,8 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from database import SessionLocal, get_db
 from email_worker import cancel_cart_reminders, cart_reminder_key, email_hash
-from models import AbandonedCart, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
-from schemas import CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, normalize_phone
+from models import AbandonedCart, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Review, Store, StoreMember, StorefrontEvent, User
+from schemas import CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, ReviewCreate, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, normalize_phone, strip_controls
 import media
 import uuid
 
@@ -803,7 +803,15 @@ def public_catalog(slug: str, q: str = Query("", max_length=100), category: str 
         rows = db.scalars(stmt.order_by(column, Product.id).offset(offset).limit(limit + 1)).all()
         products, next_id = rows[:limit], None
         next_offset = offset + limit if len(rows) > limit else None
-    return {"items": [public_product_payload(product) for product in products], "next_before_id": next_id, "next_offset": next_offset, "total": int(total)}
+    stats = {pid: (avg, n) for pid, avg, n in db.execute(
+        select(Review.product_id, func.avg(Review.rating), func.count(Review.id))
+        .where(Review.store_id == store.id, Review.status == "approved", Review.product_id.in_([p.id for p in products]))
+        .group_by(Review.product_id)).all()} if products else {}
+    items = [public_product_payload(product) for product in products]
+    for item in items:
+        avg, n = stats.get(item["id"], (None, 0))
+        item["rating"] = {"average": round(float(avg), 1) if n else None, "count": int(n)}
+    return {"items": items, "next_before_id": next_id, "next_offset": next_offset, "total": int(total)}
 
 
 @app.post("/stores/{slug}/media/upload-url")
@@ -1255,6 +1263,23 @@ def record_order_lookup_attempt(store_id: int, request: Request, db: Session) ->
     db.commit()
 
 
+def find_customer_order(db: Session, store_id: int, order_number: str, email: str, phone: str) -> Order | None:
+    """Match a customer's order only when number, email and phone all agree (call record_order_lookup_attempt first)."""
+    return db.scalars(select(Order).options(joinedload(Order.items)).where(
+        Order.store_id == store_id,
+        Order.order_number == order_number.strip().upper(),
+        Order.buyer_email == email.strip().lower(),
+        # Legacy orders kept the phone as typed; new ones store it normalized.
+        Order.buyer_phone.in_({phone.strip(), normalize_phone(phone)}),
+    )).unique().first()
+
+
+def review_display_name(buyer_name: str) -> str:
+    """Public name for a review: the buyer's first name, or "Customer" when it looks like an email, number, handle or markup."""
+    first = (strip_controls(buyer_name).split() or [""])[0]
+    return first if 0 < len(first) <= 20 and not any(c.isdigit() or c in '@"<>&`' for c in first) else "Customer"
+
+
 def conversation_access(slug: str, conversation_id: int, authorization: str | None,
                        customer_token: str | None, db: Session) -> tuple[Conversation, str, User | None]:
     conversation = db.get(Conversation, conversation_id)
@@ -1278,10 +1303,7 @@ def start_conversation(slug: str, data: ConversationStart, request: Request, db:
     if not store:
         raise HTTPException(404, "This store could not be found")
     record_order_lookup_attempt(store.id, request, db)
-    order = db.scalar(select(Order).where(Order.store_id == store.id,
-                                          Order.order_number == data.order_number.strip().upper(),
-                                          Order.buyer_email == data.email.strip().lower(),
-                                          Order.buyer_phone.in_({data.phone.strip(), normalize_phone(data.phone)})))
+    order = find_customer_order(db, store.id, data.order_number, data.email, data.phone)
     if not order:
         raise HTTPException(404, "Order could not be found. Check the details and try again.")
     existing = db.scalar(select(Conversation).where(Conversation.order_id == order.id))
@@ -1506,19 +1528,7 @@ def track_customer_order(
     if not store:
         raise HTTPException(404, "This store could not be found")
     record_order_lookup_attempt(store.id, request, db)
-    normalized_number = order_number.strip().upper()
-    order = db.scalars(
-        select(Order)
-        .join(Store, Order.store_id == Store.id)
-        .options(joinedload(Order.items))
-        .where(
-            Order.store_id == store.id,
-            Order.order_number == normalized_number,
-            Order.buyer_email == email.strip().lower(),
-            # Legacy orders kept the phone as typed; new ones store it normalized.
-            Order.buyer_phone.in_({phone.strip(), normalize_phone(phone)}),
-        )
-    ).unique().first()
+    order = find_customer_order(db, store.id, order_number, email, phone)
     if not order:
         # Keep the response identical for unknown shops and mismatched credentials.
         raise HTTPException(404, "Order could not be found. Check the details and try again.")
@@ -1531,9 +1541,11 @@ def track_customer_order(
         "courier": order.courier,
         "tracking_number": order.tracking_number,
         "items": [
-            {"name": item.product_name, "quantity": item.quantity}
+            {"name": item.product_name, "quantity": item.quantity, "product_id": item.product_id}
             for item in order.items
         ],
+        # Prefill for the review form's public name; only once reviews are open.
+        **({"review_name": review_display_name(order.buyer_name)} if order.status == "completed" else {}),
     }
 
 
@@ -1578,6 +1590,77 @@ def order_history(slug: str, data: OrderHistoryExchange, db: Session = Depends(g
                         "discount": float(o.discount), "total": float(o.total),
                         "items": [{"name": i.product_name, "quantity": i.quantity, "unit_price": float(i.unit_price)} for i in o.items]}
                        for o in orders]}
+@app.post("/stores/{slug}/reviews", status_code=201)
+def submit_review(slug: str, data: ReviewCreate, request: Request, db: Session = Depends(get_db)):
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    text_body = data.text.strip()
+    if not text_body:
+        raise HTTPException(422, "Write a few words about the product")
+    # Same bucket as order tracking, so review submission cannot be used to brute-force order credentials.
+    record_order_lookup_attempt(store.id, request, db)
+    order = find_customer_order(db, store.id, data.order_number, data.email, data.phone)
+    if not order:
+        raise HTTPException(404, "Order could not be found. Check the details and try again.")
+    if order.status != "completed":
+        raise HTTPException(409, "Reviews open once the order is completed")
+    if data.product_id not in {item.product_id for item in order.items}:
+        raise HTTPException(404, "That product is not part of this order")
+    if db.scalar(select(Review.id).where(Review.order_id == order.id, Review.product_id == data.product_id)):
+        raise HTTPException(409, "You already reviewed this product")
+    review = Review(store_id=store.id, product_id=data.product_id, order_id=order.id, rating=data.rating, body=text_body,
+                    display_name=data.display_name or review_display_name(order.buyer_name), status="pending")
+    db.add(review)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "You already reviewed this product")
+    return {"id": review.id, "status": "pending"}
+
+
+@app.get("/stores/{slug}/reviews")
+def merchant_reviews(slug: str, status: str = "pending", limit: int = PAGE_LIMIT_DEFAULT, before_id: int | None = None,
+                     user: User = Depends(current_user), db: Session = Depends(get_db)):
+    store = owner_store(slug, user, db, "manage_messages")
+    if status not in {"pending", "approved", "rejected", "all"}:
+        raise HTTPException(422, "Unsupported review status")
+    stmt = select(Review).options(joinedload(Review.product), joinedload(Review.order)).where(Review.store_id == store.id)
+    if status != "all":
+        stmt = stmt.where(Review.status == status)
+    reviews, next_id = keyset_page(db, stmt, Review.id, limit, before_id)
+    return {"items": [{"id": r.id, "product_id": r.product_id, "product_name": r.product.name, "order_number": r.order.order_number,
+                       "rating": r.rating, "text": r.body, "display_name": r.display_name, "status": r.status,
+                       "created_at": r.created_at.isoformat()} for r in reviews], "next_before_id": next_id}
+
+
+@app.patch("/stores/{slug}/reviews/{review_id}")
+def moderate_review(slug: str, review_id: int, status: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if status not in {"approved", "rejected"}:
+        raise HTTPException(422, "Unsupported review status")
+    store = owner_store(slug, user, db, "manage_messages")
+    review = db.scalar(select(Review).where(Review.id == review_id, Review.store_id == store.id))
+    if not review:
+        raise HTTPException(404, "Review not found")
+    if review.status != status:
+        review.status = status
+        audit(db, store, user, f"review.{status}", "review", review.id)
+        db.commit()
+    return {"id": review.id, "status": review.status}
+
+
+@app.get("/stores/{slug}/products/{product_id}/reviews")
+def public_product_reviews(slug: str, product_id: int, limit: int = 20, before_id: int | None = None, db: Session = Depends(get_db)):
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    # Joining Product hides reviews of unpublished products; a foreign product_id simply yields no rows.
+    reviews, next_id = keyset_page(db, select(Review).join(Product, Review.product_id == Product.id).where(
+        Review.store_id == store.id, Review.product_id == product_id, Review.status == "approved",
+        Product.store_id == store.id, Product.published.is_(True)), Review.id, limit, before_id)
+    return {"items": [{"display_name": r.display_name, "rating": r.rating, "text": r.body, "created_at": r.created_at.isoformat()} for r in reviews],
+            "next_before_id": next_id}
 
 
 @app.get("/stores/{slug}/analytics")
