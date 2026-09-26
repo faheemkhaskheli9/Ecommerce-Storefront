@@ -385,6 +385,8 @@ $('#tracking-form').addEventListener('submit', async event => {
     const reviewable = result.items.filter((item, index, all) => item.product_id && all.findIndex(other => other.product_id === item.product_id) === index);
     if (result.status === 'completed') resultNode.insertAdjacentHTML('beforeend', reviewable.map(item => `<form class="review-form" data-product="${item.product_id}"><b>${safe(item.name)}</b><label>Name shown with your review<input name="display_name" maxlength="40" /></label><small>Shown publicly with your review.</small><label>Rating for ${safe(item.name)}<select name="rating">${[5,4,3,2,1].map(n => `<option value="${n}">${stars(n)} ${n}</option>`).join('')}</select></label><label>Headline (optional)<input name="title" maxlength="80" /></label><label>Your review of ${safe(item.name)}<textarea name="text" required maxlength="1000" rows="3"></textarea></label><button class="button dark" type="submit">Write a review</button><small role="status"></small></form>`).join(''));
     if (['unconfirmed', 'pending'].includes(result.status)) resultNode.insertAdjacentHTML('beforeend', '<form class="review-form cancel-form"><label>Reason (optional)<input name="reason" maxlength="500" /></label><button class="button secondary" type="submit">Cancel this order</button><small role="status"></small></form>');
+    if (result.return) resultNode.insertAdjacentHTML('beforeend', `<p>Return request: ${safe(result.return.reason_label)} · ${safe(result.return.status)}${result.return.refund_status === 'none' ? '' : ` · refund ${safe(result.return.refund_status)}`}${result.return.resolution ? `<br><small>${safe(result.return.resolution)}</small>` : ''}</p>`);
+    if (result.returns_open) resultNode.insertAdjacentHTML('beforeend', `<form class="review-form return-form"><b>Return this order</b>${store?.return_policy ? `<small>${safe(store.return_policy)}</small>` : ''}<label>Reason<select name="reason">${Object.entries(returnReasons).map(([value, label]) => `<option value="${value}">${label}</option>`).join('')}</select></label><label>Anything else we should know? (optional)<textarea name="notes" maxlength="1000" rows="2"></textarea></label><button class="button secondary" type="submit">Request a return</button><small role="status"></small></form>`);
     // Prefill via the DOM, not the HTML string: safe() does not escape quotes, so an attribute would allow breakout.
     resultNode.querySelectorAll('.review-form [name=display_name]').forEach(input => { input.value = result.review_name || ''; });
   } catch (error) {
@@ -403,6 +405,7 @@ $('#history-request').addEventListener('click', async event => {
   } catch (error) { notify(error.message); }
   finally { button.disabled = false; }
 });
+const returnReasons = {damaged:'Arrived damaged', wrong_item:'Wrong item sent', not_as_described:'Not as described', no_longer_needed:'No longer needed', other:'Other'};
 function statusLabel(status) {
   return ({ unconfirmed: 'awaiting confirmation', pending: 'received' })[status] || status;
 }
@@ -421,6 +424,15 @@ function orderListHtml(orders) {
 $('#tracking-result').addEventListener('submit', async event => {
   const form = event.target.closest('.review-form'); if (!form || !trackingCreds) return;
   event.preventDefault();
+  if (form.classList.contains('return-form')) {
+    const data = new FormData(form), button = form.querySelector('button'); button.disabled = true;
+    try {
+      const {order_number, email, phone} = trackingCreds;
+      await request(`/stores/${encodeURIComponent(slug)}/orders/${encodeURIComponent(order_number)}/return`, {method:'POST', body:JSON.stringify({email, phone, reason:String(data.get('reason')), notes:String(data.get('notes')).trim()})});
+      form.replaceWith(Object.assign(document.createElement('p'), {textContent:'Return requested. The shop will email you its decision.'}));
+    } catch (error) { form.querySelector('small[role="status"]').textContent = error.message; button.disabled = false; }
+    return;
+  }
   if (form.classList.contains('cancel-form')) {
     if (!confirm('Cancel this order?')) return;
     const button = form.querySelector('button'); button.disabled = true;

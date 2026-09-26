@@ -45,6 +45,8 @@ class Store(Base):
     retention_days: Mapped[int] = mapped_column(Integer, default=0)
     analytics_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     unconfirmed_cancel_hours: Mapped[int] = mapped_column(Integer, default=0)
+    return_window_days: Mapped[int] = mapped_column(Integer, default=0)  # 0 = the shop takes no returns
+    return_policy: Mapped[str] = mapped_column(String(1000), default="")
     advance_payment_instructions: Mapped[str] = mapped_column(String(1000), default="")
     advance_mode: Mapped[str] = mapped_column(String(10), default="off")
     advance_value: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))
@@ -311,7 +313,7 @@ class InventoryAdjustment(Base):
     variant_id: Mapped[int | None] = mapped_column(ForeignKey("product_variants.id", ondelete="CASCADE"), nullable=True)
     actor_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id", ondelete="SET NULL"), nullable=True)
-    reason: Mapped[str] = mapped_column(String(16))  # create | edit | order | cancel | import
+    reason: Mapped[str] = mapped_column(String(16))  # create | edit | order | cancel | return | import
     change: Mapped[int] = mapped_column(Integer)
     quantity: Mapped[int] = mapped_column(Integer)  # stock after the change
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
@@ -419,6 +421,26 @@ class CustomerAddress(Base):
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     customer: Mapped[Customer] = relationship(back_populates="addresses")
+
+
+class ReturnRequest(Base):
+    """A buyer's request to return a completed order. One per order; the refund state is tracked apart from
+    the order's own status and payment_status, because a refund can lag or fail after the return is approved."""
+    __tablename__ = "return_requests"
+    __table_args__ = (UniqueConstraint("order_id", name="uq_return_requests_order"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), index=True)
+    reason: Mapped[str] = mapped_column(String(32))
+    notes: Mapped[str] = mapped_column(String(1000), default="")
+    status: Mapped[str] = mapped_column(String(12), default="requested", index=True)  # requested | approved | rejected
+    resolution: Mapped[str] = mapped_column(String(500), default="")
+    refund_status: Mapped[str] = mapped_column(String(12), default="none")  # none | pending | refunded
+    restocked: Mapped[bool] = mapped_column(Boolean, default=False)
+    resolved_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
+    order: Mapped[Order] = relationship()
 
 
 class CustomerFavorite(Base):
