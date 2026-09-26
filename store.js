@@ -92,6 +92,21 @@ async function request(path, options = {}) {
   if (!response.ok) { const d = body.detail; throw new Error(Array.isArray(d) ? (d[0]?.msg || 'Check the form and try again.') : (d || 'Could not complete your request.')); }
   return body;
 }
+// ponytail: guest favorites live in this browser only; sync to an account once customer accounts (#37) exist.
+const savedKey = () => `marketday:saved:${slug}`;
+let favorites = new Set();
+let savedItems = null; // null = showing the catalog, array = showing the saved list
+function readSaved() { try { return new Set(JSON.parse(localStorage.getItem(savedKey()) || '[]').filter(Number.isInteger).slice(0, 200)); } catch { return new Set(); } }
+function writeSaved() { try { localStorage.setItem(savedKey(), JSON.stringify([...favorites])); } catch {} $('#saved-count').textContent = favorites.size; }
+async function showSaved() {
+  const ids = [...favorites];
+  const items = ids.length ? (await request(`/stores/${encodeURIComponent(slug)}/catalog?${new URLSearchParams([...ids.map(id => ['ids', id]), ['limit', '200']])}`)).items : [];
+  items.forEach(p => known.set(p.id, p));
+  // Deleted or unpublished products drop out of the public catalog, so forget them.
+  favorites = new Set(items.map(p => p.id)); writeSaved();
+  savedItems = items; $('#shop-more').hidden = true; renderProducts();
+  $('#collection').scrollIntoView();
+}
 function saveCart() { localStorage.setItem(cartKey(), JSON.stringify(cart)); updateBag(); if (localStorage.getItem(cartTokenKey()) || $('#checkout-form').elements.cart_reminder_consent.checked) syncRecoveryCart(); }
 function updateBag() { $('#bag-count').textContent = cart.reduce((sum, item) => sum + item.quantity, 0); }
 function catalogParams() {
@@ -113,7 +128,7 @@ function syncUrl() {
 async function loadCatalog(more = false) {
   if (more && !catalogNext) return;
   const params = catalogParams();
-  if (!more) { catalogNext = null; $('#shop-more').hidden = true; syncUrl(); }
+  if (!more) { catalogNext = null; savedItems = null; $('#shop-more').hidden = true; syncUrl(); }
   const gen = more ? catalogGen : ++catalogGen;
   params.set('limit', '24');
   if (more && catalogNext) Object.entries(catalogNext).forEach(([key, value]) => params.set(key, value));
@@ -133,15 +148,16 @@ async function loadFocused() {
   if (item) known.set(item.id, item);
 }
 function renderProducts() {
-  const focused = focusedProduct && !String(catalogParams()) ? focusedProduct : null;
-  const visible = focused ? [focused] : products;
+  const focused = !savedItems && focusedProduct && !String(catalogParams()) ? focusedProduct : null;
+  const visible = savedItems || (focused ? [focused] : products);
   if (focused) $('#shop-more').hidden = true;
-  $('#shop-products').innerHTML = (focused ? `<a class="view-all" href="${new URLSearchParams(location.search).has('slug') ? `store.html?slug=${encodeURIComponent(slug)}` : 'store.html'}">View all products</a>` : '') + (visible.length ? visible.map(p => {
+  if (savedItems && !savedItems.length) { $('#shop-products').innerHTML = '<button type="button" class="view-all" data-show-all>← All products</button><div class="shop-error"><b>No saved products yet.</b>Tap ♡ Save on anything you like.</div>'; return; }
+  $('#shop-products').innerHTML = (savedItems ? '<button type="button" class="view-all" data-show-all>← All products</button>' : '') + (focused ? `<a class="view-all" href="${new URLSearchParams(location.search).has('slug') ? `store.html?slug=${encodeURIComponent(slug)}` : 'store.html'}">View all products</a>` : '') + (visible.length ? visible.map(p => {
     const variants = p.variants || [];
     const firstStock = variants.length ? variants[0].inventory : p.inventory;
     const choices = variants.length ? `<label class="variant-choice">Option<select data-variant-for="${p.id}">${variants.map(v => `<option value="${v.id}" data-stock="${v.inventory}">${safe(v.name)} · ${money(v.price ?? p.price)} · ${v.inventory} left</option>`).join('')}</select></label>` : '';
     const soldOut = variants.length ? variants.every(v => v.inventory < 1) : p.inventory < 1;
-    return `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${firstStock < 5 && firstStock > 0 ? ` · only ${firstStock} left` : ''}</div><div class="product-price">${money(variants[0]?.price ?? p.price)}</div>${p.rating?.count ? `<details class="product-reviews" data-reviews-for="${p.id}"><summary><span aria-label="${p.rating.average} out of 5">${stars(p.rating.average)}</span> ${p.rating.count} review${p.rating.count === 1 ? '' : 's'}</summary><div></div></details>` : ''}${choices}<button class="buy-button" data-add="${p.id}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Sold out' : 'Add to bag'}</button><button type="button" class="share-button" data-share="${p.id}">Share</button></div></article>`;
+    return `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${firstStock < 5 && firstStock > 0 ? ` · only ${firstStock} left` : ''}</div><div class="product-price">${money(variants[0]?.price ?? p.price)}</div>${p.rating?.count ? `<details class="product-reviews" data-reviews-for="${p.id}"><summary><span aria-label="${p.rating.average} out of 5">${stars(p.rating.average)}</span> ${p.rating.count} review${p.rating.count === 1 ? '' : 's'}</summary><div></div></details>` : ''}${choices}<button class="buy-button" data-add="${p.id}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Sold out' : 'Add to bag'}</button><button type="button" class="share-button" data-save="${p.id}" aria-pressed="${favorites.has(p.id)}">${favorites.has(p.id) ? '♥ Saved' : '♡ Save'}</button><button type="button" class="share-button" data-share="${p.id}">Share</button></div></article>`;
   }).join('') : '<div class="shop-error"><b>No products found.</b>Try another search or check back soon.</div>');
 }
 function renderCart() {
@@ -167,6 +183,7 @@ async function loadStore() {
   $('#customer-chat-open').hidden = !customerConversation;
   if (!slug || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) throw new Error('This store link is not valid.');
   store = await request(`/stores/${encodeURIComponent(slug)}`);
+  favorites = readSaved(); $('#saved-count').textContent = favorites.size;
   document.body.dataset.palette = store.palette || 'sage';
   document.body.dataset.template = store.template || 'botanical';
   $('#shop-name').textContent = store.name; $('#shop-owner').textContent = store.name;
@@ -233,6 +250,15 @@ $('#customer-chat-form').addEventListener('submit', async event => {
 });
 $('#customer-chat-dialog').addEventListener('close', () => {});
 $('#shop-products').addEventListener('click', async event => {
+  if (event.target.closest('[data-show-all]')) { savedItems = null; $('#shop-more').hidden = !catalogNext; renderProducts(); return; }
+  const save = event.target.closest('[data-save]');
+  if (save) {
+    const id = Number(save.dataset.save);
+    if (favorites.has(id)) { favorites.delete(id); if (savedItems) savedItems = savedItems.filter(p => p.id !== id); }
+    else if (favorites.size >= 200) return notify('You can save up to 200 products.');
+    else favorites.add(id);
+    writeSaved(); renderProducts(); return;
+  }
   const share = event.target.closest('[data-share]');
   if (share) {
     const item = known.get(Number(share.dataset.share)); if (!item) return;
@@ -255,7 +281,8 @@ $('#shop-products').addEventListener('click', async event => {
   if (row) row.quantity = quantity; else cart.push({ product_id: id, variant_id: variantId, quantity });
   saveCart(); recordEvent('cart_add', id); notify('Added to your bag.');
 });
-const reloadCatalog = () => loadCatalog().catch(error => notify(error.message));
+$('#saved-open').addEventListener('click', () => showSaved().catch(error => notify(error.message)));
+const reloadCatalog =() => loadCatalog().catch(error => notify(error.message));
 $('#shop-search').addEventListener('input', () => { $('#shop-more').hidden = true; clearTimeout(searchTimer); searchTimer = setTimeout(reloadCatalog, 250); });
 ['#shop-category', '#shop-sort', '#shop-in-stock'].forEach(selector => $(selector).addEventListener('change', reloadCatalog));
 $('#shop-more').addEventListener('click', async event => {
