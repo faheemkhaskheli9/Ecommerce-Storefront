@@ -3972,3 +3972,120 @@ def test_buyer_can_cancel_only_their_unconfirmed_unpaid_order_and_stock_returns(
         assert note.body == "Reason: Ordered by mistake"
         assert db.scalar(select(func.count(AuditLog.id)).where(AuditLog.action == "order.cancelled_by_buyer")) == 1
         assert db.scalar(select(func.count(InventoryAdjustment.id)).where(InventoryAdjustment.reason == "cancel")) == 1
+
+
+def request_return(client, slug, number, buyer, **extra):
+    return client.post(f"/stores/{slug}/orders/{number}/return",
+                       json={"email": buyer["buyer_email"], "phone": buyer["buyer_phone"], "reason": "damaged", **extra})
+
+
+def track(client, slug, number, buyer):
+    result = client.get(f"/stores/{slug}/orders/track",
+                        params={"order_number": number, "email": buyer["buyer_email"], "phone": buyer["buyer_phone"]})
+    assert result.status_code == 200, result.text
+    return result.json()
+
+
+def test_buyer_returns_need_a_published_window_a_completed_order_and_no_duplicate(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug, inventory=5)
+    open_number, buyer = completed_order(client, owner, slug, item, statuses=("confirmed",))
+    assert client.get(f"/stores/{slug}").json()["return_window_days"] == 0  # off until the shop publishes a policy
+    assert request_return(client, slug, open_number, buyer).status_code == 409
+    set_commerce(client, owner, slug, return_window_days=14, return_policy="Unworn items within 14 days.")
+    public = client.get(f"/stores/{slug}").json()
+    assert (public["return_window_days"], public["return_policy"]) == (14, "Unworn items within 14 days.")
+    assert request_return(client, slug, open_number, buyer).status_code == 409  # returns open at completion, not before
+    number, buyer = completed_order(client, owner, slug, item)
+    assert track(client, slug, number, buyer)["returns_open"] is True
+    # Another buyer's details and another tenant both get the same 404 as an unknown order.
+    assert request_return(client, slug, number, {"buyer_email": "someone@example.com", "buyer_phone": buyer["buyer_phone"]}).status_code == 404
+    other = merchant(client, "other@example.com")
+    store(client, other, "Other", "other-shop")
+    set_commerce(client, other, "other-shop", return_window_days=14)
+    assert request_return(client, "other-shop", number, buyer).status_code == 404
+    created = request_return(client, slug, number, buyer, notes="Seam split on the first wash‮")
+    assert created.status_code == 201, created.text
+    assert created.json()["status"] == "requested" and created.json()["refund_status"] == "none"
+    assert created.json()["notes"] == "Seam split on the first wash"  # bidi override stripped
+    assert request_return(client, slug, number, buyer).status_code == 409  # one request per order
+    tracked = track(client, slug, number, buyer)
+    assert tracked["returns_open"] is False and tracked["return"]["reason_label"] == "Arrived damaged"
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count(AuditLog.id)).where(AuditLog.action == "return.requested")) == 1
+        assert db.scalar(select(Notification.title).where(Notification.kind == "order_return")).endswith(f"#{number}")
+        assert db.scalar(select(EmailOutbox.recipient).where(EmailOutbox.event_key.like("return:%:requested"))) == buyer["buyer_email"]
+        # The request alone restocks and refunds nothing; only the shop's approval can.
+        assert db.get(Product, item["id"]).inventory == 3
+        assert db.scalar(select(func.count(InventoryAdjustment.id)).where(InventoryAdjustment.reason == "return")) == 0
+
+
+def test_a_return_request_after_the_window_closes_is_refused(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug)
+    set_commerce(client, owner, slug, return_window_days=7)
+    number, buyer = completed_order(client, owner, slug, item)
+    with client.test_session_factory() as db:
+        db.scalar(select(Order).where(Order.order_number == number)).created_at = api_main.utcnow() - timedelta(days=8)
+        db.commit()
+    refused = request_return(client, slug, number, buyer)
+    assert refused.status_code == 409 and "window" in refused.json()["detail"]
+    assert track(client, slug, number, buyer)["returns_open"] is False
+
+
+def test_merchant_approves_a_return_restocks_once_and_moves_the_refund_on_its_own_track(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug, inventory=2)
+    set_commerce(client, owner, slug, return_window_days=30)
+    number, buyer = completed_order(client, owner, slug, item)
+    return_id = request_return(client, slug, number, buyer).json()["id"]
+    assert [row["order_number"] for row in client.get(f"/stores/{slug}/returns", headers=owner).json()["items"]] == [number]
+    assert client.get(f"/stores/{slug}/returns?status=nonsense", headers=owner).status_code == 422
+    other = merchant(client, "other@example.com")
+    store(client, other, "Other", "other-shop")
+    assert client.get("/stores/other-shop/returns?status=all", headers=other).json()["items"] == []
+    assert client.patch(f"/stores/other-shop/returns/{return_id}", headers=other, json={"status": "approved"}).status_code == 404
+    path = f"/stores/{slug}/returns/{return_id}"
+    # Neither the stock nor the money may move before the decision.
+    assert client.patch(path, headers=owner, json={"refund_status": "pending"}).status_code == 409
+    assert client.patch(path, headers=owner, json={"restock": True}).status_code == 409
+    assert stock(client, slug) == 1
+    approved = client.patch(path, headers=owner, json={"status": "approved", "resolution": "Refund on its way.", "restock": True, "refund_status": "pending"})
+    assert approved.status_code == 200, approved.text
+    assert (approved.json()["status"], approved.json()["refund_status"], approved.json()["restocked"]) == ("approved", "pending", True)
+    assert stock(client, slug) == 2
+    # A repeated approval (double submit) neither restocks again nor re-emails.
+    repeat = client.patch(path, headers=owner, json={"status": "approved", "restock": True, "refund_status": "pending"})
+    assert repeat.status_code == 200 and repeat.json()["restocked"] is True
+    assert stock(client, slug) == 2
+    assert client.patch(path, headers=owner, json={"status": "rejected"}).status_code == 409  # already resolved
+    assert client.patch(path, headers=owner, json={"refund_status": "refunded"}).json()["refund_status"] == "refunded"
+    assert client.patch(path, headers=owner, json={"refund_status": "pending"}).status_code == 409  # a settled refund cannot reopen
+    assert client.patch(path, headers=owner, json={"refund_status": "refunded"}).status_code == 200  # idempotent
+    # The order is untouched: fulfillment and payment state are not the refund state.
+    listed = listed_order(client, owner, slug, number)
+    assert (listed["status"], listed["payment_status"]) == ("completed", "paid")
+    assert track(client, slug, number, buyer)["return"]["resolution"] == "Refund on its way."
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count(InventoryAdjustment.id)).where(InventoryAdjustment.reason == "return")) == 1
+        assert list(db.scalars(select(AuditLog.action).where(AuditLog.action.like("return.%")).order_by(AuditLog.id))) == [
+            "return.requested", "return.approved", "return.restocked", "return.refund_pending", "return.refund_refunded"]
+        assert db.scalar(select(func.count(EmailOutbox.id)).where(EmailOutbox.event_key.like(f"return:{return_id}:%"))) == 3
+
+
+def test_a_rejected_return_neither_restocks_nor_refunds(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug, inventory=2)
+    set_commerce(client, owner, slug, return_window_days=30)
+    number, buyer = completed_order(client, owner, slug, item)
+    path = f"/stores/{slug}/returns/{request_return(client, slug, number, buyer).json()['id']}"
+    rejected = client.patch(path, headers=owner, json={"status": "rejected", "resolution": "Worn beyond our policy."})
+    assert (rejected.json()["status"], rejected.json()["refund_status"]) == ("rejected", "none")
+    assert client.patch(path, headers=owner, json={"refund_status": "pending"}).status_code == 409
+    assert client.patch(path, headers=owner, json={"restock": True}).status_code == 409
+    assert stock(client, slug) == 1
+    assert track(client, slug, number, buyer)["return"]["resolution"] == "Worn beyond our policy."

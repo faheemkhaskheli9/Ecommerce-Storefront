@@ -77,7 +77,7 @@ function render() {
   $('#product-currency').textContent = tenant.currency || 'USD';
   $('#feed-url').textContent = `${API}/stores/${encodeURIComponent(tenant.slug)}/feeds/meta.csv`;
   const settings = $('#settings-form');
-  if (settings) for (const [key, value] of Object.entries({name:tenant.name, slug:tenant.slug, description:tenant.description, currency:tenant.currency || 'USD', shipping_fee:tenant.shipping_fee || 0, tax_rate:tenant.tax_rate || 0, discount_code:tenant.discount_code || '', discount_percent:tenant.discount_percent || 0, seo_title:tenant.seo_title || '', seo_description:tenant.seo_description || '', low_stock_threshold:tenant.low_stock_threshold || 0, retention_days:tenant.retention_days || 0, analytics_enabled:tenant.analytics_enabled === false ? 'off' : 'on', unconfirmed_cancel_hours:tenant.unconfirmed_cancel_hours || 0, advance_mode:tenant.advance_mode || 'off', advance_value:tenant.advance_value || 0, advance_min_order_total:tenant.advance_min_order_total || 0, advance_payment_instructions:tenant.advance_payment_instructions || ''})) if (settings.elements[key]) settings.elements[key].value = value;
+  if (settings) for (const [key, value] of Object.entries({name:tenant.name, slug:tenant.slug, description:tenant.description, currency:tenant.currency || 'USD', shipping_fee:tenant.shipping_fee || 0, tax_rate:tenant.tax_rate || 0, discount_code:tenant.discount_code || '', discount_percent:tenant.discount_percent || 0, seo_title:tenant.seo_title || '', seo_description:tenant.seo_description || '', low_stock_threshold:tenant.low_stock_threshold || 0, retention_days:tenant.retention_days || 0, analytics_enabled:tenant.analytics_enabled === false ? 'off' : 'on', unconfirmed_cancel_hours:tenant.unconfirmed_cancel_hours || 0, return_window_days:tenant.return_window_days || 0, return_policy:tenant.return_policy || '', advance_mode:tenant.advance_mode || 'off', advance_value:tenant.advance_value || 0, advance_min_order_total:tenant.advance_min_order_total || 0, advance_payment_instructions:tenant.advance_payment_instructions || ''})) if (settings.elements[key]) settings.elements[key].value = value;
   loadNotifications().catch(() => {});
   loadAnalytics().catch(() => {});
   $('#design-store-name').textContent = tenant.name;
@@ -154,7 +154,7 @@ async function afterAuth(session) {
 }
 async function logout(message = true) {
   const oldToken = token; token = ''; sessionStorage.removeItem(TOKEN_KEY); sessionStorage.removeItem('marketday:active-store'); tenant = null; products = []; productsNext = null; productsTotal = 0; orders = []; ordersNext = null; productsGen++; ordersGen++;
-  $('#products-more').hidden = true; $('#orders-more').hidden = true; $('#orders-list').innerHTML = ''; $('#reviews-panel').hidden = true; $('#catalog-products').innerHTML = ''; $('#overview-products').innerHTML = '';
+  $('#products-more').hidden = true; $('#orders-more').hidden = true; $('#orders-list').innerHTML = ''; $('#reviews-panel').hidden = true; $('#returns-panel').hidden = true; $('#catalog-products').innerHTML = ''; $('#overview-products').innerHTML = '';
   if (oldToken) fetch(`${API}/auth/logout`, { method: 'POST', headers: { Authorization: `Bearer ${oldToken}` } }).catch(() => {});
   if (message) notify('You have signed out.');
   if ($('#auth-dialog') && !$('#auth-dialog').open) $('#auth-dialog').showModal();
@@ -353,6 +353,26 @@ async function loadReviews() {
     $('#reviews-panel').hidden = false;
   } catch { $('#reviews-panel').hidden = true; }
 }
+const returnReasons = {damaged:'Arrived damaged', wrong_item:'Wrong item sent', not_as_described:'Not as described', no_longer_needed:'No longer needed', other:'Other'};
+async function loadReturns() {
+  const slug = tenant?.slug; if (!slug) return;
+  try {
+    const page = await api(`/stores/${encodeURIComponent(slug)}/returns?status=all`);
+    if (tenant?.slug !== slug) return;
+    $('#returns-list').innerHTML = page.items.length ? page.items.map(r => `<article class="order-row"><div><b>Order #${safe(r.order_number)} · ${safe(returnReasons[r.reason] || r.reason)}</b><small>${safe(r.buyer_name)} · ${money(r.total)} · ${new Date(r.created_at).toLocaleString()} · ${safe(r.status)}${r.refund_status === 'none' ? '' : ` · refund ${safe(r.refund_status)}`}${r.restocked ? ' · stock returned' : ''}</small>${r.notes ? `<small>${safe(r.notes)}</small>` : ''}<form class="return-form" data-return-id="${r.id}"><label>Note for the buyer<textarea name="resolution" maxlength="500" rows="2">${safe(r.resolution)}</textarea></label>${r.status === 'requested' ? '<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="restock" style="width:auto" /> Put the items back in stock</label>' : ''}<small role="status"></small></form></div><div>${r.status === 'requested' ? '<button class="button secondary" data-return-action="approved">Approve</button> <button class="button secondary" data-return-action="rejected">Reject</button>' : ''}${r.status === 'approved' && r.refund_status === 'none' ? '<button class="button secondary" data-return-action="refund-pending">Refund owed</button>' : ''}${r.status === 'approved' && r.refund_status === 'pending' ? '<button class="button secondary" data-return-action="refunded">Mark refunded</button>' : ''}</div></article>`).join('') : '<p class="field-hint">No return requests yet.</p>';
+    $('#returns-panel').hidden = false;
+  } catch { $('#returns-panel').hidden = true; }
+}
+$('#returns-list').addEventListener('click', async event => {
+  const button = event.target.closest('[data-return-action]'); if (!button || !tenant) return;
+  const form = button.closest('.order-row').querySelector('.return-form'), data = new FormData(form), action = button.dataset.returnAction;
+  const body = {resolution:String(data.get('resolution')).trim(), restock:data.get('restock') === 'on'};
+  if (action.startsWith('refund')) body.refund_status = action === 'refunded' ? 'refunded' : 'pending';
+  else body.status = action;
+  button.disabled = true;
+  try { await api(`/stores/${encodeURIComponent(tenant.slug)}/returns/${form.dataset.returnId}`, {method:'PATCH', body:JSON.stringify(body)}); notify('Return updated. The buyer has been emailed.'); await loadReturns(); }
+  catch (error) { button.disabled = false; form.querySelector('small[role="status"]').textContent = error.message; }
+});
 // Owner-only (manage_team): a 404 for staff simply hides the panel.
 async function loadTeam() {
   const slug = tenant?.slug; if (!slug) return;
@@ -365,7 +385,7 @@ async function loadTeam() {
 }
 async function loadOrders(more = false) {
   if (!tenant || (more && !ordersNext)) return;
-  if (!more) { ordersGen++; loadReviews(); }
+  if (!more) { ordersGen++; loadReviews(); loadReturns(); }
   const slug = tenant.slug, gen = ordersGen;
   const page = await api(`/stores/${encodeURIComponent(slug)}/orders${more ? `?before_id=${ordersNext}` : ''}`);
   if (tenant?.slug !== slug || gen !== ordersGen) return; // store switched or list reloaded mid-request
@@ -478,7 +498,7 @@ $('#store-form [name="slug"]').addEventListener('input', event => { event.target
 $('#settings-form').addEventListener('submit', async event => {
   event.preventDefault(); const form = new FormData(event.currentTarget); const error = $('#settings-error'); error.textContent = '';
   try {
-    tenant = await api(`/stores/${encodeURIComponent(tenant.slug)}/settings`, {method:'PATCH', body:JSON.stringify({name:form.get('name'), slug:form.get('slug'), description:form.get('description'), currency:form.get('currency'), shipping_fee:Number(form.get('shipping_fee')), tax_rate:Number(form.get('tax_rate')), discount_code:form.get('discount_code').trim() || null, discount_percent:Number(form.get('discount_percent')), seo_title:form.get('seo_title'), seo_description:form.get('seo_description'), low_stock_threshold:Number(form.get('low_stock_threshold') || 0), retention_days:Number(form.get('retention_days') || 0), analytics_enabled:form.get('analytics_enabled') !== 'off', unconfirmed_cancel_hours:Number(form.get('unconfirmed_cancel_hours') || 0), advance_mode:form.get('advance_mode'), advance_value:Number(form.get('advance_value') || 0), advance_min_order_total:Number(form.get('advance_min_order_total') || 0), advance_payment_instructions:form.get('advance_payment_instructions')})});
+    tenant = await api(`/stores/${encodeURIComponent(tenant.slug)}/settings`, {method:'PATCH', body:JSON.stringify({name:form.get('name'), slug:form.get('slug'), description:form.get('description'), currency:form.get('currency'), shipping_fee:Number(form.get('shipping_fee')), tax_rate:Number(form.get('tax_rate')), discount_code:form.get('discount_code').trim() || null, discount_percent:Number(form.get('discount_percent')), seo_title:form.get('seo_title'), seo_description:form.get('seo_description'), low_stock_threshold:Number(form.get('low_stock_threshold') || 0), retention_days:Number(form.get('retention_days') || 0), analytics_enabled:form.get('analytics_enabled') !== 'off', unconfirmed_cancel_hours:Number(form.get('unconfirmed_cancel_hours') || 0), return_window_days:Number(form.get('return_window_days') || 0), return_policy:form.get('return_policy'), advance_mode:form.get('advance_mode'), advance_value:Number(form.get('advance_value') || 0), advance_min_order_total:Number(form.get('advance_min_order_total') || 0), advance_payment_instructions:form.get('advance_payment_instructions')})});
     stores = stores.map(s => s.id === tenant.id ? tenant : s); sessionStorage.setItem('marketday:active-store', tenant.slug); render(); notify('Store settings saved.');
   } catch (err) { error.textContent = err.message; }
 });

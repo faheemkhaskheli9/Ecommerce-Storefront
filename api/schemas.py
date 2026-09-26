@@ -52,6 +52,8 @@ class CommerceSettingsUpdate(BaseModel):
     retention_days: int | None = Field(default=None, ge=0, le=3650)
     analytics_enabled: bool | None = Field(default=None)
     unconfirmed_cancel_hours: int | None = Field(default=None, ge=0, le=720)
+    return_window_days: int | None = Field(default=None, ge=0, le=365)
+    return_policy: str | None = Field(default=None, max_length=1000)
     advance_payment_instructions: str | None = Field(default=None, max_length=1000)
     advance_mode: str | None = Field(default=None, pattern=r"^(off|fixed|percent)$")
     advance_value: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
@@ -191,6 +193,32 @@ class OrderCancelRequest(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     phone: str = Field(min_length=3, max_length=40)
     reason: str = Field(default="", max_length=500)
+
+
+class ReturnRequestCreate(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    phone: str = Field(min_length=3, max_length=40)
+    reason: str = Field(pattern=r"^(damaged|wrong_item|not_as_described|no_longer_needed|other)$")
+    notes: str = Field(default="", max_length=1000)
+
+    @field_validator("notes")
+    @classmethod
+    def clean_notes(cls, value: str) -> str:
+        return strip_controls(value, keep="\n").strip()
+
+
+class ReturnResolution(BaseModel):
+    """A merchant's decision on a return. `refund_status` moves the money side on its own, so a refund can be
+    marked pending on approval and settled later without touching the order or the fulfillment status."""
+    status: str | None = Field(default=None, pattern=r"^(approved|rejected)$")
+    resolution: str = Field(default="", max_length=500)
+    restock: bool = False
+    refund_status: str | None = Field(default=None, pattern=r"^(pending|refunded)$")
+
+    @field_validator("resolution")
+    @classmethod
+    def clean_resolution(cls, value: str) -> str:
+        return strip_controls(value, keep="\n").strip()
 
 
 class ReviewCreate(BaseModel):
