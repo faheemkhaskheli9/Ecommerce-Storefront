@@ -44,6 +44,7 @@ cd .. && node --check app.js && node --check store.js && python scripts/build_fr
 - Transactional order confirmation, merchant new-order, and customer status emails queued in a database outbox. A worker retries temporary SMTP errors with backoff; configure SMTP credentials to deliver them.
 - Store template/color themes plus editable search title/description and canonical metadata on public storefronts.
 - Merchant overview shows tenant-scoped completed sales and order totals; date-filtered analytics include daily sales and top products. Merchants can import a validated CSV catalog and export products and orders.
+- Buyers of completed orders can review the products in that order (proved by order number, email and phone, sharing the order-lookup rate limit). Reviews stay pending until someone with message permissions approves them; approved reviews show a rating summary and text on the storefront under a display name the buyer can edit.
 - Customers can open order-verified private conversations; merchants can reply from the inbox. WebRTC call signaling is exchanged through short-lived, tenant-scoped API records.
 - Merchants can claim custom domains using a DNS TXT challenge, verify ownership, and resolve the verified domain to its storefront. A sitemap endpoint lists public store URLs.
 - Sensitive merchant changes create tenant-scoped audit entries; API responses include security headers and private resources are marked no-store.

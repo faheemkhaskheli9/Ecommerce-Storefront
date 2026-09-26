@@ -42,6 +42,8 @@ function nextOrderKey() {
   return key;
 }
 function safe(value) { const span = document.createElement('span'); span.textContent = value ?? ''; return span.innerHTML; }
+const stars = n => '★'.repeat(Math.round(n)) + '☆'.repeat(5 - Math.round(n));
+let trackingCreds = null;
 function notify(message) { const toast = $('#toast'); toast.textContent = message; toast.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => toast.classList.remove('show'), 2500); }
 async function request(path, options = {}) {
   const headers = new Headers(options.headers || {});
@@ -62,7 +64,7 @@ function renderProducts(filter = '') {
     const firstStock = variants.length ? variants[0].inventory : p.inventory;
     const choices = variants.length ? `<label class="variant-choice">Option<select data-variant-for="${p.id}">${variants.map(v => `<option value="${v.id}" data-stock="${v.inventory}">${safe(v.name)} · ${money(v.price ?? p.price)} · ${v.inventory} left</option>`).join('')}</select></label>` : '';
     const soldOut = variants.length ? variants.every(v => v.inventory < 1) : p.inventory < 1;
-    return `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${firstStock < 5 && firstStock > 0 ? ` · only ${firstStock} left` : ''}</div><div class="product-price">${money(variants[0]?.price ?? p.price)}</div>${choices}<button class="buy-button" data-add="${p.id}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Sold out' : 'Add to bag'}</button></div></article>`;
+    return `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${firstStock < 5 && firstStock > 0 ? ` · only ${firstStock} left` : ''}</div><div class="product-price">${money(variants[0]?.price ?? p.price)}</div>${p.rating?.count ? `<details class="product-reviews" data-reviews-for="${p.id}"><summary><span aria-label="${p.rating.average} out of 5">${stars(p.rating.average)}</span> ${p.rating.count} review${p.rating.count === 1 ? '' : 's'}</summary><div></div></details>` : ''}${choices}<button class="buy-button" data-add="${p.id}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Sold out' : 'Add to bag'}</button></div></article>`;
   }).join('') : '<div class="shop-error"><b>No products found.</b>Try another search or check back soon.</div>';
 }
 function renderCart() {
@@ -144,6 +146,17 @@ $('#shop-products').addEventListener('click', event => {
   saveCart(); recordEvent('cart_add', id); notify('Added to your bag.');
 });
 $('#shop-search').addEventListener('input', event => renderProducts(event.target.value));
+// 'toggle' does not bubble, so listen in the capture phase; each card loads its approved reviews once.
+document.addEventListener('toggle', async event => {
+  const details = event.target;
+  if (!details.matches?.('details[data-reviews-for]') || !details.open || details.dataset.loaded) return;
+  details.dataset.loaded = '1';
+  const list = details.querySelector('div');
+  try {
+    const page = await request(`/stores/${encodeURIComponent(slug)}/products/${details.dataset.reviewsFor}/reviews`);
+    list.innerHTML = page.items.map(r => `<p>${stars(r.rating)} <b>${safe(r.display_name)}</b> ${safe(r.text)}</p>`).join('');
+  } catch (error) { delete details.dataset.loaded; list.textContent = error.message; }
+}, true);
 $('#bag-open').addEventListener('click', () => { renderCart(); $('#checkout-error').textContent = ''; $('#checkout-dialog').showModal(); if (cart.length) recordEvent('checkout_start'); });
 $('#checkout-close').addEventListener('click', () => $('#checkout-dialog').close());
 $('#cart-lines').addEventListener('click', event => { const button = event.target.closest('[data-remove]'); if (!button) return; cart = cart.filter(line => !(line.product_id === Number(button.dataset.remove) && String(line.variant_id || '') === button.dataset.variant)); saveCart(); renderCart(); });
@@ -178,11 +191,26 @@ $('#tracking-form').addEventListener('submit', async event => {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders/track?${query}`);
     const resultNode = $('#tracking-result');
     resultNode.textContent = `Order ${result.order_number} · ${result.status} · ${money(result.total)} · ${new Date(result.created_at).toLocaleDateString()}`;
+    trackingCreds = Object.fromEntries(query);
+    // One form per product even when the order holds several variants of it.
+    const reviewable = result.items.filter((item, index, all) => item.product_id && all.findIndex(other => other.product_id === item.product_id) === index);
+    if (result.status === 'completed') resultNode.insertAdjacentHTML('beforeend', reviewable.map(item => `<form class="review-form" data-product="${item.product_id}"><b>${safe(item.name)}</b><label>Name shown with your review<input name="display_name" maxlength="40" /></label><small>Shown publicly with your review.</small><label>Rating for ${safe(item.name)}<select name="rating">${[5,4,3,2,1].map(n => `<option value="${n}">${stars(n)} ${n}</option>`).join('')}</select></label><label>Your review of ${safe(item.name)}<textarea name="text" required maxlength="1000" rows="3"></textarea></label><button class="button dark" type="submit">Write a review</button><small role="status"></small></form>`).join(''));
+    // Prefill via the DOM, not the HTML string: safe() does not escape quotes, so an attribute would allow breakout.
+    resultNode.querySelectorAll('.review-form [name=display_name]').forEach(input => { input.value = result.review_name || ''; });
   } catch (error) {
     $('#tracking-error').textContent = error.message;
   } finally {
     button.disabled = false;
   }
+});
+$('#tracking-result').addEventListener('submit', async event => {
+  const form = event.target.closest('.review-form'); if (!form || !trackingCreds) return;
+  event.preventDefault();
+  const data = new FormData(form); const button = form.querySelector('button'); button.disabled = true;
+  try {
+    await request(`/stores/${encodeURIComponent(slug)}/reviews`, {method:'POST', body:JSON.stringify({...trackingCreds, product_id:Number(form.dataset.product), rating:Number(data.get('rating')), text:String(data.get('text')).trim(), display_name:String(data.get('display_name')).trim() || null})});
+    form.replaceWith(Object.assign(document.createElement('p'), {textContent:'Thanks - your review will appear once the shop approves it.'}));
+  } catch (error) { form.querySelector('small[role="status"]').textContent = error.message; button.disabled = false; }
 });
 
 function customerCallSignal(payload) {

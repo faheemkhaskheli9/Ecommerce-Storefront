@@ -2,8 +2,9 @@ import media
 import json
 import main as api_main
 from datetime import datetime, timezone
-from models import AuthAttempt, EmailOutbox, Notification, Product
+from models import AuditLog, AuthAttempt, EmailOutbox, Notification, Product, Review
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from conftest import merchant, product, store, verification_token, verify_email
 
 
@@ -789,3 +790,319 @@ def test_order_cancellation_restock_does_not_fire_low_stock_alert(client):
     assert cancelled.status_code == 200, cancelled.text
     assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["inventory"] == 5
     assert len(low_stock_alerts(client)[0]) == 1
+
+
+def completed_order(client, owner, slug, item, statuses=("confirmed", "packed", "shipped", "completed"), buyer_name="Buyer Name"):
+    buyer = {"buyer_name": buyer_name, "buyer_email": "buyer@example.com", "buyer_phone": "555-0100",
+             "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    created = client.post(f"/stores/{slug}/orders", json=buyer)
+    assert created.status_code == 201, created.text
+    number = created.json()["order_number"]
+    for status in statuses:
+        assert client.patch(f"/stores/{slug}/orders/{number}?status={status}", headers=owner).status_code == 200
+    return number, buyer
+
+
+def review(client, slug, number, buyer, product_id, **overrides):
+    body = {"order_number": number, "email": buyer["buyer_email"], "phone": buyer["buyer_phone"],
+            "product_id": product_id, "rating": 4, "text": "Sturdy and well made.", **overrides}
+    return client.post(f"/stores/{slug}/reviews", json=body)
+
+
+def test_review_rejected_for_non_completed_order(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item, statuses=("confirmed", "packed", "shipped"))
+    result = review(client, shop["slug"], number, buyer, item["id"])
+    assert result.status_code == 409 and result.json()["detail"] == "Reviews open once the order is completed"
+
+
+def test_review_wrong_phone_rejected_and_counts_toward_lookup_limit(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    for _ in range(9):
+        assert review(client, shop["slug"], number, buyer, item["id"], phone="000-0000").status_code == 404
+    track = client.get(f"/stores/{shop['slug']}/orders/track", params={"order_number": number, "email": buyer["buyer_email"], "phone": "000-0000"})
+    assert track.status_code == 404  # tenth attempt, shared with order tracking
+    limited = review(client, shop["slug"], number, buyer, item["id"])
+    assert limited.status_code == 429 and limited.headers["retry-after"] == "900"
+    assert client.get(f"/stores/{shop['slug']}/orders/track", params={"order_number": number, "email": buyer["buyer_email"], "phone": buyer["buyer_phone"]}).status_code == 429
+
+
+def test_review_for_product_not_in_order_rejected(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    other = product(client, owner, shop["slug"], name="Clay mug")
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    result = review(client, shop["slug"], number, buyer, other["id"])
+    assert result.status_code == 404 and result.json()["detail"] == "That product is not part of this order"
+
+
+def test_duplicate_review_rejected(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    first = review(client, shop["slug"], number, buyer, item["id"])
+    assert first.status_code == 201 and first.json()["status"] == "pending"
+    assert review(client, shop["slug"], number, buyer, item["id"], rating=1).status_code == 409
+
+
+def test_duplicate_review_is_blocked_by_database_constraint(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    assert review(client, shop["slug"], number, buyer, item["id"]).status_code == 201
+    with client.test_session_factory() as db:
+        existing = db.scalar(select(Review))
+        db.add(Review(store_id=existing.store_id, product_id=existing.product_id, order_id=existing.order_id, rating=5, body="Again", display_name="Buyer"))
+        try:
+            db.commit()
+            raise AssertionError("duplicate review was stored")
+        except IntegrityError:
+            db.rollback()
+
+
+def test_pending_review_not_public_and_approval_publishes_it(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    tracked = client.get(f"/stores/{shop['slug']}/orders/track", params={"order_number": number, "email": buyer["buyer_email"], "phone": buyer["buyer_phone"]})
+    assert tracked.json()["items"][0]["product_id"] == item["id"]
+    created = review(client, shop["slug"], number, buyer, item["id"], text="  Lovely tote.  ")
+    assert created.status_code == 201, created.text
+    public_path = f"/stores/{shop['slug']}/products/{item['id']}/reviews"
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["rating"] == {"average": None, "count": 0}
+    assert client.get(public_path).json()["items"] == []
+    pending = client.get(f"/stores/{shop['slug']}/reviews", headers=owner).json()["items"]
+    assert pending[0]["order_number"] == number and pending[0]["product_name"] == "Linen tote" and pending[0]["text"] == "Lovely tote."
+    approved = client.patch(f"/stores/{shop['slug']}/reviews/{created.json()['id']}?status=approved", headers=owner)
+    assert approved.status_code == 200 and approved.json()["status"] == "approved"
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["rating"] == {"average": 4.0, "count": 1}
+    public = client.get(public_path).json()["items"]
+    assert public[0]["display_name"] == "Buyer" and public[0]["text"] == "Lovely tote." and public[0]["rating"] == 4
+    assert "order_number" not in public[0] and "email" not in public[0]
+    assert client.get(f"/stores/{shop['slug']}/reviews", headers=owner).json()["items"] == []
+    with client.test_session_factory() as db:
+        assert db.scalar(select(AuditLog).where(AuditLog.action == "review.approved")) is not None
+
+
+def test_rejected_review_stays_hidden_and_bad_status_422(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    review_id = review(client, shop["slug"], number, buyer, item["id"]).json()["id"]
+    path = f"/stores/{shop['slug']}/reviews"
+    assert client.patch(f"{path}/{review_id}?status=pending", headers=owner).status_code == 422
+    assert client.get(f"{path}?status=bogus", headers=owner).status_code == 422
+    assert client.patch(f"{path}/{review_id}?status=rejected", headers=owner).json()["status"] == "rejected"
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["rating"]["count"] == 0
+    assert client.get(f"/stores/{shop['slug']}/products/{item['id']}/reviews").json()["items"] == []
+    assert [r["id"] for r in client.get(f"{path}?status=rejected", headers=owner).json()["items"]] == [review_id]
+    assert len(client.get(f"{path}?status=all", headers=owner).json()["items"]) == 1
+
+
+def test_review_moderation_is_tenant_scoped(client):
+    owner = merchant(client)
+    stranger = merchant(client, "other@example.com")
+    shop = store(client, owner)
+    store(client, stranger, "Other Shop", "other-shop")
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    review_id = review(client, shop["slug"], number, buyer, item["id"]).json()["id"]
+    assert client.get(f"/stores/{shop['slug']}/reviews", headers=stranger).status_code == 404
+    assert client.patch(f"/stores/{shop['slug']}/reviews/{review_id}?status=approved", headers=stranger).status_code == 404
+    assert client.patch(f"/stores/other-shop/reviews/{review_id}?status=approved", headers=stranger).status_code == 404
+    assert client.get("/stores/other-shop/reviews", headers=stranger).json()["items"] == []
+
+
+def test_review_text_over_1000_chars_and_rating_out_of_range_rejected(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    assert review(client, shop["slug"], number, buyer, item["id"], text="x" * 1001).status_code == 422
+    assert review(client, shop["slug"], number, buyer, item["id"], text="   ").status_code == 422
+    assert review(client, shop["slug"], number, buyer, item["id"], rating=0).status_code == 422
+    assert review(client, shop["slug"], number, buyer, item["id"], rating=6).status_code == 422
+    assert review(client, shop["slug"], number, buyer, item["id"], text="x" * 1000, rating=5).status_code == 201
+
+
+def test_deleting_product_removes_its_reviews(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    assert review(client, shop["slug"], number, buyer, item["id"]).status_code == 201
+    assert client.delete(f"/stores/{shop['slug']}/products/{item['id']}", headers=owner).status_code == 204
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count(Review.id))) == 0
+    assert client.get(f"/stores/{shop['slug']}/reviews?status=all", headers=owner).json()["items"] == []
+
+
+def test_fulfillment_role_gets_404_on_review_moderation(client):
+    """fulfillment has manage_orders/manage_products/view_analytics but not manage_messages (see ROLE_PERMISSIONS)."""
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    review_id = review(client, shop["slug"], number, buyer, item["id"]).json()["id"]
+    staff = merchant(client, "fulfillment@example.com")
+    assert client.post(f"/stores/{shop['slug']}/team", headers=owner, json={"email": "fulfillment@example.com", "role": "fulfillment"}).status_code == 201
+    verify_email(client, staff)
+    assert client.get(f"/stores/{shop['slug']}/orders", headers=staff).status_code == 200  # sanity: staff is otherwise active
+    assert client.get(f"/stores/{shop['slug']}/reviews", headers=staff).status_code == 404
+    assert client.patch(f"/stores/{shop['slug']}/reviews/{review_id}?status=approved", headers=staff).status_code == 404
+
+
+def test_average_rating_across_multiple_approved_reviews_rounds_to_one_decimal(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=3)
+    for rating in (5, 5, 4):  # mean 4.6666... must round, not truncate, to one decimal
+        number, buyer = completed_order(client, owner, shop["slug"], item)
+        review_id = review(client, shop["slug"], number, buyer, item["id"], rating=rating).json()["id"]
+        assert client.patch(f"/stores/{shop['slug']}/reviews/{review_id}?status=approved", headers=owner).status_code == 200
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["rating"] == {"average": 4.7, "count": 3}
+
+
+def test_public_product_reviews_pagination_via_before_id(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=3)
+    ids = []
+    for i in range(3):
+        number, buyer = completed_order(client, owner, shop["slug"], item)
+        review_id = review(client, shop["slug"], number, buyer, item["id"], text=f"Review {i}").json()["id"]
+        assert client.patch(f"/stores/{shop['slug']}/reviews/{review_id}?status=approved", headers=owner).status_code == 200
+        ids.append(review_id)
+    path = f"/stores/{shop['slug']}/products/{item['id']}/reviews"
+    page1 = client.get(path, params={"limit": 2}).json()
+    assert [r["text"] for r in page1["items"]] == ["Review 2", "Review 1"]
+    assert page1["next_before_id"] == ids[1]
+    page2 = client.get(path, params={"limit": 2, "before_id": page1["next_before_id"]}).json()
+    assert [r["text"] for r in page2["items"]] == ["Review 0"]
+    assert page2["next_before_id"] is None
+
+
+def test_product_reviews_for_another_stores_product_id_returns_empty(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    other_owner = merchant(client, "other-owner@example.com")
+    other_shop = store(client, other_owner, "Other Shop", "other-shop-reviews")
+    other_item = product(client, other_owner, other_shop["slug"])
+    number, buyer = completed_order(client, other_owner, other_shop["slug"], other_item)
+    review_id = review(client, other_shop["slug"], number, buyer, other_item["id"]).json()["id"]
+    assert client.patch(f"/stores/{other_shop['slug']}/reviews/{review_id}?status=approved", headers=other_owner).status_code == 200
+    # Approved review exists for other_item, but requested through the wrong store slug -> must not leak across tenants.
+    cross_tenant = client.get(f"/stores/{shop['slug']}/products/{other_item['id']}/reviews")
+    assert cross_tenant.status_code == 200
+    assert cross_tenant.json()["items"] == []
+    assert client.get(f"/stores/{other_shop['slug']}/products/{other_item['id']}/reviews").json()["items"] != []
+
+
+def test_approved_review_can_be_unpublished_by_rejecting(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    review_id = review(client, shop["slug"], number, buyer, item["id"]).json()["id"]
+    assert client.patch(f"/stores/{shop['slug']}/reviews/{review_id}?status=approved", headers=owner).json()["status"] == "approved"
+    public_path = f"/stores/{shop['slug']}/products/{item['id']}/reviews"
+    assert len(client.get(public_path).json()["items"]) == 1
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["rating"]["count"] == 1
+    assert client.patch(f"/stores/{shop['slug']}/reviews/{review_id}?status=rejected", headers=owner).json()["status"] == "rejected"
+    assert client.get(public_path).json()["items"] == []
+    assert client.get(f"/stores/{shop['slug']}").json()["products"][0]["rating"] == {"average": None, "count": 0}
+
+
+def pending_review_fields(client, owner, slug, field):
+    return [r[field] for r in client.get(f"/stores/{slug}/reviews", headers=owner).json()["items"]]
+
+
+def test_display_name_uses_first_word_or_customer_for_risky_names(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    cases = {"Solo": "Solo", "Ana Lopez": "Ana", "Abcdefghijklmnopqrst X": "Abcdefghijklmnopqrst",
+             "Supercalifragilisticexpialidocioussupercalifr": "Customer",  # single 45-char word
+             "ana@example.com Lopez": "Customer", "Agent007 Bond": "Customer",
+             '"onfocus=x Lopez': "Customer", "<b> Lopez": "Customer", "O'Brien Kelly": "O'Brien", "Anne-Marie Lopez": "Anne-Marie"}
+    item = product(client, owner, shop["slug"], inventory=len(cases))
+    for buyer_name, expected in cases.items():
+        number, buyer = completed_order(client, owner, shop["slug"], item, buyer_name=buyer_name)
+        assert review(client, shop["slug"], number, buyer, item["id"]).status_code == 201
+        assert pending_review_fields(client, owner, shop["slug"], "display_name")[0] == expected
+
+
+def test_track_returns_review_name_only_once_order_completed(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item, statuses=("confirmed",), buyer_name="ana@example.com Lopez")
+    params = {"order_number": number, "email": buyer["buyer_email"], "phone": buyer["buyer_phone"]}
+    track = f"/stores/{shop['slug']}/orders/track"
+    assert "review_name" not in client.get(track, params=params).json()
+    for status in ("packed", "shipped", "completed"):
+        assert client.patch(f"/stores/{shop['slug']}/orders/{number}?status={status}", headers=owner).status_code == 200
+    assert client.get(track, params=params).json()["review_name"] == "Customer"  # same rule as submit_review
+
+
+def test_review_custom_display_name_overrides_derived_and_is_cleaned(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=3)
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    assert review(client, shop["slug"], number, buyer, item["id"], display_name="x" * 41).status_code == 422
+    assert review(client, shop["slug"], number, buyer, item["id"], display_name="  Jo‮​\x07 B.  ").status_code == 201
+    assert pending_review_fields(client, owner, shop["slug"], "display_name") == ["Jo B."]
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    assert review(client, shop["slug"], number, buyer, item["id"], display_name=" ​ ").status_code == 201
+    assert pending_review_fields(client, owner, shop["slug"], "display_name")[0] == "Buyer"  # blank falls back to derived
+
+
+def test_review_text_strips_control_and_format_characters_but_keeps_newlines(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=2)
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    assert review(client, shop["slug"], number, buyer, item["id"], text="Nice\x00 bag‮⁦\nReally​ good \U0001f469‍\U0001f4bb").status_code == 201
+    assert pending_review_fields(client, owner, shop["slug"], "text") == ["Nice bag\nReally good \U0001f469‍\U0001f4bb"]  # ZWJ emoji kept whole
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    assert review(client, shop["slug"], number, buyer, item["id"], text="​‮\x00").status_code == 422
+
+
+def test_reviews_of_unpublished_product_are_not_public(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    review_id = review(client, shop["slug"], number, buyer, item["id"]).json()["id"]
+    assert client.patch(f"/stores/{shop['slug']}/reviews/{review_id}?status=approved", headers=owner).status_code == 200
+    public_path = f"/stores/{shop['slug']}/products/{item['id']}/reviews"
+    assert len(client.get(public_path).json()["items"]) == 1
+    with client.test_session_factory() as db:
+        db.get(Product, item["id"]).published = False
+        db.commit()
+    hidden = client.get(public_path)
+    assert hidden.status_code == 200 and hidden.json()["items"] == []
+
+
+def test_reapproving_approved_review_is_idempotent_without_second_audit_row(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number, buyer = completed_order(client, owner, shop["slug"], item)
+    review_id = review(client, shop["slug"], number, buyer, item["id"]).json()["id"]
+    path = f"/stores/{shop['slug']}/reviews/{review_id}?status=approved"
+    assert client.patch(path, headers=owner).status_code == 200
+    again = client.patch(path, headers=owner)
+    assert again.status_code == 200 and again.json()["status"] == "approved"
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count(AuditLog.id)).where(AuditLog.action == "review.approved")) == 1

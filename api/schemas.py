@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from decimal import Decimal
 
@@ -130,6 +131,31 @@ class ConversationStart(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     phone: str = Field(min_length=3, max_length=40)
     message: str = Field(min_length=1, max_length=2000)
+
+
+def strip_controls(value: str, keep: str = "") -> str:
+    """Drop Unicode control (Cc) and format (Cf: bidi overrides, zero-width) characters, except those in keep."""
+    return "".join(c for c in value if c in keep or unicodedata.category(c) not in {"Cc", "Cf"})
+
+
+class ReviewCreate(BaseModel):
+    order_number: str = Field(min_length=4, max_length=24)
+    email: str = Field(min_length=5, max_length=254)
+    phone: str = Field(min_length=3, max_length=40)
+    product_id: int = Field(gt=0)
+    rating: int = Field(ge=1, le=5)
+    text: str = Field(min_length=1, max_length=1000)
+    display_name: str | None = Field(default=None, max_length=40)
+
+    @field_validator("text")
+    @classmethod
+    def clean_text(cls, value: str) -> str:
+        return strip_controls(value, keep="\n‍")  # keep ZWJ so combined emoji stay whole
+
+    @field_validator("display_name")
+    @classmethod
+    def clean_display_name(cls, value: str | None) -> str | None:
+        return (strip_controls(value).strip() or None) if value else None
 
 
 class MessageCreate(BaseModel):
