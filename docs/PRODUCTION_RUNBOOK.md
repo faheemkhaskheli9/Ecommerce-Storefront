@@ -29,6 +29,7 @@
 - Check `/health`, email-worker logs, failed outbox rows, storage usage, and order completion status during routine operations.
 - Configure Render/Cloudflare uptime alerts and error reporting in their dashboards; this repository does not provision external alerting accounts.
 - Do not serve application secrets in frontend configuration. `config.js` contains only the public API origin.
+- Set `PLATFORM_ADMIN_EMAILS` on the API to the comma-separated addresses that may open the platform console at `admin.html`. Those accounts register and verify their email like any other user; the variable is the only thing that grants the role, so revoking access means editing it and redeploying the API. Keep the list short, use accounts that exist only for operations, and review `/admin/audit-logs` after any support or abuse action.
 
 ## Custom domains and sitemap
 
