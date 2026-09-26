@@ -245,10 +245,14 @@ class Review(Base):
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), index=True)
     order_id: Mapped[int] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), index=True)
     rating: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(String(80), default="")
     body: Mapped[str] = mapped_column(String(1000))
     display_name: Mapped[str] = mapped_column(String(40))
     status: Mapped[str] = mapped_column(String(12), default="pending", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    # The merchant's public answer. Stored beside the review, never over it: buyer text is only ever approved or rejected.
+    reply: Mapped[str] = mapped_column(String(1000), default="")
+    replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     product: Mapped[Product] = relationship(back_populates="reviews")
     order: Mapped[Order] = relationship(back_populates="reviews")
 

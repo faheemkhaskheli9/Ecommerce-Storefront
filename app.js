@@ -343,9 +343,10 @@ const stars = n => '★'.repeat(Math.round(n)) + '☆'.repeat(5 - Math.round(n))
 async function loadReviews() {
   const slug = tenant?.slug; if (!slug) return;
   try {
-    const page = await api(`/stores/${encodeURIComponent(slug)}/reviews?status=pending`);
+    // All statuses, not just pending: a reply is usually written after the review is already published.
+    const page = await api(`/stores/${encodeURIComponent(slug)}/reviews?status=all`);
     if (tenant?.slug !== slug) return;
-    $('#reviews-list').innerHTML = page.items.length ? page.items.map(r => `<article class="order-row"><div><b>${stars(r.rating)} ${safe(r.product_name)}</b><small>${safe(r.display_name)} · order #${safe(r.order_number)} · ${new Date(r.created_at).toLocaleString()}</small><small>${safe(r.text)}</small></div><button class="button secondary" data-review-id="${r.id}" data-review-status="approved">Approve</button><button class="button secondary" data-review-id="${r.id}" data-review-status="rejected">Reject</button></article>`).join('') : '<p class="field-hint">No reviews waiting for approval.</p>';
+    $('#reviews-list').innerHTML = page.items.length ? page.items.map(r => `<article class="order-row"><div><b>${stars(r.rating)} ${safe(r.product_name)}</b><small>${safe(r.display_name)} · order #${safe(r.order_number)} · ${new Date(r.created_at).toLocaleString()} · ${safe(r.status)}</small>${r.title ? `<small><b>${safe(r.title)}</b></small>` : ''}<small>${safe(r.text)}</small><form class="reply-form" data-review-id="${r.id}"><label>Your public reply<textarea name="text" maxlength="1000" rows="2">${safe(r.reply)}</textarea></label><button class="button secondary" type="submit">${r.reply ? 'Update reply' : 'Reply publicly'}</button><small role="status"></small></form></div>${r.status === 'approved' ? '' : `<button class="button secondary" data-review-id="${r.id}" data-review-status="approved">Approve</button>`}${r.status === 'rejected' ? '' : `<button class="button secondary" data-review-id="${r.id}" data-review-status="rejected">Reject</button>`}</article>`).join('') : '<p class="field-hint">No customer reviews yet.</p>';
     $('#reviews-panel').hidden = false;
   } catch { $('#reviews-panel').hidden = true; }
 }
@@ -518,10 +519,19 @@ $('#products-more').addEventListener('click', event => loadMore(event.currentTar
 $('#refresh-orders').addEventListener('click', () => loadOrders().catch(error => showOrdersError(error.message)));
 $('#orders-more').addEventListener('click', event => loadMore(event.currentTarget, () => loadOrders(true)));
 $('#reviews-list').addEventListener('click', async event => {
-  const button = event.target.closest('[data-review-id]'); if (!button || !tenant) return;
+  // data-review-status, not data-review-id: the reply form carries the id too and must not match here.
+  const button = event.target.closest('[data-review-status]'); if (!button || !tenant) return;
   button.disabled = true;
   try { await api(`/stores/${encodeURIComponent(tenant.slug)}/reviews/${button.dataset.reviewId}?status=${button.dataset.reviewStatus}`, {method:'PATCH'}); notify(button.dataset.reviewStatus === 'approved' ? 'Review published.' : 'Review rejected.'); await loadReviews(); }
   catch (error) { button.disabled = false; notify(error.message); }
+});
+$('#reviews-list').addEventListener('submit', async event => {
+  const form = event.target.closest('.reply-form'); if (!form || !tenant) return;
+  event.preventDefault();
+  const button = form.querySelector('button'), text = String(new FormData(form).get('text')).trim();
+  button.disabled = true;
+  try { await api(`/stores/${encodeURIComponent(tenant.slug)}/reviews/${form.dataset.reviewId}/reply`, {method:'PUT', body:JSON.stringify({text})}); notify(text ? 'Reply published.' : 'Reply removed.'); await loadReviews(); }
+  catch (error) { button.disabled = false; form.querySelector('small[role="status"]').textContent = error.message; }
 });
 $('#team-form').addEventListener('submit', async event => {
   event.preventDefault(); if (!tenant) return;

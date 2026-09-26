@@ -215,6 +215,7 @@ async function loadStore() {
     document.querySelector('meta[name="description"]').content = focused.description || `${focused.name} from ${store.name}`;
     const ld = document.createElement('script'); ld.type = 'application/ld+json';
     ld.textContent = JSON.stringify({'@context':'https://schema.org', '@type':'Product', name:focused.name, description:focused.description || `${focused.name} from ${store.name}`, ...(focused.image_url ? {image:[focused.image_url]} : {}), url:location.href,
+      ...(focused.rating?.count ? {aggregateRating:{'@type':'AggregateRating', ratingValue:focused.rating.average, reviewCount:focused.rating.count}} : {}),
       offers:{'@type':'Offer', price:Number(price).toFixed(2), priceCurrency:store.currency, availability:`https://schema.org/${inStock ? 'InStock' : 'OutOfStock'}`, url:location.href}});
     document.head.append(ld);
   }
@@ -301,7 +302,7 @@ document.addEventListener('toggle', async event => {
   const list = details.querySelector('div');
   try {
     const page = await request(`/stores/${encodeURIComponent(slug)}/products/${details.dataset.reviewsFor}/reviews`);
-    list.innerHTML = page.items.map(r => `<p>${stars(r.rating)} <b>${safe(r.display_name)}</b> ${safe(r.text)}</p>`).join('');
+    list.innerHTML = page.items.map(r => `<p>${stars(r.rating)} <b>${safe(r.display_name)}</b>${r.title ? ` <b>${safe(r.title)}</b>` : ''} ${safe(r.text)}${r.reply ? `<br><small><b>${safe(store?.name || 'Shop')} replied:</b> ${safe(r.reply)}</small>` : ''}</p>`).join('');
   } catch (error) { delete details.dataset.loaded; list.textContent = error.message; }
 }, true);
 $('#bag-open').addEventListener('click', () => { renderCart(); $('#checkout-error').textContent = ''; prefillCheckout(); $('#checkout-dialog').showModal(); if (cart.length) recordEvent('checkout_start'); });
@@ -347,7 +348,7 @@ $('#tracking-form').addEventListener('submit', async event => {
     trackingCreds = Object.fromEntries(query);
     // One form per product even when the order holds several variants of it.
     const reviewable = result.items.filter((item, index, all) => item.product_id && all.findIndex(other => other.product_id === item.product_id) === index);
-    if (result.status === 'completed') resultNode.insertAdjacentHTML('beforeend', reviewable.map(item => `<form class="review-form" data-product="${item.product_id}"><b>${safe(item.name)}</b><label>Name shown with your review<input name="display_name" maxlength="40" /></label><small>Shown publicly with your review.</small><label>Rating for ${safe(item.name)}<select name="rating">${[5,4,3,2,1].map(n => `<option value="${n}">${stars(n)} ${n}</option>`).join('')}</select></label><label>Your review of ${safe(item.name)}<textarea name="text" required maxlength="1000" rows="3"></textarea></label><button class="button dark" type="submit">Write a review</button><small role="status"></small></form>`).join(''));
+    if (result.status === 'completed') resultNode.insertAdjacentHTML('beforeend', reviewable.map(item => `<form class="review-form" data-product="${item.product_id}"><b>${safe(item.name)}</b><label>Name shown with your review<input name="display_name" maxlength="40" /></label><small>Shown publicly with your review.</small><label>Rating for ${safe(item.name)}<select name="rating">${[5,4,3,2,1].map(n => `<option value="${n}">${stars(n)} ${n}</option>`).join('')}</select></label><label>Headline (optional)<input name="title" maxlength="80" /></label><label>Your review of ${safe(item.name)}<textarea name="text" required maxlength="1000" rows="3"></textarea></label><button class="button dark" type="submit">Write a review</button><small role="status"></small></form>`).join(''));
     if (['unconfirmed', 'pending'].includes(result.status)) resultNode.insertAdjacentHTML('beforeend', '<form class="review-form cancel-form"><label>Reason (optional)<input name="reason" maxlength="500" /></label><button class="button secondary" type="submit">Cancel this order</button><small role="status"></small></form>');
     // Prefill via the DOM, not the HTML string: safe() does not escape quotes, so an attribute would allow breakout.
     resultNode.querySelectorAll('.review-form [name=display_name]').forEach(input => { input.value = result.review_name || ''; });
@@ -397,7 +398,7 @@ $('#tracking-result').addEventListener('submit', async event => {
   }
   const data = new FormData(form); const button = form.querySelector('button'); button.disabled = true;
   try {
-    await request(`/stores/${encodeURIComponent(slug)}/reviews`, {method:'POST', body:JSON.stringify({...trackingCreds, product_id:Number(form.dataset.product), rating:Number(data.get('rating')), text:String(data.get('text')).trim(), display_name:String(data.get('display_name')).trim() || null})});
+    await request(`/stores/${encodeURIComponent(slug)}/reviews`, {method:'POST', body:JSON.stringify({...trackingCreds, product_id:Number(form.dataset.product), rating:Number(data.get('rating')), title:String(data.get('title')).trim(), text:String(data.get('text')).trim(), display_name:String(data.get('display_name')).trim() || null})});
     form.replaceWith(Object.assign(document.createElement('p'), {textContent:'Thanks - your review will appear once the shop approves it.'}));
   } catch (error) { form.querySelector('small[role="status"]').textContent = error.message; button.disabled = false; }
 });
