@@ -3,7 +3,7 @@
 ## Before the first production release
 
 1. Create a Render Blueprint from `render.yaml` and review the PostgreSQL plan, service names, and expected monthly cost in Render before confirming.
-2. Set `ENVIRONMENT=production`, `ALLOWED_ORIGINS` to exact HTTPS origins (Cloudflare Pages and any verified storefront domains), `PUBLIC_APP_URL` to the storefront origin, and `API_PUBLIC_URL` to the API origin. Render generates `MEDIA_SIGNING_KEY`; do not replace it with a checked-in value.
+2. Set `ENVIRONMENT=production`, `ALLOWED_ORIGINS` to exact HTTPS origins (Cloudflare Pages and any verified storefront domains), `PUBLIC_APP_URL` to the storefront origin, and `API_PUBLIC_URL` to the API origin. `PUBLIC_APP_URL` is not validated at production startup; leaving it unset silently points storefront links, email links, and the product feed's `link` column at `http://localhost:8788`, so set it explicitly. Render generates `MEDIA_SIGNING_KEY`; do not replace it with a checked-in value.
 3. Configure R2 credentials and public image origin if product uploads should be durable. Configure SMTP credentials for order emails. Keep all provider credentials in Render secrets.
 4. Create the Cloudflare Pages project with build command `python3 scripts/build_frontend.py`, output directory `dist`, and `MARKETDAY_API_URL` set to the HTTPS Render API origin.
 5. Set Cloudflare DNS to the Pages project. Use no cache or a bypass rule for API, authenticated, checkout, and real-time routes. Cache static assets and public images only.
@@ -13,7 +13,7 @@
    API_BASE_URL=https://<api-host> FRONTEND_URL=https://<pages-host> python scripts/smoke_test.py
    ```
 
-7. Exercise merchant sign-in, product CRUD/photo upload, CSV import/export, customer order placement/tracking, order status email, customer messaging, and an accepted audio/video call using a test account. Check that a recording requires both participants' consent and downloads only to the recording merchant's device.
+7. Exercise merchant sign-in, product CRUD/photo upload, CSV import/export, customer order placement/tracking, order status email, customer messaging, and an accepted audio/video call using a test account. Check that a recording requires both participants' consent and downloads only to the recording merchant's device. Fetch `/stores/{slug}/feeds/meta.csv` for the test store and confirm the `link` and `image_link` columns resolve to the production frontend and image origins.
 
 ## Release and migration checks
 
