@@ -10,7 +10,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 import pytest
-from models import AbandonedCart, AuditLog, AuthAttempt, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, EmailOutbox, InventoryAdjustment, Notification, Order, OrderItem, Product, ProductVariant, Store, StorefrontEvent
+from models import AbandonedCart, AuditLog, AuthAttempt, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, EmailOutbox, InventoryAdjustment, Notification, Order, OrderHistoryToken, OrderItem, Product, ProductVariant, Store, StorefrontEvent
 from sqlalchemy import delete, func, select
 from conftest import TEST_DATABASE_URL, merchant, product, store, verification_token, verify_email
 
@@ -2898,3 +2898,144 @@ def test_idempotent_order_replay_does_not_double_count_recovered_funnel(client):
     with client.test_session_factory() as db:
         assert db.scalar(select(func.count()).select_from(Order)) == 1
     assert client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()["funnel"]["recovered_orders"] == 1
+
+
+def order_as(client, slug, product_id, email, quantity=1):
+    result = client.post(f"/stores/{slug}/orders", json={"buyer_name": "Buyer Name", "buyer_email": email, "buyer_phone": "+923000000001", "delivery_address": "9 Main Street", "items": [{"product_id": product_id, "quantity": quantity}]})
+    assert result.status_code == 201, result.text
+    return result.json()["order_number"]
+
+
+def history_messages(client, email):
+    with client.test_session_factory() as db:
+        return db.scalars(select(EmailOutbox).where(EmailOutbox.event_key.like("order-history:%"), EmailOutbox.recipient == email).order_by(EmailOutbox.id.desc())).all()
+
+
+def history_token(client, email):
+    return history_messages(client, email)[0].body.split("history=", 1)[1].split()[0]
+
+
+def test_order_history_request_is_non_enumerating(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    order_as(client, shop["slug"], product(client, owner, shop["slug"])["id"], "buyer@example.com")
+    known = client.post(f"/stores/{shop['slug']}/order-history/request", json={"email": " Buyer@Example.com "})
+    unknown = client.post(f"/stores/{shop['slug']}/order-history/request", json={"email": "missing@example.com"})
+    assert known.status_code == unknown.status_code == 202
+    assert known.json() == unknown.json()
+    with client.test_session_factory() as db:
+        messages = db.scalars(select(EmailOutbox).where(EmailOutbox.event_key.like("order-history:%"))).all()
+    assert [m.recipient for m in messages] == ["buyer@example.com"]
+    # Token rides in the fragment so it never reaches the static host's logs or a Referer header.
+    assert "store.html?slug=sunday-goods#history=" in messages[0].body
+    assert messages[0].store_id is None
+    outbox = client.get(f"/stores/{shop['slug']}/email-outbox?status=all", headers=owner)
+    assert outbox.status_code == 200, outbox.text
+    assert not [e for e in outbox.json() if e["event_key"].startswith("order-history:")]
+    assert client.post("/stores/no-such-shop/order-history/request", json={"email": "buyer@example.com"}).status_code == 404
+
+
+def test_order_history_token_lists_only_that_email_and_store(client):
+    owner, rival = merchant(client), merchant(client, "rival@example.com")
+    shop, other = store(client, owner), store(client, rival, "Other Goods", "other-goods")
+    item, other_item = product(client, owner, shop["slug"], price="10.00", inventory=20), product(client, rival, other["slug"], inventory=20)
+    mine = {order_as(client, shop["slug"], item["id"], "buyer@example.com", 1), order_as(client, shop["slug"], item["id"], "buyer@example.com", 2)}
+    order_as(client, shop["slug"], item["id"], "other@example.com")
+    order_as(client, other["slug"], other_item["id"], "buyer@example.com")
+    assert client.post(f"/stores/{shop['slug']}/order-history/request", json={"email": "buyer@example.com"}).status_code == 202
+    token = history_token(client, "buyer@example.com")
+    result = client.post(f"/stores/{shop['slug']}/order-history", json={"token": token})
+    assert result.status_code == 200, result.text
+    assert result.headers["cache-control"] == "no-store"
+    orders = result.json()["orders"]
+    assert {o["order_number"] for o in orders} == mine
+    assert sorted(o["total"] for o in orders) == [10.0, 20.0]
+    assert sorted(o["items"][0]["quantity"] for o in orders) == [1, 2]
+    assert orders[0]["items"][0]["name"] == "Linen tote" and orders[0]["items"][0]["unit_price"] == 10.0
+    assert not {"buyer_email", "buyer_name", "buyer_phone", "delivery_address"} & set(orders[0])
+    # A token minted for one shop must not open the same buyer's orders at another shop.
+    assert client.post(f"/stores/{other['slug']}/order-history", json={"token": token}).status_code == 400
+    assert client.post(f"/stores/{shop['slug']}/order-history", json={"token": token}).status_code == 200
+
+
+def test_order_history_rejects_expired_and_unknown_token(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    order_as(client, shop["slug"], product(client, owner, shop["slug"])["id"], "buyer@example.com")
+    client.post(f"/stores/{shop['slug']}/order-history/request", json={"email": "buyer@example.com"})
+    token = history_token(client, "buyer@example.com")
+    with client.test_session_factory() as db:
+        row = db.get(OrderHistoryToken, api_main.token_digest(token))
+        row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db.commit()
+    expired = client.post(f"/stores/{shop['slug']}/order-history", json={"token": token})
+    unknown = client.post(f"/stores/{shop['slug']}/order-history", json={"token": "x" * 40})
+    assert expired.status_code == unknown.status_code == 400
+    assert expired.json() == unknown.json()
+    # The next request prunes expired rows before minting a fresh token.
+    client.post(f"/stores/{shop['slug']}/order-history/request", json={"email": "buyer@example.com"})
+    with client.test_session_factory() as db:
+        assert db.get(OrderHistoryToken, api_main.token_digest(token)) is None
+        assert db.scalar(select(func.count()).select_from(OrderHistoryToken)) == 1
+
+
+def test_order_history_matches_email_case_insensitively_both_ways(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    order_as(client, shop["slug"], product(client, owner, shop["slug"])["id"], "Mixed@Example.com")
+    result = client.post(f"/stores/{shop['slug']}/order-history/request", json={"email": " mixed@EXAMPLE.com "})
+    assert result.status_code == 202
+    token = history_token(client, "mixed@example.com")
+    assert client.post(f"/stores/{shop['slug']}/order-history", json={"token": token}).status_code == 200
+
+
+def test_order_history_excludes_a_different_buyer_at_the_same_store(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    order_as(client, shop["slug"], item["id"], "someone-else@example.com")
+    result = client.post(f"/stores/{shop['slug']}/order-history/request", json={"email": "buyer@example.com"})
+    assert result.status_code == 202
+    with client.test_session_factory() as db:
+        assert not db.scalars(select(EmailOutbox).where(EmailOutbox.event_key.like("order-history:%"))).all()
+
+
+def test_order_history_token_length_validation_returns_422(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    too_short = client.post(f"/stores/{shop['slug']}/order-history", json={"token": "x" * 31})
+    too_long = client.post(f"/stores/{shop['slug']}/order-history", json={"token": "x" * 129})
+    assert too_short.status_code == too_long.status_code == 422
+
+
+def test_order_history_reports_each_orders_own_currency_at_creation_time(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    usd_order = order_as(client, shop["slug"], item["id"], "buyer@example.com")
+    settings = client.patch(f"/stores/{shop['slug']}/settings", headers=owner, json={"currency": "PKR"})
+    assert settings.status_code == 200, settings.text
+    pkr_order = order_as(client, shop["slug"], item["id"], "buyer@example.com")
+    client.post(f"/stores/{shop['slug']}/order-history/request", json={"email": "buyer@example.com"})
+    token = history_token(client, "buyer@example.com")
+    orders = {o["order_number"]: o["currency"] for o in client.post(f"/stores/{shop['slug']}/order-history", json={"token": token}).json()["orders"]}
+    assert orders == {usd_order: "USD", pkr_order: "PKR"}
+
+
+def test_order_history_request_is_rate_limited_per_email_and_ip(client, monkeypatch):
+    owner = merchant(client)
+    shop = store(client, owner)
+    order_as(client, shop["slug"], product(client, owner, shop["slug"])["id"], "buyer@example.com")
+    path = f"/stores/{shop['slug']}/order-history/request"
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "history-email", (2, 900))
+    rotating_ips(monkeypatch)
+    for email in ("missing@example.com", "missing@example.com", "buyer@example.com", "buyer@example.com"):
+        assert client.post(path, json={"email": email}).status_code == 202
+    for email in ("missing@example.com", "buyer@example.com"):
+        assert client.post(path, json={"email": email}).status_code == 429
+    assert len(history_messages(client, "buyer@example.com")) == 2
+    monkeypatch.setitem(api_main.AUTH_RATE_LIMITS, "history-ip", (3, 900))
+    monkeypatch.setattr(api_main, "client_ip", lambda request: "10.2.0.1")
+    for index in range(3):
+        assert client.post(path, json={"email": f"fresh{index}@example.com"}).status_code == 202
+    assert client.post(path, json={"email": "fresh9@example.com"}).status_code == 429

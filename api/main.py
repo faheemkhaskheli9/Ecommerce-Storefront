@@ -21,8 +21,8 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from database import SessionLocal, get_db
 from email_worker import cancel_cart_reminders, cart_reminder_key, email_hash
-from models import AbandonedCart, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
-from schemas import CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCreate, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, normalize_phone
+from models import AbandonedCart, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
+from schemas import CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, EmailVerificationConfirm, MediaUploadRequest, MessageCreate, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, normalize_phone
 import media
 import uuid
 
@@ -42,7 +42,7 @@ PAYMENT_TRANSITIONS = {"pending": {"partially_paid", "paid"}, "partially_paid": 
 PAYMENT_CORRECTIONS = {"paid": {"partially_paid", "pending"}, "partially_paid": {"pending"}}
 # scope -> (max attempts, window seconds)
 # ponytail: order-ip 10/h per IP can block shoppers sharing one CGNAT address; raise it or key per (store, ip) if that shows up
-AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900), "order-ip": (10, 3600), "discount-fail-ip": (30, 3600), "event-session": (60, 600), "event-ip": (300, 600), "cart-ip": (30, 900), "cart-new-email-ip": (5, 86400)}
+AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900), "order-ip": (10, 3600), "discount-fail-ip": (30, 3600), "event-session": (60, 600), "event-ip": (300, 600), "cart-ip": (30, 900), "cart-new-email-ip": (5, 86400), "history-ip": (10, 900), "history-email": (5, 900)}
 if os.getenv("ENVIRONMENT", "development").lower() == "production":
     signing_key = os.getenv("MEDIA_SIGNING_KEY", "")
     if len(signing_key.encode()) < 32:
@@ -1483,6 +1483,49 @@ def track_customer_order(
             for item in order.items
         ],
     }
+
+
+@app.post("/stores/{slug}/order-history/request", status_code=202)
+def request_order_history(slug: str, data: OrderHistoryRequest, request: Request, db: Session = Depends(get_db)):
+    """Email a 30-minute order history link without revealing whether the email has ordered here."""
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    # Unknown emails consume budget too, so the limits cannot be used to tell buyers apart.
+    record_auth_attempts(db, enforce_auth_limit(db, "history-ip", client_ip(request)), enforce_auth_limit(db, "history-email", data.email))
+    generic = {"message": "If you have orders at this shop, we've emailed you a link to view them."}
+    if not db.scalar(select(Order.id).where(Order.store_id == store.id, Order.buyer_email == data.email).limit(1)):
+        return generic
+    # Reusable until expiry: the page strips it from the URL, and single-use would break a refresh.
+    raw_token = secrets.token_urlsafe(32)
+    db.query(OrderHistoryToken).filter(OrderHistoryToken.expires_at < utcnow()).delete(synchronize_session=False)
+    db.add(OrderHistoryToken(token_hash=token_digest(raw_token), store_id=store.id, email=data.email, expires_at=utcnow() + timedelta(minutes=30)))
+    app_url = os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/")
+    # No store_id: the live link must not show up in (or be resent from) the merchant's outbox.
+    queue_email(db, f"order-history:{store.id}:{token_digest(raw_token)[:32]}", data.email, f"Your orders at {store.name}",
+                f"View your orders at {store.name} within 30 minutes: {app_url}/store.html?slug={store.slug}#history={raw_token}")
+    db.commit()
+    return generic
+
+
+@app.post("/stores/{slug}/order-history")
+def order_history(slug: str, data: OrderHistoryExchange, db: Session = Depends(get_db)):
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()))
+    if not store:
+        raise HTTPException(404, "This store could not be found")
+    token = db.get(OrderHistoryToken, token_digest(data.token))
+    expires = token.expires_at.replace(tzinfo=timezone.utc) if token and token.expires_at.tzinfo is None else (token.expires_at if token else None)
+    if not token or token.store_id != store.id or expires <= utcnow():
+        raise HTTPException(400, "This order history link is invalid or expired. Request a new one.")
+    # ponytail: capped at 100 newest, paginate if repeat buyers exceed it
+    orders = db.scalars(select(Order).options(joinedload(Order.items))
+                        .where(Order.store_id == store.id, Order.buyer_email == token.email)
+                        .order_by(Order.created_at.desc()).limit(100)).unique().all()
+    return {"orders": [{"order_number": o.order_number, "created_at": o.created_at.isoformat(), "status": o.status, "payment_status": o.payment_status,
+                        "currency": o.currency, "subtotal": float(o.subtotal), "shipping": float(o.shipping), "tax": float(o.tax),
+                        "discount": float(o.discount), "total": float(o.total),
+                        "items": [{"name": i.product_name, "quantity": i.quantity, "unit_price": float(i.unit_price)} for i in o.items]}
+                       for o in orders]}
 
 
 @app.get("/stores/{slug}/analytics")
