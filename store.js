@@ -7,6 +7,11 @@ if (historyToken) window.history.replaceState(null, '', location.pathname + loca
 const productParam = Number(new URLSearchParams(location.search).get('product')) || null;
 let store = null;
 let products = [];
+const known = new Map();
+let catalogNext = null;
+let catalogGen = 0;
+let focusedProduct = null;
+let searchTimer;
 let cart = [];
 let toastTimer;
 let lastOrder = null;
@@ -87,9 +92,48 @@ async function request(path, options = {}) {
 }
 function saveCart() { localStorage.setItem(cartKey(), JSON.stringify(cart)); updateBag(); if (localStorage.getItem(cartTokenKey()) || $('#checkout-form').elements.cart_reminder_consent.checked) syncRecoveryCart(); }
 function updateBag() { $('#bag-count').textContent = cart.reduce((sum, item) => sum + item.quantity, 0); }
-function renderProducts(filter = '') {
-  const focused = !filter && products.find(p => p.id === productParam);
-  const visible = focused ? [focused] : products.filter(p => `${p.name} ${p.category}`.toLowerCase().includes(filter.toLowerCase()));
+function catalogParams() {
+  const params = new URLSearchParams();
+  const q = $('#shop-search').value.trim(), category = $('#shop-category').value, sort = $('#shop-sort').value;
+  if (q) params.set('q', q);
+  if (category) params.set('category', category);
+  if (sort !== 'newest') params.set('sort', sort);
+  if ($('#shop-in-stock').checked) params.set('in_stock', 'true');
+  return params;
+}
+function syncUrl() {
+  // Rewrite only the filter keys so ?slug= (absent on custom domains) and utm_* survive.
+  const params = new URLSearchParams(location.search);
+  ['q', 'category', 'sort', 'in_stock'].forEach(key => params.delete(key));
+  catalogParams().forEach((value, key) => params.set(key, value));
+  history.replaceState(null, '', `${location.pathname}${String(params) ? `?${params}` : ''}${location.hash}`);
+}
+async function loadCatalog(more = false) {
+  if (more && !catalogNext) return;
+  const params = catalogParams();
+  if (!more) { catalogNext = null; $('#shop-more').hidden = true; syncUrl(); }
+  const gen = more ? catalogGen : ++catalogGen;
+  params.set('limit', '24');
+  if (more && catalogNext) Object.entries(catalogNext).forEach(([key, value]) => params.set(key, value));
+  const page = await request(`/stores/${encodeURIComponent(slug)}/catalog?${params}`);
+  if (gen !== catalogGen) return;
+  products = more ? products.concat(page.items) : page.items;
+  page.items.forEach(p => known.set(p.id, p));
+  catalogNext = page.next_before_id ? {before_id: page.next_before_id} : page.next_offset ? {offset: page.next_offset} : null;
+  $('#shop-more').hidden = !catalogNext;
+  renderProducts();
+}
+async function loadFocused() {
+  // A shared ?product= link may point past the first catalog page, so fetch that product by id.
+  if (!productParam) return;
+  const [item] = (await request(`/stores/${encodeURIComponent(slug)}/catalog?ids=${productParam}&limit=1`)).items;
+  focusedProduct = item || null;
+  if (item) known.set(item.id, item);
+}
+function renderProducts() {
+  const focused = focusedProduct && !String(catalogParams()) ? focusedProduct : null;
+  const visible = focused ? [focused] : products;
+  if (focused) $('#shop-more').hidden = true;
   $('#shop-products').innerHTML = (focused ? `<a class="view-all" href="${new URLSearchParams(location.search).has('slug') ? `store.html?slug=${encodeURIComponent(slug)}` : 'store.html'}">View all products</a>` : '') + (visible.length ? visible.map(p => {
     const variants = p.variants || [];
     const firstStock = variants.length ? variants[0].inventory : p.inventory;
@@ -100,7 +144,7 @@ function renderProducts(filter = '') {
 }
 function renderCart() {
   const lines = cart.map(row => {
-    const product = products.find(p => p.id === row.product_id);
+    const product = known.get(row.product_id);
     const variant = product?.variants?.find(v => v.id === row.variant_id);
     return { ...row, product, variant, unitPrice: variant?.price ?? product?.price ?? 0 };
   }).filter(row => row.product);
@@ -123,14 +167,25 @@ async function loadStore() {
   store = await request(`/stores/${encodeURIComponent(slug)}`);
   document.body.dataset.palette = store.palette || 'sage';
   document.body.dataset.template = store.template || 'botanical';
-  products = store.products || [];
   $('#shop-name').textContent = store.name; $('#shop-owner').textContent = store.name;
   $('#shop-description').textContent = store.description || 'Thoughtfully chosen things, made to be part of your everyday.';
   $('#about-copy').textContent = store.description || `Welcome to ${store.name}. Take a look around and find something that feels just right.`;
   document.title = store.seo_title || `${store.name} · Marketday`;
   document.querySelector('meta[name="description"]').content = store.seo_description || store.description || `Shop ${store.name} on Marketday.`;
   let canonical = document.querySelector('link[rel="canonical"]'); if (!canonical) { canonical = document.createElement('link'); canonical.rel = 'canonical'; document.head.append(canonical); } canonical.href = location.href;
-  const focused = products.find(p => p.id === productParam);
+  (store.categories || []).forEach(category => $('#shop-category').append(new Option(category, category)));
+  const query = new URLSearchParams(location.search);
+  $('#shop-search').value = query.get('q') || '';
+  const pick = (select, value) => { if ([...select.options].some(option => option.value === value)) select.value = value; };
+  pick($('#shop-category'), query.get('category')); pick($('#shop-sort'), query.get('sort'));
+  $('#shop-in-stock').checked = query.get('in_stock') === 'true';
+  // The bag can hold products that are not on the first catalog page, so look them up by id.
+  // ponytail: one lookup of at most 200 ids (the API cap); lines past that are dropped, batch the lookup if bags ever get that big.
+  const saved = JSON.parse(localStorage.getItem(cartKey()) || '[]');
+  const ids = [...new Set(saved.map(line => line.product_id))].filter(Number.isInteger).slice(0, 200);
+  if (ids.length) (await request(`/stores/${encodeURIComponent(slug)}/catalog?${new URLSearchParams([...ids.map(id => ['ids', id]), ['limit', '200']])}`)).items.forEach(p => known.set(p.id, p));
+  await loadFocused();
+  const focused = focusedProduct;
   if (focused) {
     const price = focused.variants?.[0]?.price ?? focused.price, inStock = focused.variants?.length ? focused.variants.some(v => v.inventory > 0) : focused.inventory > 0;
     document.title = `${focused.name} · ${store.name}`;
@@ -140,10 +195,10 @@ async function loadStore() {
       offers:{'@type':'Offer', price:Number(price).toFixed(2), priceCurrency:store.currency, availability:`https://schema.org/${inStock ? 'InStock' : 'OutOfStock'}`, url:location.href}});
     document.head.append(ld);
   }
-  cart = JSON.parse(localStorage.getItem(cartKey()) || '[]').filter(line => products.some(p => p.id === line.product_id));
+  cart = saved.filter(line => known.has(line.product_id));
   // Restore consent so unticking after a reload still withdraws the saved bag.
   $('#checkout-form').elements.cart_reminder_consent.checked = Boolean(localStorage.getItem(cartTokenKey()) && localStorage.getItem(cartConsentKey()));
-  saveCart(); renderProducts();
+  saveCart(); await loadCatalog();
   recordEvent('store_view');
 }
 
@@ -178,7 +233,7 @@ $('#customer-chat-dialog').addEventListener('close', () => {});
 $('#shop-products').addEventListener('click', async event => {
   const share = event.target.closest('[data-share]');
   if (share) {
-    const item = products.find(p => p.id === Number(share.dataset.share)); if (!item) return;
+    const item = known.get(Number(share.dataset.share)); if (!item) return;
     const url = `${API}/stores/${encodeURIComponent(slug)}/products/${item.id}/share`;
     try {
       if (navigator.share) await navigator.share({url, title: item.name});
@@ -187,7 +242,7 @@ $('#shop-products').addEventListener('click', async event => {
     return;
   }
   const button = event.target.closest('[data-add]'); if (!button) return;
-  const id = Number(button.dataset.add); const product = products.find(p => p.id === id); if (!product) return;
+  const id = Number(button.dataset.add); const product = known.get(id); if (!product) return;
   const selector = document.querySelector(`[data-variant-for="${id}"]`);
   const variantId = selector ? Number(selector.value) : null;
   const variant = product.variants?.find(v => v.id === variantId);
@@ -198,7 +253,13 @@ $('#shop-products').addEventListener('click', async event => {
   if (row) row.quantity = quantity; else cart.push({ product_id: id, variant_id: variantId, quantity });
   saveCart(); recordEvent('cart_add', id); notify('Added to your bag.');
 });
-$('#shop-search').addEventListener('input', event => renderProducts(event.target.value));
+const reloadCatalog = () => loadCatalog().catch(error => notify(error.message));
+$('#shop-search').addEventListener('input', () => { $('#shop-more').hidden = true; clearTimeout(searchTimer); searchTimer = setTimeout(reloadCatalog, 250); });
+['#shop-category', '#shop-sort', '#shop-in-stock'].forEach(selector => $(selector).addEventListener('change', reloadCatalog));
+$('#shop-more').addEventListener('click', async event => {
+  const button = event.currentTarget; button.disabled = true;
+  try { await loadCatalog(true); } catch (error) { notify(error.message); } finally { button.disabled = false; }
+});
 $('#bag-open').addEventListener('click', () => { renderCart(); $('#checkout-error').textContent = ''; $('#checkout-dialog').showModal(); if (cart.length) recordEvent('checkout_start'); });
 $('#checkout-close').addEventListener('click', () => $('#checkout-dialog').close());
 $('#cart-lines').addEventListener('click', event => { const button = event.target.closest('[data-remove]'); if (!button) return; cart = cart.filter(line => !(line.product_id === Number(button.dataset.remove) && String(line.variant_id || '') === button.dataset.variant)); saveCart(); renderCart(); });
@@ -214,7 +275,8 @@ $('#checkout-form').addEventListener('submit', async event => {
     cart = []; sessionStorage.removeItem(orderKey()); localStorage.removeItem(cartTokenKey()); localStorage.removeItem(cartConsentKey()); saveCart(); $('#checkout-dialog').close(); const advance = result.advance_due > 0;
     $('#confirmation-message').textContent = advance ? `Order ${result.order_number} was placed for ${money(result.total)}. The store will contact you to confirm before shipping. Send an advance of ${money(result.advance_due)} using the details below; pay the rest on delivery.` : `Order ${result.order_number} was placed for ${money(result.total)}. The store will contact you to confirm before shipping. Pay cash when your order is delivered.`;
     $('#confirmation-advance').textContent = advance ? (result.advance_instructions || 'The shop will contact you with payment details.') : ''; $('#confirmation-advance').hidden = !advance; $('#confirmation-dialog').showModal();
-    request(`/stores/${encodeURIComponent(slug)}`).then(updated => { store = updated; products = store.products || []; renderProducts($('#shop-search').value); }).catch(() => {});
+    // Refresh stock on the focused product and the listing.
+    loadFocused().then(() => loadCatalog()).catch(() => {});
   } catch (error) { $('#checkout-error').textContent = error.message; } finally { button.disabled = false; }
 });
 $('#checkout-form').elements.cart_reminder_consent.addEventListener('change', syncRecoveryCart);

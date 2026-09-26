@@ -270,7 +270,7 @@ Core persisted entities:
 Key endpoint groups:
 
 - Auth: `/auth/register`, `/auth/login`, `/auth/me`, `/auth/logout`, `/auth/password-reset/request`, `/auth/password-reset/confirm`, `/auth/email-verification/request`, `/auth/email-verification/confirm`.
-- Stores: `/stores`, `/stores/{slug}`, `/stores/{slug}/settings`, `/stores/{slug}/design`, `/stores/{slug}/team`, `/stores/{slug}/team/{member_id}`.
+- Stores: `/stores`, `/stores/{slug}`, `/stores/{slug}/catalog`, `/stores/{slug}/settings`, `/stores/{slug}/design`, `/stores/{slug}/team`, `/stores/{slug}/team/{member_id}`.
 - Domains: `/stores/{slug}/domain`, `/stores/{slug}/domain/verify`, `/domains/resolve`.
 - Products/media: `/stores/{slug}/products`, `/stores/{slug}/products/{product_id}`, `/stores/{slug}/media/upload-url`, `/media/{key}`.
 - Orders: `/stores/{slug}/orders`, `/stores/{slug}/orders/{order_number}`, `/stores/{slug}/orders/track`.
