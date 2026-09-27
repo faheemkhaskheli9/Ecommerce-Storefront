@@ -22,8 +22,12 @@ v1.0.0 release (plan: `docs/IMPLEMENTATION_PLAN.md`; acceptance criteria in each
 
 Blocked / deferred:
 
-- #56 [P0] v1 owner steps — needs the owner, not an autonomous run: fix GitHub Actions
-  billing and push `main`; decide whether v1 includes returns (#39) and whether calls
+- Skipped by the owner for now: GitHub Actions (billing) and payments (#7). Advance
+  prepayment is switched off behind `ADVANCE_PAYMENTS_ENABLED`; checkout is cash on
+  delivery only. Work that waits on #7 (#38 payment holds, #39 gateway refunds) is out
+  of scope, not a v1 blocker.
+- #56 [P0] v1 owner steps — needs the owner, not an autonomous run (GitHub Actions
+  skipped for now); decide whether v1 includes returns (#39) and whether calls
   ship with TURN, as beta, or hidden; staging deploy and soak; backup restore
   rehearsal; tag `v1.0.0` and deploy.
 - #38 [P0] Inventory reservation — remaining work (payment holds) waits on #7 payments.

@@ -14,6 +14,13 @@ from models import EmailOutbox
 TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 
 
+@pytest.fixture(autouse=True)
+def advance_payments_on(monkeypatch):
+    # Advance payments ship off by default; the existing advance tests exercise the feature, and the
+    # default-off case deletes this in its own test.
+    monkeypatch.setenv("ADVANCE_PAYMENTS_ENABLED", "1")
+
+
 @pytest.fixture
 def client():
     if TEST_DATABASE_URL:

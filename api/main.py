@@ -254,13 +254,19 @@ def store_payload(store: Store):
               "custom_domain": store.custom_domain or "", "domain_verified": bool(store.custom_domain and not store.domain_verification_token),
               "advance_mode": store.advance_mode or "off", "advance_value": float(store.advance_value or 0),
               "advance_min_order_total": float(store.advance_min_order_total or 0), "advance_payment_instructions": store.advance_payment_instructions or "",
+              "advance_payments_enabled": advance_payments_enabled(),
               "suspended": bool(store.suspended_at), "suspension_reason": store.suspension_reason or ""}
     return result
 
 
+def advance_payments_enabled() -> bool:
+    """Advance prepayment is parked until payments (#7) land; checkout is cash on delivery only unless this is set."""
+    return os.getenv("ADVANCE_PAYMENTS_ENABLED", "").lower() in ("1", "true", "yes")
+
+
 def advance_due_for(store: Store, total: Decimal) -> Decimal:
     """Advance the buyer prepays by bank transfer/Raast; snapshotted on the order so later setting changes never alter it."""
-    if (store.advance_mode or "off") == "off" or total < Decimal(store.advance_min_order_total or 0):
+    if not advance_payments_enabled() or (store.advance_mode or "off") == "off" or total < Decimal(store.advance_min_order_total or 0):
         return Decimal("0.00")
     value = Decimal(store.advance_value or 0)
     due = value if store.advance_mode == "fixed" else total * value / Decimal("100")
@@ -524,7 +530,7 @@ def public_store(slug: str, db: Session = Depends(get_db)):
     result.pop("low_stock_threshold", None)
     result.pop("unconfirmed_cancel_hours", None)
     # Bank details reach buyers only through their own order receipt, never the public catalogue.
-    for key in ("advance_mode", "advance_value", "advance_min_order_total", "advance_payment_instructions"):
+    for key in ("advance_mode", "advance_value", "advance_min_order_total", "advance_payment_instructions", "advance_payments_enabled"):
         result.pop(key, None)
     # Products are paged through /stores/{slug}/catalog; only the filter options ride along here.
     result["categories"] = list(db.scalars(select(Product.category).distinct().where(
@@ -671,8 +677,10 @@ def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = 
             raise HTTPException(422, "Choose another store URL")
         if db.scalar(select(Store.id).where(Store.slug == data.slug, Store.id != store.id)):
             raise HTTPException(409, "That store URL is already taken")
+    if data.advance_mode not in (None, "off") and not advance_payments_enabled():
+        raise HTTPException(422, "Advance payments are not available yet")
     # Validate against the merged config so a partial update cannot leave advance payments on without a way to pay.
-    mode = data.advance_mode if data.advance_mode is not None else (store.advance_mode or "off")
+    mode =data.advance_mode if data.advance_mode is not None else (store.advance_mode or "off")
     value = data.advance_value if data.advance_value is not None else Decimal(store.advance_value or 0)
     instructions = data.advance_payment_instructions if data.advance_payment_instructions is not None else (store.advance_payment_instructions or "")
     if mode != "off" and (not instructions.strip() or value <= 0):

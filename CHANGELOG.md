@@ -34,8 +34,9 @@ owner's steps (see `docs/RELEASE_CHECKLIST.md`).
   filters, newest/name/price sorting, and keyset or offset paging, with the filter state
   kept in the URL.
 - Cash-on-delivery checkout in USD or PKR with product options, delivery fees, tax rates
-  and discount codes, all totals computed on the server. Merchants can require an advance
-  paid by bank transfer, Raast or wallet.
+  and discount codes, all totals computed on the server. Advance prepayment (bank
+  transfer, Raast or wallet) is built but off in 1.0.0; `ADVANCE_PAYMENTS_ENABLED=1`
+  turns it back on once payments (#7) land.
 - Orders start unconfirmed; merchants confirm or reject them, and a store can auto-cancel
   and restock orders left unconfirmed.
 - Order tracking by order number, email and phone; an emailed link listing all orders at
