@@ -78,6 +78,10 @@ owner's steps (see `docs/RELEASE_CHECKLIST.md`).
 - Security headers, no-store on private resources, tenant scoping on every merchant and
   customer route, Cloudflare Pages frontend build, Render Blueprint, and CI running the
   tests on SQLite and PostgreSQL plus lint, a migration round trip and `pip-audit`.
+- `api/requirements.lock`, which Render installs, is regenerated from `requirements.txt`
+  (it had fallen behind: uvicorn 0.34, alembic 1.15, psycopg 3.2, boto3 1.38). CI now
+  fails when the two disagree and tests against the locked versions. SQLAlchemy 2.0.54
+  runs on Python 3.12 through 3.14.
 
 ### Known limits
 

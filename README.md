@@ -30,8 +30,14 @@ Open `http://localhost:8788`. Create an account, create a shop, add a product, o
 Run checks from the repository root:
 
 ```bash
-cd api && pip install -r requirements.txt -r requirements-dev.txt && pytest -q
-cd .. && node --check app.js && node --check store.js && python scripts/build_frontend.py
+cd api && pip install -r requirements.lock -r requirements-dev.txt && pytest -q
+cd .. && for f in app.js store.js sw.js admin.js config.js; do node --check "$f"; done && python scripts/build_frontend.py
+```
+
+Render installs `api/requirements.lock`, and CI fails when it no longer matches `api/requirements.txt`. After changing a pin in `requirements.txt` (including Dependabot bumps), regenerate the lock from `api/` and commit both:
+
+```bash
+uv pip compile requirements.txt --universal --python-version 3.12 --no-header --no-annotate -o requirements.lock
 ```
 
 ## Current features

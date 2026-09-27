@@ -18,7 +18,7 @@
 ## Release and migration checks
 
 - For a tagged release, work through `docs/RELEASE_CHECKLIST.md`: the gates before tagging, the staging and production deploys, and the manual smoke test.
-- Changes go through a pull request. CI runs Python tests and lint, JavaScript syntax checks, a frontend build, a clean Alembic upgrade, and `pip-audit` against the lockfile.
+- Changes go through a pull request. CI runs Python tests and lint, JavaScript syntax checks, a frontend build, a clean Alembic upgrade, a check that `api/requirements.lock` (what Render installs) matches `api/requirements.txt`, tests against the locked versions, and `pip-audit` against the lockfile.
 - The Render web service runs Alembic migrations as a pre-deploy command. Take/confirm a database backup before a release that changes schema or stored data.
 - Check the deployment health endpoint and Render logs after rollout. The health endpoint checks database connectivity; it does not replace alerting or uptime monitoring.
 - For a failed release, stop further deploys, inspect the failing check/log, and deploy the last known-good commit. Do not downgrade a production database automatically. Restore from a verified backup only after assessing writes made since the release.
