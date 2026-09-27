@@ -15,18 +15,19 @@ v1.0.0 release (plan: `docs/IMPLEMENTATION_PLAN.md`; acceptance criteria in each
 
 - [x] #50 [P0] v1: require HTTPS PUBLIC_APP_URL in production and report version in /health
 - [x] #51 [P0] v1: log unhandled errors, orders and email failures without PII
-- [x] #52 [P0] v1: pre-release verification, code review and security audit of unverified commits (PostgreSQL job still unrun: no local server)
+- [x] #52 [P0] v1: pre-release verification, code review and security audit of unverified commits (PostgreSQL job run locally on postgres:16 in Docker, 2026-09-27: round trip and 283 tests pass after a collation sort fix)
 - [x] #53 [P1] v1: purge old storefront events and stale rate-limit and call rows
 - [x] #54 [P1] v1: sync docs, release checklist and changelog for 1.0.0 (issue comments still unposted — needs the owner)
 - [x] #55 [P2] Sort catalog by the lowest buyable price, including variants
 
 Blocked / deferred:
 
-- #56 [P0] v1 owner steps — needs the owner, not an autonomous run: fix GitHub Actions
-  billing and push `main`; decide whether v1 includes returns (#39) and whether calls
-  ship with TURN, as beta, or hidden; staging deploy and soak; backup restore
-  rehearsal; tag `v1.0.0` and deploy.
+- #56 [P0] v1 owner steps — needs the owner, not an autonomous run. Decided 2026-09-27:
+  returns are off in v1 (`RETURNS_ENABLED` unset) and calls ship as beta on STUN only;
+  both are done on `release/v1.0.0`. Still open: merge `release/v1.0.0` and push `main`
+  (Actions billing left aside; run the local gates before each push); staging deploy and
+  soak; backup restore rehearsal; tag `v1.0.0` and deploy.
 - #38 [P0] Inventory reservation — remaining work (payment holds) waits on #7 payments.
-  A per-product low-stock threshold is in flight on `feat/product-low-stock-threshold`.
+  The per-product low-stock threshold is merged into `release/v1.0.0`.
 - #39 provider refunds — cancellation, returns and a hand-recorded refund state shipped; calling a
   gateway's refund through the payment adapter still waits on #7 payments.
