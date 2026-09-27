@@ -54,6 +54,7 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
     completed_count = db.scalar(
         select(func.count(Order.id)).where(*filters, Order.status == "completed")
     ) or 0
+    rto_count = db.scalar(select(func.count(Order.id)).where(*filters, Order.status == "returned_to_origin")) or 0
     recovered = db.scalar(select(func.count(Order.id)).where(*filters, Order.recovered_from_reminder.is_(True))) or 0
     top_products = db.execute(
         select(
@@ -91,6 +92,8 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
         "currency": store.currency,
         "order_count": int(order_count),
         "completed_order_count": int(completed_count),
+        "returned_to_origin_count": int(rto_count),
+        "returned_to_origin_rate": round(rto_count / (completed_count + rto_count), 4) if completed_count + rto_count else 0,
         "gross_sales": float(sales),
         "top_products": [
             {"name": name, "units_sold": int(units), "sales": float(product_sales)}

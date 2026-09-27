@@ -411,7 +411,7 @@ $('#history-request').addEventListener('click', async event => {
 });
 const returnReasons = {damaged:'Arrived damaged', wrong_item:'Wrong item sent', not_as_described:'Not as described', no_longer_needed:'No longer needed', other:'Other'};
 function statusLabel(status) {
-  return ({ unconfirmed: 'awaiting confirmation', pending: 'received' })[status] || status;
+  return ({ unconfirmed: 'awaiting confirmation', pending: 'received', returned_to_origin: 'returned to the shop' })[status] || status;
 }
 async function showOrderHistory(token) {
   const node = $('#history-result');

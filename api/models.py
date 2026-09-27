@@ -318,7 +318,7 @@ class InventoryAdjustment(Base):
     variant_id: Mapped[int | None] = mapped_column(ForeignKey("product_variants.id", ondelete="CASCADE"), nullable=True)
     actor_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id", ondelete="SET NULL"), nullable=True)
-    reason: Mapped[str] = mapped_column(String(16))  # create | edit | order | cancel | return | import
+    reason: Mapped[str] = mapped_column(String(16))  # create | edit | order | cancel | rto | return | import
     change: Mapped[int] = mapped_column(Integer)
     quantity: Mapped[int] = mapped_column(Integer)  # stock after the change
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)

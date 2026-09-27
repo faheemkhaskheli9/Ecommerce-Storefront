@@ -251,6 +251,8 @@ Numbering continues v1 section 7.
   numbers.
 - The number is shown only to that store's staff and follows the store's
   retention period.
+- The "refused" count is the `returned_to_origin` order status (shipped orders
+  the courier brought back), tracked separately from `cancelled`.
 
 ## 8. UX requirements
 

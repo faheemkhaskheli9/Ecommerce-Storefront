@@ -153,8 +153,8 @@ def update_order_status(slug: str, order_number: str, status: str | None = None,
                         courier: str | None = Query(None, max_length=60), tracking_number: str | None = Query(None, max_length=80),
                         user: User = Depends(current_user), db: Session = Depends(get_db)):
     transitions = {"unconfirmed": {"confirmed", "cancelled"}, "pending": {"confirmed", "cancelled"},
-                   "confirmed": {"packed", "cancelled"}, "packed": {"shipped", "cancelled"}, "shipped": {"completed"},
-                   "completed": set(), "cancelled": set()}
+                   "confirmed": {"packed", "cancelled"}, "packed": {"shipped", "cancelled"}, "shipped": {"completed", "returned_to_origin"},
+                   "completed": set(), "cancelled": set(), "returned_to_origin": set()}
     if status is None and payment_status is None and courier is None and tracking_number is None:
         raise HTTPException(422, "Provide a status, payment_status, courier or tracking_number")
     if status is not None and status not in transitions:
@@ -172,8 +172,9 @@ def update_order_status(slug: str, order_number: str, status: str | None = None,
     if payment_status and payment_status != order.payment_status:
         # Advance/balance receipts are bank transfers the merchant verifies by hand; no gateway confirms them.
         old = order.payment_status
-        if status == "cancelled" or old == "cancelled":
-            raise HTTPException(409, "A cancelled order cannot be marked as paid")
+        # A refused parcel collected no cash, so it is frozen like a cancelled order.
+        if status in {"cancelled", "returned_to_origin"} or old == "cancelled":
+            raise HTTPException(409, "A cancelled or returned order cannot be marked as paid")
         allowed = PAYMENT_TRANSITIONS.get(old, set()) | (PAYMENT_CORRECTIONS.get(old, set()) if role == "owner" else set())
         if payment_status not in allowed:
             raise HTTPException(409, f"Payment cannot move from {old} to {payment_status}")
@@ -183,6 +184,8 @@ def update_order_status(slug: str, order_number: str, status: str | None = None,
         audit(db, store, user, f"order.payment_updated:{old}->{payment_status}", "order", order.order_number)
     if status != order.status and status not in transitions[order.status]:
         raise HTTPException(409, f"An order cannot move from {order.status} to {status}")
+    if status == "returned_to_origin" and status != order.status and "record_payments" not in ROLE_PERMISSIONS[role]:
+        raise HTTPException(403, "Only the owner or a manager can mark a parcel as returned by the courier")
     # None = leave unchanged; blank after strip = clear.
     tracking_before = (order.courier, order.tracking_number)
     if courier is not None:

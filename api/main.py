@@ -57,6 +57,7 @@ ROLE_PERMISSIONS = {
     "support": {"manage_orders", "manage_messages"},
 }
 PAYMENT_TRANSITIONS = {"pending": {"partially_paid", "paid"}, "partially_paid": {"paid"}}
+RESTOCK_REASONS = {"cancelled": "cancel", "returned_to_origin": "rto"}  # status -> inventory ledger reason
 # Undoing a mistaken receipt is owner-only so staff cannot quietly reopen a balance they already confirmed.
 PAYMENT_CORRECTIONS = {"paid": {"partially_paid", "pending"}, "partially_paid": {"pending"}}
 # scope -> (max attempts, window seconds)
@@ -429,27 +430,28 @@ def restock_order_items(db: Session, store: Store, order: Order, reason: str, ac
 
 
 def apply_order_status(db: Session, store: Store, order: Order, status: str, actor: User | None) -> None:
-    """Move an already-validated order to status: restock on cancel, settle payment, audit, notify. Caller commits."""
-    if status == "cancelled" and order.status != "cancelled":
-        restock_order_items(db, store, order, "cancel", actor)
+    """Move an already-validated order to status: restock on cancel/RTO, settle payment, audit, notify. Caller commits."""
+    if status in RESTOCK_REASONS and order.status != status:
+        restock_order_items(db, store, order, RESTOCK_REASONS[status], actor)
     changed = status != order.status
     order.status = status
     # Settle COD only on the transition into completed, so an owner's later correction on a completed order sticks.
     if changed and status == "completed" and order.payment_method == "cash_on_delivery" and order.payment_status != "paid":
         audit(db, store, actor, f"order.payment_updated:{order.payment_status}->paid", "order", order.order_number)
         order.payment_status = "paid"
-    if status == "cancelled" and order.payment_status == "pending":
+    if status in RESTOCK_REASONS and order.payment_status == "pending":
         audit(db, store, actor, "order.payment_updated:pending->cancelled", "order", order.order_number)
         order.payment_status = "cancelled"
     if changed:
         audit(db, store, actor, "order.status_changed", "order", order.order_number)
-        db.add(Notification(store_id=store.id, order_id=order.id, kind="order_status", title=f"Order #{order.order_number} updated", body=f"Order status changed to {status}.", is_read=False))
-        tracking = "".join(f"\n{label}: {value}" for label, value in (("Courier", order.courier), ("Tracking number", order.tracking_number)) if value)
-        queue_email(db, f"order:{order.order_number}:status:{status}", order.buyer_email,
-                    f"Order {order.order_number} update",
-                    f"Hello {order.buyer_name},\n\nYour order from {store.name} is now {status}. Sign in to contact the store if you have questions."
-                    + (f"\n{tracking}" if tracking else ""),
-                    store.id)
+        db.add(Notification(store_id=store.id, order_id=order.id, kind="order_status", title=f"Order #{order.order_number} updated", body="Parcel returned by the courier; stock put back." if status == "returned_to_origin" else f"Order status changed to {status}.", is_read=False))
+        if status != "returned_to_origin":  # no buyer email for a refused parcel
+            tracking = "".join(f"\n{label}: {value}" for label, value in (("Courier", order.courier), ("Tracking number", order.tracking_number)) if value)
+            queue_email(db, f"order:{order.order_number}:status:{status}", order.buyer_email,
+                        f"Order {order.order_number} update",
+                        f"Hello {order.buyer_name},\n\nYour order from {store.name} is now {status}. Sign in to contact the store if you have questions."
+                        + (f"\n{tracking}" if tracking else ""),
+                        store.id)
 
 
 def client_ip(request: Request) -> str:
