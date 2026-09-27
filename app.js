@@ -58,8 +58,7 @@ async function api(path, options = {}) {
 }
 function renderProducts(container, items, filter = '', merchant = false) {
   const matches = items.filter(p => `${p.name} ${p.category}`.toLowerCase().includes(filter.toLowerCase()));
-  const t = tenant?.low_stock_threshold || 0;
-  const isLow = p => t > 0 && (p.variants?.length ? p.variants.some(v => v.inventory < t) : p.inventory < t);
+  const isLow = p => { const t = p.low_stock_threshold ?? tenant?.low_stock_threshold ?? 0; return t > 0 && (p.variants?.length ? p.variants.some(v => v.inventory < t) : p.inventory < t); };
   container.innerHTML = matches.length ? matches.map(p => `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : `<div class="product-art art-tote"><span class="art-object"></span></div>`}</div><div class="product-details"><div class="product-name" title="${safe(p.name)}">${safe(p.name)}</div><div class="product-category">${safe(p.category)} · ${p.inventory} in stock${merchant && isLow(p) ? ' · <b>Low stock</b>' : ''}</div><div class="product-price">${money(p.price)}</div>${merchant ? `<div class="product-actions"><button class="edit-product" data-product-id="${p.id}">Edit</button><button class="delete-product" data-product-id="${p.id}">Remove</button></div>` : ''}</div></article>`).join('') : `<div class="empty-products"><b>${filter ? 'No products match that search.' : 'Your shop is ready for its first product.'}</b>${filter ? 'Try another name or category.' : 'Add something you love to sell.'}</div>`;
 }
 function render() {
@@ -237,7 +236,7 @@ function openProduct(product = null) {
     $('#stock-history').innerHTML = `<b>Stock history</b><ul>${rows.map(r => `<li>${safe(new Date(r.created_at).toLocaleString())} · ${safe(r.reason)} ${safe(r.change > 0 ? `+${r.change}` : r.change)} → ${safe(r.quantity)}${r.variant_id ? ` · ${safe(variantName(r.variant_id) || 'Removed option')}` : ''} · ${safe(r.actor_email || (r.reason === 'cancel' ? 'Auto-cancel (unconfirmed)' : 'Shopper'))}${r.order_number ? ` · #${safe(r.order_number)}` : ''}</li>`).join('')}</ul>`;
     $('#stock-history').hidden = false;
   }).catch(() => {});
-  if (product) { for (const key of ['name','price','category','description','inventory']) $('#product-form').elements[key].value = product[key]; $('#product-form').elements.variants.value = (product.variants || []).map(v => [v.name, v.sku || '', v.price ?? '', v.inventory].join(' | ')).join('\n'); $('#image-preview').innerHTML = product.image_url ? `<img src="${safe(product.image_url)}" alt="Current product photo" />` : '<span>No product photo</span>'; $('#photo-remove').hidden = !product.image_url; }
+  if (product) { for (const key of ['name','price','category','description','inventory','low_stock_threshold']) $('#product-form').elements[key].value = product[key] ?? ''; $('#product-form').elements.variants.value = (product.variants || []).map(v => [v.name, v.sku || '', v.price ?? '', v.inventory].join(' | ')).join('\n'); $('#image-preview').innerHTML = product.image_url ? `<img src="${safe(product.image_url)}" alt="Current product photo" />` : '<span>No product photo</span>'; $('#photo-remove').hidden = !product.image_url; }
   else { $('#product-form').elements.variants.value = ''; $('#image-preview').innerHTML = '<span>Image preview</span>'; $('#photo-remove').hidden = true; }
   $('#product-dialog').showModal();
 }
@@ -522,7 +521,7 @@ $('#product-form').addEventListener('submit', async event => {
       if (price && (!Number.isFinite(priceOverride) || priceOverride <= 0)) throw new Error('Option prices must be greater than zero.');
       return { name, sku: sku || null, price: priceOverride, inventory: stock };
     });
-    const body = { name: form.get('name'), price: Number(form.get('price')), category: form.get('category'), description: form.get('description'), inventory: Number(form.get('inventory') || 0), image_key, published: true, variants };
+    const body = { name: form.get('name'), price: Number(form.get('price')), category: form.get('category'), description: form.get('description'), inventory: Number(form.get('inventory') || 0), low_stock_threshold: form.get('low_stock_threshold') === '' ? null : Number(form.get('low_stock_threshold')), image_key, published: true, variants };
     const product = await api(`/stores/${encodeURIComponent(tenant.slug)}/products${editingProductId ? `/${editingProductId}` : ''}`, { method: editingProductId ? 'PUT' : 'POST', body: JSON.stringify(body) });
     if (editingProductId) products = products.map(item => item.id === product.id ? product : item); else { products.unshift(product); productsTotal++; }
     render(); $('#product-dialog').close(); notify(editingProductId ? 'Product updated.' : 'Product saved and published.'); editingProductId = null;

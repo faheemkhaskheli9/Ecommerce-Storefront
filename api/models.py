@@ -72,6 +72,7 @@ class Product(Base):
     category: Mapped[str] = mapped_column(String(80), default="Other")
     price: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     inventory: Mapped[int] = mapped_column(Integer, default=0)
+    low_stock_threshold: Mapped[int | None] = mapped_column(Integer, nullable=True)  # None = store's level
     image_key: Mapped[str | None] = mapped_column(String(180), nullable=True)
     pending_image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     published: Mapped[bool] = mapped_column(Boolean, default=True)

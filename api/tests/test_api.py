@@ -858,6 +858,23 @@ def test_low_stock_threshold_defaults_off_and_is_owner_only(client):
     assert "low_stock_threshold" not in client.get(f"/stores/{shop['slug']}").json()
 
 
+def test_product_low_stock_threshold_overrides_store_level(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    set_threshold(client, owner, shop["slug"], 3)
+    quiet = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Quiet mug", "price": "9.00", "inventory": 5, "low_stock_threshold": 0}).json()
+    eager = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Eager mug", "price": "9.00", "inventory": 10, "low_stock_threshold": 8}).json()
+    assert quiet["low_stock_threshold"] == 0 and eager["low_stock_threshold"] == 8
+    buy(client, shop["slug"], quiet["id"], 4, 1)  # 5 -> 1 crosses the store's 3, but this product opted out
+    assert low_stock_alerts(client) == ([], [])
+    buy(client, shop["slug"], eager["id"], 3, 2)  # 10 -> 7 is above the store's 3, below the product's 8
+    notes, _ = low_stock_alerts(client)
+    assert len(notes) == 1 and "Eager mug: 7 left" in notes[0].body
+    items = client.get(f"/stores/{shop['slug']}/catalog").json()["items"]
+    assert items and all("low_stock_threshold" not in p for p in items)
+    assert client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Bad mug", "price": "9.00", "low_stock_threshold": -1}).status_code == 422
+
+
 def test_low_stock_alert_batches_two_crossing_lines_into_one_order_alert(client):
     owner = merchant(client)
     shop = store(client, owner)
