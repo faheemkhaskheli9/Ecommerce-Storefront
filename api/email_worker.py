@@ -39,7 +39,7 @@ def send_email(recipient: str, subject: str, body: str) -> None:
     message = EmailMessage()
     message["From"] = sender
     message["To"] = recipient
-    message["Subject"] = subject
+    message["Subject"] = " ".join(subject.split())  # a CR/LF makes EmailMessage raise; covers rows queued before names were cleaned
     message.set_content(body)
     port = int(os.getenv("SMTP_PORT", "587"))
     timeout = float(os.getenv("SMTP_TIMEOUT_SECONDS", "15"))

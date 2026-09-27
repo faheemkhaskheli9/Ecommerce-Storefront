@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from database import SessionLocal, get_db
 from email_worker import cancel_cart_reminders, cart_reminder_key, email_hash
 from models import AbandonedCart, AbuseReport, AuditLog, AuthAttempt, CallSignal, CartReminderSuppression, CartUnsubscribeToken, Conversation, Customer, CustomerAddress, CustomerFavorite, CustomerToken, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, PasswordResetToken, Product, ProductVariant, ReturnRequest, Review, Store, StoreMember, StorefrontEvent, User
-from schemas import AbuseReportCreate, AbuseReportResolution, CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, CustomerAddressInput, CustomerRegister, EmailVerificationConfirm, FavoritesInput, MediaUploadRequest, MessageCreate, OrderCancelRequest, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, ReturnRequestCreate, ReturnResolution, ReviewCreate, ReviewReply, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, SuspensionUpdate, normalize_phone, strip_controls
+from schemas import AbuseReportCreate, AbuseReportResolution, CartSave, CartUnsubscribe, CommerceSettingsUpdate, ConversationStart, Credentials, CustomerAddressInput, CustomerRegister, EmailVerificationConfirm, FavoritesInput, MediaUploadRequest, MessageCreate, OrderCancelRequest, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, PasswordResetConfirm, PasswordResetRequest, ProductCreate, ProductUpdate, ProductVariantInput, ReturnRequestCreate, ReturnResolution, ReviewCreate, ReviewReply, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StorefrontEventCreate, StoreUpdate, SuspensionUpdate, normalize_phone, one_line, strip_controls
 import media
 import uuid
 
@@ -2406,7 +2406,7 @@ async def import_products(slug: str, request: Request, user: User = Depends(curr
     for number, row in enumerate(rows, start=2):
         row = {str(k).strip().lower(): (v or "").strip() for k, v in row.items() if k}
         try:
-            name = row.get("name", "")
+            name = one_line(row.get("name", ""))
             price = Decimal(row.get("price", ""))
             inventory = int(row.get("inventory", ""))
             if len(name) < 2 or len(name) > 120 or price <= 0 or price > Decimal("99999999.99") or inventory < 0 or inventory > 1000000:
