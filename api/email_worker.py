@@ -202,6 +202,9 @@ def queue_cart_reminder(db: Session, cart: AbandonedCart, now: datetime, app_url
 
 
 def main() -> None:
+    # Imported here, not at module scope, so the worker only builds the web app's module graph when it actually starts.
+    from main import check_public_app_url
+    check_public_app_url()
     last_sweep = last_cart_sweep = 0.0
     while True:
         if time.monotonic() - last_sweep >= SWEEP_SECONDS:

@@ -37,7 +37,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="Marketday Storefront API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Marketday Storefront API", version="1.0.0", lifespan=lifespan)
 origins = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:8788,http://127.0.0.1:8788,http://localhost:8000").split(",") if origin.strip()]
 PASSWORD_ITERATIONS = 260_000
 SESSION_DAYS = 30
@@ -60,6 +60,14 @@ AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-e
                     "report-ip": (10, 3600), "admin-reauth": (5, 900)}
 
 
+def check_public_app_url():
+    """Email, share and product-feed links are absolute, so a missing PUBLIC_APP_URL points shoppers at localhost. Shared with the email worker."""
+    if os.getenv("ENVIRONMENT", "development").lower() != "production":
+        return
+    if not os.getenv("PUBLIC_APP_URL", "").startswith("https://"):
+        raise RuntimeError("Production requires PUBLIC_APP_URL to be an https:// URL")
+
+
 def check_production_config():
     if os.getenv("ENVIRONMENT", "development").lower() != "production":
         return
@@ -67,6 +75,7 @@ def check_production_config():
         raise RuntimeError("Production requires a MEDIA_SIGNING_KEY with at least 32 bytes")
     if not origins or "*" in origins or any(origin.startswith("http://") or "localhost" in origin for origin in origins):
         raise RuntimeError("Production ALLOWED_ORIGINS must contain explicit HTTPS origins")
+    check_public_app_url()
 
 
 @app.middleware("http")
@@ -290,7 +299,7 @@ def validate_variant_options(variants) -> None:
 @app.get("/health")
 def health(db: Session = Depends(get_db)):
     db.execute(text("SELECT 1"))
-    return {"status": "ok", "database": "ready"}
+    return {"status": "ok", "database": "ready", "version": app.version}
 
 
 @app.get("/config/calls")
