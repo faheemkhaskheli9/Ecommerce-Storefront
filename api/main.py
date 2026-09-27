@@ -2521,9 +2521,10 @@ def platform_admin(request: Request, user: User = Depends(current_user), db: Ses
     """Gate and access log for every /admin route. 404, so the console never advertises itself to tenant users."""
     if not user.email_verified_at or user.email.lower() not in platform_admin_emails():
         raise HTTPException(404, "Not found")
-    target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    # Path only, never the query string: /admin/search?q= carries the buyer email the responses deliberately mask,
+    # and the audit trail is readable at /admin/audit-logs, so keeping it there would hand the address straight back.
     db.add(AuditLog(store_id=None, actor_user_id=user.id, action="admin.access",
-                    resource_type=request.method, resource_id=target[:80]))
+                    resource_type=request.method, resource_id=request.url.path[:80]))
     db.commit()  # logged before the handler runs, so a failed or denied attempt is still on the record
     return user
 

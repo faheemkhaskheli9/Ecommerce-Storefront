@@ -165,3 +165,21 @@ def test_every_admin_access_and_change_is_logged_away_from_the_tenant(client, ad
     with client.test_session_factory() as db:
         assert db.scalars(select(AuditLog.action).where(AuditLog.store_id.is_not(None),
                                                         AuditLog.action.like("admin.%"))).all() == []
+
+
+def test_the_access_log_does_not_store_what_the_admin_searched_for(client, admin, shop):
+    """Search responses mask buyer emails, so the access log must not hand the same address back in full."""
+    merchant_headers, created = shop
+    placed = client.post(f"/stores/{created['slug']}/orders", json={
+        "buyer_name": "Ada Lovelace", "buyer_email": "ada@example.com", "buyer_phone": "+12025550101",
+        "delivery_address": "12 Analytical Way", "items": [{"product_id": 1, "quantity": 1}]})
+    assert placed.status_code == 201, placed.text
+    assert client.get("/admin/search?q=ada@example.com", headers=admin).status_code == 200
+
+    logs = client.get("/admin/audit-logs", headers=admin).json()
+    searched = [row for row in logs if row["resource_id"].startswith("/admin/search")]
+    assert searched, "the search itself must still be on the record"
+    assert all("ada@example.com" not in row["resource_id"] for row in searched)
+    with client.test_session_factory() as db:
+        stored = db.scalars(select(AuditLog.resource_id).where(AuditLog.action == "admin.access")).all()
+    assert all("ada@example.com" not in (value or "") for value in stored)
