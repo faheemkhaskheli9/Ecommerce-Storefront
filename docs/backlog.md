@@ -20,6 +20,12 @@ v1.0.0 release (plan: `docs/IMPLEMENTATION_PLAN.md`; acceptance criteria in each
 - [x] #54 [P1] v1: sync docs, release checklist and changelog for 1.0.0 (issue comments still unposted — needs the owner)
 - [x] #55 [P2] Sort catalog by the lowest buyable price, including variants
 
+v2 M0, foundation, release 1.1 (plan: `docs/PLAN-v2.md`; spec: `docs/PRD-v2.md`):
+
+- [x] #57 [P1] v2 M0: split api/main.py into routers by area
+- [ ] #58 [P2] v2 M0: call the email worker the background worker in docs and Render
+- [ ] #59 [P1] v2 M0: structured checkout address fields on orders and saved addresses
+
 Blocked / deferred:
 
 - #56 [P0] v1 owner steps — needs the owner, not an autonomous run. Decided 2026-09-27:
