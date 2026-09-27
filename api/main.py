@@ -4,6 +4,8 @@ import csv
 import io
 import ipaddress
 import json
+import logging
+import traceback
 import urllib.parse
 import urllib.request
 import os
@@ -16,7 +18,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, Request
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from html import escape
 from pydantic import ValidationError
 from sqlalchemy import and_, func, or_, select, text
@@ -30,8 +32,17 @@ from schemas import AbuseReportCreate, AbuseReportResolution, CartSave, CartUnsu
 import media
 import uuid
 
+logger = logging.getLogger("marketday")
+
+
+def configure_logging() -> None:
+    """One basicConfig per process; shared with the email worker. Never log message bodies or exception text - both carry buyer data."""
+    logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
+
 @asynccontextmanager
 async def lifespan(_app):
+    configure_logging()
     # Checked at server startup, not import, so the email worker can import this module without web-only secrets.
     check_production_config()
     yield
@@ -80,6 +91,8 @@ def check_production_config():
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
+    # Generated, never taken from a client header: a caller-supplied id could carry newlines and forge log lines.
+    request.state.request_id = uuid.uuid4().hex[:12]
     origin = request.headers.get("origin")
     allowed_origin = origin in origins
     if origin and not allowed_origin:
@@ -103,7 +116,21 @@ async def security_headers(request: Request, call_next):
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     if request.url.path.startswith("/auth/") or (request.url.path.startswith("/stores/") and request.url.path.count("/") > 2):
         response.headers.setdefault("Cache-Control", "no-store")
+    response.headers["X-Request-Id"] = request.state.request_id
     return response
+
+
+@app.exception_handler(Exception)
+async def log_unhandled_error(request: Request, error: Exception):
+    """Logs where a 500 came from and hands the caller a generic body with the same id to quote."""
+    request_id = getattr(request.state, "request_id", "-")
+    frames = traceback.extract_tb(error.__traceback__)
+    # Type and code location only: str(error) can carry buyer data (a SQLAlchemy error prints its statement parameters).
+    where = f"{os.path.basename(frames[-1].filename)}:{frames[-1].lineno}" if frames else "unknown"
+    route = request.scope.get("route")
+    logger.error("unhandled error method=%s route=%s request_id=%s error=%s at=%s",
+                 request.method, getattr(route, "path", "unmatched"), request_id, type(error).__name__, where)
+    return JSONResponse({"detail": "Internal server error", "request_id": request_id}, status_code=500)
 
 
 def utcnow():
@@ -1104,6 +1131,7 @@ def place_order(slug: str, data: OrderCreate, request: Request, db: Session = De
     alert_low_stock(db, store, owner_email or "", low, f"low-stock:order:{order.order_number}")
     record_auth_attempts(db, *keys)  # records only placed orders, in the order's transaction
     db.refresh(order)
+    logger.info("order placed store=%s order=%s", store.id, order.order_number)
     return order_receipt(order, f"Order received. The store will contact you to confirm before shipping. {payment_note}")
 
 
@@ -1201,7 +1229,7 @@ def cancel_stale_unconfirmed_orders(db: Session, now: datetime | None = None) ->
             cancelled += len(stale)
         except Exception as error:
             db.rollback()
-            print(f"Unconfirmed order sweep failed for store {store_id}: {type(error).__name__}", flush=True)
+            logger.error("unconfirmed order sweep failed store=%s error=%s", store_id, type(error).__name__)
     return cancelled
 
 

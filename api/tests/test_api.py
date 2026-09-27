@@ -1,5 +1,6 @@
 import csv
 import io
+import logging
 import media
 import json
 import os
@@ -4123,3 +4124,59 @@ def test_a_rejected_return_neither_restocks_nor_refunds(client):
     assert client.patch(path, headers=owner, json={"restock": True}).status_code == 409
     assert stock(client, slug) == 1
     assert track(client, slug, number, buyer)["return"]["resolution"] == "Worn beyond our policy."
+
+
+def test_unhandled_error_is_logged_with_route_and_request_id_but_no_pii(client, monkeypatch, caplog):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    def boom(slug, db):
+        # The exception text carries buyer data on purpose: nothing from it may reach the log line.
+        raise RuntimeError("buyer@example.com +923000000001 9 Main Street")
+
+    monkeypatch.setattr(api_main, "public_store_or_404", boom)
+    with caplog.at_level(logging.ERROR, logger="marketday"):
+        with TestClient(api_main.app, raise_server_exceptions=False) as raw:
+            response = raw.get(f"/stores/{slug}")
+    assert response.status_code == 500
+    body = response.json()
+    assert body["detail"] == "Internal server error" and body["request_id"]
+    assert "method=GET route=/stores/{slug}" in caplog.text
+    assert f"request_id={body['request_id']}" in caplog.text
+    assert "error=RuntimeError at=test_api.py:" in caplog.text  # the raising frame, not the handler's
+    for secret in ("buyer@example.com", "+923000000001", "9 Main Street"):
+        assert secret not in caplog.text
+
+
+def test_order_placement_logs_the_store_and_number_only(client, caplog):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug)
+    with caplog.at_level(logging.INFO, logger="marketday"):
+        placed = cod_order(client, slug, item["id"])
+    assert f"order={placed['order_number']}" in caplog.text
+    for secret in ("buyer1@example.com", "+923000000001", "9 Main Street", "Buyer Name"):
+        assert secret not in caplog.text
+
+
+def test_email_failures_log_retries_then_the_give_up_without_the_recipient(client, monkeypatch, caplog):
+    monkeypatch.setattr(email_worker, "SessionLocal", client.test_session_factory)
+    monkeypatch.setattr(email_worker, "send_email", mock.Mock(side_effect=RuntimeError("550 shopper@example.com rejected")))
+    with client.test_session_factory() as db:
+        # The invite key embeds the invited address, the worst case for an event key in a log line.
+        db.add(EmailOutbox(event_key="team:1:shopper@example.com:manager", recipient="shopper@example.com",
+                           subject="You were added", body="Sign in to help manage the shop."))
+        db.commit()
+    with caplog.at_level(logging.WARNING, logger="marketday.email"):
+        assert email_worker.deliver_one() is True
+        assert "email delivery retrying" in caplog.text and "attempt=1" in caplog.text
+        with client.test_session_factory() as db:
+            row = db.scalar(select(EmailOutbox))
+            row.attempts, row.next_attempt_at = email_worker.MAX_ATTEMPTS - 1, datetime.now(timezone.utc) - timedelta(hours=1)
+            db.commit()
+        assert email_worker.deliver_one() is True
+    with client.test_session_factory() as db:
+        assert db.scalar(select(EmailOutbox.status)) == "failed"
+    gave_up = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert len(gave_up) == 1 and "gave up" in gave_up[0].getMessage()
+    assert "event=team:1:<email>:manager" in caplog.text
+    assert "shopper@example.com" not in caplog.text
