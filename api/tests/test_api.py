@@ -4081,6 +4081,35 @@ def test_buyer_can_cancel_only_their_unconfirmed_unpaid_order_and_stock_returns(
         assert db.scalar(select(func.count(InventoryAdjustment.id)).where(InventoryAdjustment.reason == "cancel")) == 1
 
 
+@pytest.fixture
+def returns_on(monkeypatch):
+    monkeypatch.setenv("RETURNS_ENABLED", "1")
+
+
+def test_returns_are_off_by_default_even_with_a_saved_window(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug)
+    set_commerce(client, owner, slug, return_window_days=30)
+    number, buyer = completed_order(client, owner, slug, item)
+    public = client.get(f"/stores/{slug}").json()
+    assert public["returns_enabled"] is False and public["return_window_days"] == 30  # the setting is kept, not wiped
+    refused = request_return(client, slug, number, buyer)
+    assert refused.status_code == 409 and "does not accept returns" in refused.json()["detail"]
+    assert track(client, slug, number, buyer)["returns_open"] is False
+
+
+def test_returns_switch_reopens_the_saved_window(client, returns_on):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug)
+    set_commerce(client, owner, slug, return_window_days=30)
+    number, buyer = completed_order(client, owner, slug, item)
+    assert client.get(f"/stores/{slug}").json()["returns_enabled"] is True
+    assert track(client, slug, number, buyer)["returns_open"] is True
+    assert request_return(client, slug, number, buyer).status_code == 201
+
+
 def request_return(client, slug, number, buyer, **extra):
     return client.post(f"/stores/{slug}/orders/{number}/return",
                        json={"email": buyer["buyer_email"], "phone": buyer["buyer_phone"], "reason": "damaged", **extra})
@@ -4093,7 +4122,7 @@ def track(client, slug, number, buyer):
     return result.json()
 
 
-def test_buyer_returns_need_a_published_window_a_completed_order_and_no_duplicate(client):
+def test_buyer_returns_need_a_published_window_a_completed_order_and_no_duplicate(client, returns_on):
     owner = merchant(client)
     slug = store(client, owner)["slug"]
     item = product(client, owner, slug, inventory=5)
@@ -4128,7 +4157,7 @@ def test_buyer_returns_need_a_published_window_a_completed_order_and_no_duplicat
         assert db.scalar(select(func.count(InventoryAdjustment.id)).where(InventoryAdjustment.reason == "return")) == 0
 
 
-def test_a_return_request_after_the_window_closes_is_refused(client):
+def test_a_return_request_after_the_window_closes_is_refused(client, returns_on):
     owner = merchant(client)
     slug = store(client, owner)["slug"]
     item = product(client, owner, slug)
@@ -4142,7 +4171,7 @@ def test_a_return_request_after_the_window_closes_is_refused(client):
     assert track(client, slug, number, buyer)["returns_open"] is False
 
 
-def test_merchant_approves_a_return_restocks_once_and_moves_the_refund_on_its_own_track(client):
+def test_merchant_approves_a_return_restocks_once_and_moves_the_refund_on_its_own_track(client, returns_on):
     owner = merchant(client)
     slug = store(client, owner)["slug"]
     item = product(client, owner, slug, inventory=2)
@@ -4183,7 +4212,7 @@ def test_merchant_approves_a_return_restocks_once_and_moves_the_refund_on_its_ow
         assert db.scalar(select(func.count(EmailOutbox.id)).where(EmailOutbox.event_key.like(f"return:{return_id}:%"))) == 3
 
 
-def test_a_rejected_return_neither_restocks_nor_refunds(client):
+def test_a_rejected_return_neither_restocks_nor_refunds(client, returns_on):
     owner = merchant(client)
     slug = store(client, owner)["slug"]
     item = product(client, owner, slug, inventory=2)

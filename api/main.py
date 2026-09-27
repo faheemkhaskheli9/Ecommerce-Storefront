@@ -45,6 +45,7 @@ async def lifespan(_app):
     configure_logging()
     # Checked at server startup, not import, so the email worker can import this module without web-only secrets.
     check_production_config()
+    logger.info("startup returns_enabled=%s", returns_enabled())
     yield
 
 
@@ -256,6 +257,7 @@ def store_payload(store: Store):
               "analytics_enabled": bool(store.analytics_enabled),
               "unconfirmed_cancel_hours": store.unconfirmed_cancel_hours or 0,
               "return_window_days": store.return_window_days or 0, "return_policy": store.return_policy or "",
+              "returns_enabled": returns_enabled(),
               "custom_domain": store.custom_domain or "", "domain_verified": bool(store.custom_domain and not store.domain_verification_token),
               "advance_mode": store.advance_mode or "off", "advance_value": float(store.advance_value or 0),
               "advance_min_order_total": float(store.advance_min_order_total or 0), "advance_payment_instructions": store.advance_payment_instructions or "",
@@ -1689,11 +1691,16 @@ RETURN_REASONS = {"damaged": "Arrived damaged", "wrong_item": "Wrong item sent",
 REFUND_TRANSITIONS = {"none": {"pending"}, "pending": {"refunded"}, "refunded": set()}
 
 
+def returns_enabled() -> bool:
+    """Returns are held back from 1.0: off platform-wide unless RETURNS_ENABLED is set. Saved windows are kept."""
+    return os.getenv("RETURNS_ENABLED", "").lower() in {"1", "true", "yes"}
+
+
 def return_window_close(store: Store, order: Order) -> datetime | None:
     """When returns close for an order, or None when the shop takes none. Counted from the order date, which is
     the date on the buyer's receipt; no completion date is recorded.
     ponytail: switch to a completion date if shops complain the window burns while an order is still in transit."""
-    days = store.return_window_days or 0
+    days = (store.return_window_days or 0) if returns_enabled() else 0
     return as_utc(order.created_at) + timedelta(days=days) if days > 0 else None
 
 
