@@ -245,7 +245,7 @@ function showCall(type) {
   if (!activeConversationId) return notify('Select a customer conversation before starting a call.');
   callId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   remoteRecordingConsent = false; recordingConsentPending = false; $('#record-consent').checked = false;
-  const dialog = $('#call-dialog'); $('#call-title').textContent = type === 'video' ? 'Video call' : 'Audio call';
+  const dialog = $('#call-dialog'); $('#call-title').textContent = type === 'video' ? 'Video call (beta)' : 'Audio call (beta)';
   $('#local-video').classList.remove('show'); $('#call-placeholder').style.display = 'grid'; $('#call-status').textContent = 'Ready to connect · tap to join';
   $('#recording-note').textContent = ''; $('#record-call').disabled = true; $('#record-call').classList.remove('recording'); $('#record-call span').textContent = 'Start recording';
   dialog.dataset.type = type; dialog.dataset.role = 'offer'; dialog._incomingOffer = null; dialog.showModal();
