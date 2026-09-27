@@ -14,7 +14,7 @@ ordered queue autonomous sessions pull from — one item per run, top first.
 v1.0.0 release (plan: `docs/IMPLEMENTATION_PLAN.md`; acceptance criteria in each issue):
 
 - [x] #50 [P0] v1: require HTTPS PUBLIC_APP_URL in production and report version in /health
-- [ ] #51 [P0] v1: log unhandled errors, orders and email failures without PII
+- [x] #51 [P0] v1: log unhandled errors, orders and email failures without PII
 - [ ] #52 [P0] v1: pre-release verification, code review and security audit of unverified commits
 - [ ] #53 [P1] v1: purge old storefront events and stale rate-limit and call rows
 - [ ] #54 [P1] v1: sync docs, release checklist and changelog for 1.0.0
