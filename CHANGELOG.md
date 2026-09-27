@@ -16,7 +16,8 @@ owner's steps (see `docs/RELEASE_CHECKLIST.md`).
 - Per-shop catalog with merchant-defined categories, per-option SKU/price/stock, and
   product photos uploaded straight to Cloudflare R2 through a short-lived signed URL.
 - Orders view with status updates, a courier and tracking number per order, in-app
-  notifications, and low-stock alerts by notification and email.
+  notifications, and low-stock alerts by notification and email, at a store-wide level
+  that each product can override.
 - An inventory ledger recording every stock change (create, edit, order, cancel, return,
   import) with who made it and the resulting quantity.
 - Validated CSV catalog import and product/order CSV export.
@@ -44,7 +45,8 @@ owner's steps (see `docs/RELEASE_CHECKLIST.md`).
 - Order tracking by order number, email and phone; an emailed link listing all orders at
   that shop; buyer cancellation of an unconfirmed, unpaid order with stock restored.
 - Returns inside a store-published return window, with approve/reject, an optional
-  restock, and a refund state tracked apart from the order.
+  restock, and a refund state tracked apart from the order. Off in 1.0: the code ships
+  but stays dormant until `RETURNS_ENABLED` is set.
 - Optional buyer accounts per shop: password sign-in, persistent order history, saved
   delivery addresses that prefill checkout, guest orders claimed after email
   confirmation, and a wishlist that merges from the browser at sign-in.
@@ -79,10 +81,11 @@ owner's steps (see `docs/RELEASE_CHECKLIST.md`).
 
 ### Known limits
 
-- No online payments: checkout is cash on delivery, and refunds for a return are recorded
-  by hand rather than sent to a provider.
-- No TURN service, so calls may fail on restrictive networks; calls and messages need
-  both parties online.
+- No online payments: checkout is cash on delivery.
+- Returns are off platform-wide (`RETURNS_ENABLED` unset); saved return windows and
+  policies are kept for when they are turned on.
+- Calls are labelled beta: there is no TURN service, so they may fail on restrictive
+  networks; calls and messages need both parties online.
 - Retention deletion runs only when the store's retention action is called, and there is
   no export before delete.
 - Custom domains and DNS are not provisioned automatically; images referenced by URL in a

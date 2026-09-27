@@ -858,6 +858,23 @@ def test_low_stock_threshold_defaults_off_and_is_owner_only(client):
     assert "low_stock_threshold" not in client.get(f"/stores/{shop['slug']}").json()
 
 
+def test_product_low_stock_threshold_overrides_store_level(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    set_threshold(client, owner, shop["slug"], 3)
+    quiet = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Quiet mug", "price": "9.00", "inventory": 5, "low_stock_threshold": 0}).json()
+    eager = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Eager mug", "price": "9.00", "inventory": 10, "low_stock_threshold": 8}).json()
+    assert quiet["low_stock_threshold"] == 0 and eager["low_stock_threshold"] == 8
+    buy(client, shop["slug"], quiet["id"], 4, 1)  # 5 -> 1 crosses the store's 3, but this product opted out
+    assert low_stock_alerts(client) == ([], [])
+    buy(client, shop["slug"], eager["id"], 3, 2)  # 10 -> 7 is above the store's 3, below the product's 8
+    notes, _ = low_stock_alerts(client)
+    assert len(notes) == 1 and "Eager mug: 7 left" in notes[0].body
+    items = client.get(f"/stores/{shop['slug']}/catalog").json()["items"]
+    assert items and all("low_stock_threshold" not in p for p in items)
+    assert client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Bad mug", "price": "9.00", "low_stock_threshold": -1}).status_code == 422
+
+
 def test_low_stock_alert_batches_two_crossing_lines_into_one_order_alert(client):
     owner = merchant(client)
     shop = store(client, owner)
@@ -3570,7 +3587,7 @@ def test_catalog_filters_by_variant_option(client):
     # An option only offered by an unpublished product must not leak, nor list it.
     assert ids(option="tiny") == set()
     public = client.get(f"/stores/{shop['slug']}").json()
-    assert public["options"] == ["Small", "large"] and public["price_range"] == ["10.00", "10.00"]
+    assert public["options"] == ["large", "Small"] and public["price_range"]  # case-blind, same on every database == ["10.00", "10.00"]
     # Sorted listings take the same filters.
     assert [item["id"] for item in catalog(client, shop["slug"], option="large", sort="name")["items"]] == [shirt["id"], socks["id"]]
 
@@ -4064,6 +4081,35 @@ def test_buyer_can_cancel_only_their_unconfirmed_unpaid_order_and_stock_returns(
         assert db.scalar(select(func.count(InventoryAdjustment.id)).where(InventoryAdjustment.reason == "cancel")) == 1
 
 
+@pytest.fixture
+def returns_on(monkeypatch):
+    monkeypatch.setenv("RETURNS_ENABLED", "1")
+
+
+def test_returns_are_off_by_default_even_with_a_saved_window(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug)
+    set_commerce(client, owner, slug, return_window_days=30)
+    number, buyer = completed_order(client, owner, slug, item)
+    public = client.get(f"/stores/{slug}").json()
+    assert public["returns_enabled"] is False and public["return_window_days"] == 30  # the setting is kept, not wiped
+    refused = request_return(client, slug, number, buyer)
+    assert refused.status_code == 409 and "does not accept returns" in refused.json()["detail"]
+    assert track(client, slug, number, buyer)["returns_open"] is False
+
+
+def test_returns_switch_reopens_the_saved_window(client, returns_on):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug)
+    set_commerce(client, owner, slug, return_window_days=30)
+    number, buyer = completed_order(client, owner, slug, item)
+    assert client.get(f"/stores/{slug}").json()["returns_enabled"] is True
+    assert track(client, slug, number, buyer)["returns_open"] is True
+    assert request_return(client, slug, number, buyer).status_code == 201
+
+
 def request_return(client, slug, number, buyer, **extra):
     return client.post(f"/stores/{slug}/orders/{number}/return",
                        json={"email": buyer["buyer_email"], "phone": buyer["buyer_phone"], "reason": "damaged", **extra})
@@ -4076,7 +4122,7 @@ def track(client, slug, number, buyer):
     return result.json()
 
 
-def test_buyer_returns_need_a_published_window_a_completed_order_and_no_duplicate(client):
+def test_buyer_returns_need_a_published_window_a_completed_order_and_no_duplicate(client, returns_on):
     owner = merchant(client)
     slug = store(client, owner)["slug"]
     item = product(client, owner, slug, inventory=5)
@@ -4111,7 +4157,7 @@ def test_buyer_returns_need_a_published_window_a_completed_order_and_no_duplicat
         assert db.scalar(select(func.count(InventoryAdjustment.id)).where(InventoryAdjustment.reason == "return")) == 0
 
 
-def test_a_return_request_after_the_window_closes_is_refused(client):
+def test_a_return_request_after_the_window_closes_is_refused(client, returns_on):
     owner = merchant(client)
     slug = store(client, owner)["slug"]
     item = product(client, owner, slug)
@@ -4125,7 +4171,7 @@ def test_a_return_request_after_the_window_closes_is_refused(client):
     assert track(client, slug, number, buyer)["returns_open"] is False
 
 
-def test_merchant_approves_a_return_restocks_once_and_moves_the_refund_on_its_own_track(client):
+def test_merchant_approves_a_return_restocks_once_and_moves_the_refund_on_its_own_track(client, returns_on):
     owner = merchant(client)
     slug = store(client, owner)["slug"]
     item = product(client, owner, slug, inventory=2)
@@ -4166,7 +4212,7 @@ def test_merchant_approves_a_return_restocks_once_and_moves_the_refund_on_its_ow
         assert db.scalar(select(func.count(EmailOutbox.id)).where(EmailOutbox.event_key.like(f"return:{return_id}:%"))) == 3
 
 
-def test_a_rejected_return_neither_restocks_nor_refunds(client):
+def test_a_rejected_return_neither_restocks_nor_refunds(client, returns_on):
     owner = merchant(client)
     slug = store(client, owner)["slug"]
     item = product(client, owner, slug, inventory=2)

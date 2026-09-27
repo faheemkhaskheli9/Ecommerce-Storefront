@@ -58,8 +58,7 @@ async function api(path, options = {}) {
 }
 function renderProducts(container, items, filter = '', merchant = false) {
   const matches = items.filter(p => `${p.name} ${p.category}`.toLowerCase().includes(filter.toLowerCase()));
-  const t = tenant?.low_stock_threshold || 0;
-  const isLow = p => t > 0 && (p.variants?.length ? p.variants.some(v => v.inventory < t) : p.inventory < t);
+  const isLow = p => { const t = p.low_stock_threshold ?? tenant?.low_stock_threshold ?? 0; return t > 0 && (p.variants?.length ? p.variants.some(v => v.inventory < t) : p.inventory < t); };
   container.innerHTML = matches.length ? matches.map(p => `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" />` : `<div class="product-art art-tote"><span class="art-object"></span></div>`}</div><div class="product-details"><div class="product-name" title="${safe(p.name)}">${safe(p.name)}</div><div class="product-category">${safe(p.category)} · ${p.inventory} in stock${merchant && isLow(p) ? ' · <b>Low stock</b>' : ''}</div><div class="product-price">${money(p.price)}</div>${merchant ? `<div class="product-actions"><button class="edit-product" data-product-id="${p.id}">Edit</button><button class="delete-product" data-product-id="${p.id}">Remove</button></div>` : ''}</div></article>`).join('') : `<div class="empty-products"><b>${filter ? 'No products match that search.' : 'Your shop is ready for its first product.'}</b>${filter ? 'Try another name or category.' : 'Add something you love to sell.'}</div>`;
 }
 function render() {
@@ -77,6 +76,7 @@ function render() {
   $('#product-currency').textContent = tenant.currency || 'USD';
   $('#feed-url').textContent = `${API}/stores/${encodeURIComponent(tenant.slug)}/feeds/meta.csv`;
   const settings = $('#settings-form');
+  $('#returns-settings').hidden = !tenant.returns_enabled;
   if (settings) for (const [key, value] of Object.entries({name:tenant.name, slug:tenant.slug, description:tenant.description, currency:tenant.currency || 'USD', shipping_fee:tenant.shipping_fee || 0, tax_rate:tenant.tax_rate || 0, discount_code:tenant.discount_code || '', discount_percent:tenant.discount_percent || 0, seo_title:tenant.seo_title || '', seo_description:tenant.seo_description || '', low_stock_threshold:tenant.low_stock_threshold || 0, retention_days:tenant.retention_days || 0, analytics_enabled:tenant.analytics_enabled === false ? 'off' : 'on', unconfirmed_cancel_hours:tenant.unconfirmed_cancel_hours || 0, return_window_days:tenant.return_window_days || 0, return_policy:tenant.return_policy || '', advance_mode:tenant.advance_mode || 'off', advance_value:tenant.advance_value || 0, advance_min_order_total:tenant.advance_min_order_total || 0, advance_payment_instructions:tenant.advance_payment_instructions || ''})) if (settings.elements[key]) settings.elements[key].value = value;
   loadNotifications().catch(() => {});
   loadAnalytics().catch(() => {});
@@ -237,7 +237,7 @@ function openProduct(product = null) {
     $('#stock-history').innerHTML = `<b>Stock history</b><ul>${rows.map(r => `<li>${safe(new Date(r.created_at).toLocaleString())} · ${safe(r.reason)} ${safe(r.change > 0 ? `+${r.change}` : r.change)} → ${safe(r.quantity)}${r.variant_id ? ` · ${safe(variantName(r.variant_id) || 'Removed option')}` : ''} · ${safe(r.actor_email || (r.reason === 'cancel' ? 'Auto-cancel (unconfirmed)' : 'Shopper'))}${r.order_number ? ` · #${safe(r.order_number)}` : ''}</li>`).join('')}</ul>`;
     $('#stock-history').hidden = false;
   }).catch(() => {});
-  if (product) { for (const key of ['name','price','category','description','inventory']) $('#product-form').elements[key].value = product[key]; $('#product-form').elements.variants.value = (product.variants || []).map(v => [v.name, v.sku || '', v.price ?? '', v.inventory].join(' | ')).join('\n'); $('#image-preview').innerHTML = product.image_url ? `<img src="${safe(product.image_url)}" alt="Current product photo" />` : '<span>No product photo</span>'; $('#photo-remove').hidden = !product.image_url; }
+  if (product) { for (const key of ['name','price','category','description','inventory','low_stock_threshold']) $('#product-form').elements[key].value = product[key] ?? ''; $('#product-form').elements.variants.value = (product.variants || []).map(v => [v.name, v.sku || '', v.price ?? '', v.inventory].join(' | ')).join('\n'); $('#image-preview').innerHTML = product.image_url ? `<img src="${safe(product.image_url)}" alt="Current product photo" />` : '<span>No product photo</span>'; $('#photo-remove').hidden = !product.image_url; }
   else { $('#product-form').elements.variants.value = ''; $('#image-preview').innerHTML = '<span>Image preview</span>'; $('#photo-remove').hidden = true; }
   $('#product-dialog').showModal();
 }
@@ -245,7 +245,7 @@ function showCall(type) {
   if (!activeConversationId) return notify('Select a customer conversation before starting a call.');
   callId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   remoteRecordingConsent = false; recordingConsentPending = false; $('#record-consent').checked = false;
-  const dialog = $('#call-dialog'); $('#call-title').textContent = type === 'video' ? 'Video call' : 'Audio call';
+  const dialog = $('#call-dialog'); $('#call-title').textContent = type === 'video' ? 'Video call (beta)' : 'Audio call (beta)';
   $('#local-video').classList.remove('show'); $('#call-placeholder').style.display = 'grid'; $('#call-status').textContent = 'Ready to connect · tap to join';
   $('#recording-note').textContent = ''; $('#record-call').disabled = true; $('#record-call').classList.remove('recording'); $('#record-call span').textContent = 'Start recording';
   dialog.dataset.type = type; dialog.dataset.role = 'offer'; dialog._incomingOffer = null; dialog.showModal();
@@ -360,7 +360,8 @@ async function loadReturns() {
     const page = await api(`/stores/${encodeURIComponent(slug)}/returns?status=all`);
     if (tenant?.slug !== slug) return;
     $('#returns-list').innerHTML = page.items.length ? page.items.map(r => `<article class="order-row"><div><b>Order #${safe(r.order_number)} · ${safe(returnReasons[r.reason] || r.reason)}</b><small>${safe(r.buyer_name)} · ${money(r.total)} · ${new Date(r.created_at).toLocaleString()} · ${safe(r.status)}${r.refund_status === 'none' ? '' : ` · refund ${safe(r.refund_status)}`}${r.restocked ? ' · stock returned' : ''}</small>${r.notes ? `<small>${safe(r.notes)}</small>` : ''}<form class="return-form" data-return-id="${r.id}"><label>Note for the buyer<textarea name="resolution" maxlength="500" rows="2">${safe(r.resolution)}</textarea></label>${r.status === 'requested' ? '<label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="restock" style="width:auto" /> Put the items back in stock</label>' : ''}<small role="status"></small></form></div><div>${r.status === 'requested' ? '<button class="button secondary" data-return-action="approved">Approve</button> <button class="button secondary" data-return-action="rejected">Reject</button>' : ''}${r.status === 'approved' && r.refund_status === 'none' ? '<button class="button secondary" data-return-action="refund-pending">Refund owed</button>' : ''}${r.status === 'approved' && r.refund_status === 'pending' ? '<button class="button secondary" data-return-action="refunded">Mark refunded</button>' : ''}</div></article>`).join('') : '<p class="field-hint">No return requests yet.</p>';
-    $('#returns-panel').hidden = false;
+    // Returns are off in 1.0: show the panel only while old requests are still left to resolve.
+    $('#returns-panel').hidden = !tenant.returns_enabled && !page.items.length;
   } catch { $('#returns-panel').hidden = true; }
 }
 $('#returns-list').addEventListener('click', async event => {
@@ -522,7 +523,7 @@ $('#product-form').addEventListener('submit', async event => {
       if (price && (!Number.isFinite(priceOverride) || priceOverride <= 0)) throw new Error('Option prices must be greater than zero.');
       return { name, sku: sku || null, price: priceOverride, inventory: stock };
     });
-    const body = { name: form.get('name'), price: Number(form.get('price')), category: form.get('category'), description: form.get('description'), inventory: Number(form.get('inventory') || 0), image_key, published: true, variants };
+    const body = { name: form.get('name'), price: Number(form.get('price')), category: form.get('category'), description: form.get('description'), inventory: Number(form.get('inventory') || 0), low_stock_threshold: form.get('low_stock_threshold') === '' ? null : Number(form.get('low_stock_threshold')), image_key, published: true, variants };
     const product = await api(`/stores/${encodeURIComponent(tenant.slug)}/products${editingProductId ? `/${editingProductId}` : ''}`, { method: editingProductId ? 'PUT' : 'POST', body: JSON.stringify(body) });
     if (editingProductId) products = products.map(item => item.id === product.id ? product : item); else { products.unshift(product); productsTotal++; }
     render(); $('#product-dialog').close(); notify(editingProductId ? 'Product updated.' : 'Product saved and published.'); editingProductId = null;

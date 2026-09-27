@@ -45,6 +45,7 @@ async def lifespan(_app):
     configure_logging()
     # Checked at server startup, not import, so the email worker can import this module without web-only secrets.
     check_production_config()
+    logger.info("startup returns_enabled=%s", returns_enabled())
     yield
 
 
@@ -225,9 +226,13 @@ def public_store_or_404(slug: str, db: Session) -> Store:
     return store
 
 
+def stock_threshold(store: Store, product: Product) -> int:
+    return (store.low_stock_threshold or 0) if product.low_stock_threshold is None else product.low_stock_threshold
+
+
 def product_payload(product: Product):
     return {"id": product.id, "name": product.name, "description": product.description, "category": product.category,
-            "price": float(product.price), "inventory": product.inventory, "image_url": media.public_url(product.image_key) if product.image_key else None,
+            "price": float(product.price), "inventory": product.inventory, "low_stock_threshold": product.low_stock_threshold, "image_url": media.public_url(product.image_key) if product.image_key else None,
             "image_key": product.image_key, "pending_image_url": product.pending_image_url, "published": product.published,
             "variants": [{"id": v.id, "name": v.name, "sku": v.sku, "price": float(v.price) if v.price is not None else None, "inventory": v.inventory} for v in product.variants]}
 
@@ -236,6 +241,7 @@ def public_product_payload(product: Product):
     result = product_payload(product)
     result.pop("image_key", None)
     result.pop("pending_image_url", None)
+    result.pop("low_stock_threshold", None)
     for variant in result["variants"]:
         variant.pop("sku", None)
     return result
@@ -251,6 +257,7 @@ def store_payload(store: Store):
               "analytics_enabled": bool(store.analytics_enabled),
               "unconfirmed_cancel_hours": store.unconfirmed_cancel_hours or 0,
               "return_window_days": store.return_window_days or 0, "return_policy": store.return_policy or "",
+              "returns_enabled": returns_enabled(),
               "custom_domain": store.custom_domain or "", "domain_verified": bool(store.custom_domain and not store.domain_verification_token),
               "advance_mode": store.advance_mode or "off", "advance_value": float(store.advance_value or 0),
               "advance_min_order_total": float(store.advance_min_order_total or 0), "advance_payment_instructions": store.advance_payment_instructions or "",
@@ -309,9 +316,9 @@ def alert_low_stock(db: Session, store: Store, owner_email: str, items: list[tup
     lines = "\n".join(f"- {label}: {left} left" for label, left in items)
     title = f"Low stock: {items[0][0]}" + (f" and {len(items) - 1} more" if len(items) > 1 else "")
     db.add(Notification(store_id=store.id, kind="low_stock", title=title[:160],
-                        body=f"Stock fell below your alert level of {store.low_stock_threshold}.\n{lines}"))
+                        body=f"Stock fell below your alert level.\n{lines}"))
     queue_email(db, event_key, owner_email, f"Low stock at {store.name}",
-                f"These items fell below your alert level of {store.low_stock_threshold}:\n{lines}\n\nSign in to Marketday to restock.", store.id)
+                f"These items fell below your alert level:\n{lines}\n\nSign in to Marketday to restock.", store.id)
 
 
 def validate_variant_options(variants) -> None:
@@ -527,10 +534,11 @@ def public_store(slug: str, db: Session = Depends(get_db)):
     for key in ("advance_mode", "advance_value", "advance_min_order_total", "advance_payment_instructions"):
         result.pop(key, None)
     # Products are paged through /stores/{slug}/catalog; only the filter options ride along here.
-    result["categories"] = list(db.scalars(select(Product.category).distinct().where(
-        Product.store_id == store.id, Product.published.is_(True), Product.category != "").order_by(Product.category)))
-    result["options"] = list(db.scalars(select(ProductVariant.name).distinct().join(Product).where(
-        Product.store_id == store.id, Product.published.is_(True)).order_by(ProductVariant.name)))
+    # Sorted here, not in SQL: ORDER BY follows the database collation, so SQLite and PostgreSQL disagree on case.
+    result["categories"] = sorted(db.scalars(select(Product.category).distinct().where(
+        Product.store_id == store.id, Product.published.is_(True), Product.category != "")), key=str.casefold)
+    result["options"] = sorted(db.scalars(select(ProductVariant.name).distinct().join(Product).where(
+        Product.store_id == store.id, Product.published.is_(True))), key=str.casefold)
     result["price_range"] = [str(value) for value in db.execute(select(func.min(Product.price), func.max(Product.price)).where(
         Product.store_id == store.id, Product.published.is_(True))).one() if value is not None]
     return result
@@ -993,7 +1001,7 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
     record_stock(db, store.id, product, "edit", product.inventory - before_product, user)
     for variant in product.variants:
         record_stock(db, store.id, variant, "edit", variant.inventory - before_variants.get(variant.id, 0), user)
-    threshold = store.low_stock_threshold or 0
+    threshold = stock_threshold(store, product)
     low = [(f"{product.name} — {v.name}", v.inventory) for v in product.variants
            if v.id in before_variants and before_variants[v.id] >= threshold > v.inventory]
     if not product.variants and before_product >= threshold > product.inventory:
@@ -1100,11 +1108,11 @@ def place_order(slug: str, data: OrderCreate, request: Request, db: Session = De
     advance_due = advance_due_for(store, total)
     instructions = (store.advance_payment_instructions or "") if advance_due > 0 else ""
     order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone, delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="unconfirmed", payment_method="cash_on_delivery", payment_status="pending", advance_due=advance_due, advance_instructions=instructions)
-    threshold = store.low_stock_threshold or 0
     low = []
     moved = []
     for (product_id, variant_id), quantity in quantities.items():
         product = by_id[product_id]
+        threshold = stock_threshold(store, product)
         variant = by_variant.get(variant_id) if variant_id is not None else None
         label = f"{product.name} — {variant.name}" if variant else product.name
         order.items.append(OrderItem(product_id=product.id, variant_id=variant.id if variant else None, product_name=label, quantity=quantity, unit_price=line_prices[(product_id, variant_id)]))
@@ -1684,11 +1692,16 @@ RETURN_REASONS = {"damaged": "Arrived damaged", "wrong_item": "Wrong item sent",
 REFUND_TRANSITIONS = {"none": {"pending"}, "pending": {"refunded"}, "refunded": set()}
 
 
+def returns_enabled() -> bool:
+    """Returns are held back from 1.0: off platform-wide unless RETURNS_ENABLED is set. Saved windows are kept."""
+    return os.getenv("RETURNS_ENABLED", "").lower() in {"1", "true", "yes"}
+
+
 def return_window_close(store: Store, order: Order) -> datetime | None:
     """When returns close for an order, or None when the shop takes none. Counted from the order date, which is
     the date on the buyer's receipt; no completion date is recorded.
     ponytail: switch to a completion date if shops complain the window burns while an order is still in transit."""
-    days = store.return_window_days or 0
+    days = (store.return_window_days or 0) if returns_enabled() else 0
     return as_utc(order.created_at) + timedelta(days=days) if days > 0 else None
 
 

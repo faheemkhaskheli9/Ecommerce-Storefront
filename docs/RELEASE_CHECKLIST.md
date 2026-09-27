@@ -72,10 +72,11 @@ Use a throwaway merchant account and a throwaway buyer email on each environment
 - [ ] Review the completed order's product, then approve it and add a merchant reply —
       expected: the review is pending until approved, then the rating summary, headline,
       text and reply all show on the storefront card, and all three actions are audited.
-- [ ] Request a return on the completed order inside the return window, then approve it
-      with a restock and mark the refund refunded — expected: the buyer sees each state
-      on the tracking page, stock goes back up with a `return` ledger entry, and the
-      order's own status and payment status are unchanged.
+- [ ] Returns are off in 1.0 (`RETURNS_ENABLED` unset): look up the completed order —
+      expected: no "Return this order" form, a direct `POST .../return` gets 409, and
+      Store settings shows no Returns section.
+- [ ] Open the buyer's message dialog and the merchant chat — expected: the call buttons
+      are labelled beta, and a call between two browsers on the same network connects.
 - [ ] Export the products and orders CSVs and open `/stores/{slug}/feeds/meta.csv` —
       expected: the exports download, and the feed's `link` and `image_link` columns
       point at the production frontend and image origins, not localhost.
