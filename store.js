@@ -350,7 +350,7 @@ $('#cart-lines').addEventListener('click', event => { const button = event.targe
 $('#checkout-form').addEventListener('submit', async event => {
   event.preventDefault(); $('#checkout-error').textContent = '';
   const form = new FormData(event.currentTarget);
-  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), discount_code: form.get('discount_code').trim() || null, idempotency_key: nextOrderKey(), cart_token: localStorage.getItem(cartTokenKey()), items: cart.map(({ product_id, variant_id, quantity }) => ({ product_id, variant_id: variant_id || null, quantity })) };
+  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), ...addressParts(form), discount_code: form.get('discount_code').trim() || null, idempotency_key: nextOrderKey(), cart_token: localStorage.getItem(cartTokenKey()), items: cart.map(({ product_id, variant_id, quantity }) => ({ product_id, variant_id: variant_id || null, quantity })) };
   const button = $('#checkout-form button[type="submit"]'); button.disabled = true;
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
@@ -485,10 +485,13 @@ async function loadAccountOrders() {
   try { node.innerHTML = orderListHtml((await accountApi('/orders')).orders); }
   catch (error) { node.textContent = error.message; }
 }
+const ADDRESS_PARTS = ['country', 'region', 'city', 'postal_code'];
+// Optional structured parts from a FormData; blanks go as null so the API stores nothing.
+function addressParts(data) { return Object.fromEntries(ADDRESS_PARTS.map(f => [f, String(data.get(f) || '').trim() || null])); }
 async function loadAddresses() {
   try { addresses = (await accountApi('/addresses')).addresses; } catch { addresses = []; }
   $('#account-addresses').innerHTML = addresses.length
-    ? addresses.map(a => `<div class="cart-line"><span><b>${safe(a.label || a.recipient_name)}</b>${a.is_default ? ' · default' : ''}<br><small>${safe(a.recipient_name)} · ${safe(a.phone)}<br>${safe(a.address)}</small></span><span><button type="button" class="button secondary" data-edit="${a.id}">Edit</button> <button type="button" class="button secondary" data-remove="${a.id}">Delete</button></span></div>`).join('')
+    ? addresses.map(a => `<div class="cart-line"><span><b>${safe(a.label || a.recipient_name)}</b>${a.is_default ? ' · default' : ''}<br><small>${safe(a.recipient_name)} · ${safe(a.phone)}<br>${safe(a.address)}${ADDRESS_PARTS.some(f => a[f]) ? `<br>${[a.city, a.region, a.postal_code, a.country].filter(Boolean).map(safe).join(', ')}` : ''}</small></span><span><button type="button" class="button secondary" data-edit="${a.id}">Edit</button> <button type="button" class="button secondary" data-remove="${a.id}">Delete</button></span></div>`).join('')
     : '<div class="empty-products">No saved addresses yet.</div>';
 }
 function prefillCheckout() {
@@ -497,7 +500,11 @@ function prefillCheckout() {
   if (!preferred) return;
   if (!form.elements.buyer_name.value) form.elements.buyer_name.value = preferred.recipient_name;
   if (!form.elements.buyer_phone.value) form.elements.buyer_phone.value = preferred.phone;
-  if (!form.elements.delivery_address.value) form.elements.delivery_address.value = preferred.address;
+  if (!form.elements.delivery_address.value) {
+    // Copy the saved address as one unit, never mix its parts into a typed address.
+    form.elements.delivery_address.value = preferred.address;
+    for (const field of ADDRESS_PARTS) form.elements[field].value = preferred[field] ?? '';
+  }
 }
 $('#account-open').addEventListener('click', () => { $('#account-error').textContent = ''; $('#account-dialog').showModal(); });
 $('#account-close').addEventListener('click', () => $('#account-dialog').close());
@@ -558,7 +565,7 @@ $('#account-addresses').addEventListener('click', async event => {
     const address = addresses.find(a => a.id === Number(edit.dataset.edit)); if (!address) return;
     editingAddress = address.id;
     const form = $('#address-form');
-    for (const field of ['label', 'recipient_name', 'phone', 'address']) form.elements[field].value = address[field];
+    for (const field of ['label', 'recipient_name', 'phone', 'address', ...ADDRESS_PARTS]) form.elements[field].value = address[field] ?? '';
     form.elements.is_default.checked = address.is_default;
     $('#address-submit').textContent = 'Update address';
     $('#address-cancel').hidden = false;
@@ -583,7 +590,7 @@ $('#address-form').addEventListener('submit', async event => {
   $('#address-error').textContent = ''; button.disabled = true;
   try {
     const body = { label: String(data.get('label') || '').trim(), recipient_name: String(data.get('recipient_name')).trim(),
-                   phone: String(data.get('phone')).trim(), address: String(data.get('address')).trim(), is_default: data.get('is_default') === 'on' };
+                   phone: String(data.get('phone')).trim(), address: String(data.get('address')).trim(), ...addressParts(data), is_default: data.get('is_default') === 'on' };
     await accountApi(editingAddress ? `/addresses/${editingAddress}` : '/addresses', { method: editingAddress ? 'PUT' : 'POST', body: JSON.stringify(body) });
     resetAddressForm();
     await loadAddresses();

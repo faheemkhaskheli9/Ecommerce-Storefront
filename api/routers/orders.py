@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session, joinedload
 from database import get_db
 from email_worker import cart_reminder_key, email_hash
 from models import AbandonedCart, EmailOutbox, Notification, Order, OrderHistoryToken, OrderItem, Product, ProductVariant, ReturnRequest, Store, User
-from schemas import OrderCancelRequest, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, strip_controls
+from schemas import ADDRESS_FIELDS, OrderCancelRequest, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, strip_controls
 import main
 from main import PAGE_LIMIT_DEFAULT, PAYMENT_CORRECTIONS, PAYMENT_TRANSITIONS, ROLE_PERMISSIONS, advance_due_for, alert_low_stock, audit, buyer_order_history, csv_response, current_user, find_customer_order, ip_bucket, keyset_page, logger, order_receipt, owner_store, queue_email, record_auth_attempts, record_order_lookup_attempt, record_stock, return_payload, return_window_close, review_display_name, stock_threshold, store_role, suspension_message, token_digest, utcnow, whatsapp_link
 
@@ -83,7 +83,7 @@ def place_order(slug: str, data: OrderCreate, request: Request, db: Session = De
     total = (taxable + tax + shipping).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     advance_due = advance_due_for(store, total)
     instructions = (store.advance_payment_instructions or "") if advance_due > 0 else ""
-    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone, delivery_address=data.delivery_address.strip(), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="unconfirmed", payment_method="cash_on_delivery", payment_status="pending", advance_due=advance_due, advance_instructions=instructions)
+    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone, delivery_address=data.delivery_address.strip(), **data.model_dump(include=set(ADDRESS_FIELDS)), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="unconfirmed", payment_method="cash_on_delivery", payment_status="pending", advance_due=advance_due, advance_instructions=instructions)
     low = []
     moved = []
     for (product_id, variant_id), quantity in quantities.items():
@@ -138,7 +138,7 @@ def merchant_orders(slug: str, limit: int = PAGE_LIMIT_DEFAULT, before_id: int |
     orders, next_id = keyset_page(db, select(Order).options(joinedload(Order.items)).where(Order.store_id == store.id), Order.id, limit, before_id)
     total = db.scalar(select(func.count(Order.id)).where(Order.store_id == store.id))
     return {"items": [{"order_number": order.order_number, "buyer_name": order.buyer_name, "buyer_email": order.buyer_email,
-             "address": order.delivery_address, "status": order.status, "total": float(order.total), "currency": order.currency,
+             "address": order.delivery_address, **{f: getattr(order, f) for f in ADDRESS_FIELDS}, "status": order.status, "total": float(order.total), "currency": order.currency,
              "payment_method": order.payment_method, "payment_status": order.payment_status,
              "courier": order.courier, "tracking_number": order.tracking_number,
              "buyer_phone": order.buyer_phone, "whatsapp_url": whatsapp_link(store, order) if order.status == "unconfirmed" else None,
@@ -298,9 +298,9 @@ def export_orders(slug: str, start_date: date | None = None, end_date: date | No
     if end_date:
         filters.append(Order.created_at < datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc))
     orders = db.scalars(select(Order).options(joinedload(Order.items)).where(*filters).order_by(Order.created_at.desc())).unique().all()
-    rows = [["order_number", "created_at", "status", "payment_method", "payment_status", "courier", "tracking_number", "buyer_name", "buyer_email", "buyer_phone", "delivery_address", "currency", "subtotal", "shipping", "tax", "discount", "total", "advance_due", "items"]]
+    rows = [["order_number", "created_at", "status", "payment_method", "payment_status", "courier", "tracking_number", "buyer_name", "buyer_email", "buyer_phone", "delivery_address", *ADDRESS_FIELDS, "currency", "subtotal", "shipping", "tax", "discount", "total", "advance_due", "items"]]
     rows.extend([[o.order_number, o.created_at.isoformat(), o.status, o.payment_method, o.payment_status, o.courier or "", o.tracking_number or "", o.buyer_name, o.buyer_email, o.buyer_phone,
-                  o.delivery_address, o.currency, o.subtotal, o.shipping, o.tax, o.discount, o.total, o.advance_due or 0,
+                  o.delivery_address, *(getattr(o, f) or "" for f in ADDRESS_FIELDS), o.currency, o.subtotal, o.shipping, o.tax, o.discount, o.total, o.advance_due or 0,
                   "; ".join(f"{i.product_name} x{i.quantity}" for i in o.items)] for o in orders])
     audit(db, store, user, "data.exported", "orders_csv", len(orders))
     db.commit()

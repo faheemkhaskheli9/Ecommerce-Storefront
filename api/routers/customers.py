@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from database import get_db
 from models import AuthAttempt, Customer, CustomerAddress, CustomerFavorite, CustomerToken, Order, Product
-from schemas import Credentials, CustomerAddressInput, CustomerRegister, EmailVerificationConfirm, FavoritesInput, PasswordResetConfirm, PasswordResetRequest, strip_controls
+from schemas import ADDRESS_FIELDS, Credentials, CustomerAddressInput, CustomerRegister, EmailVerificationConfirm, FavoritesInput, PasswordResetConfirm, PasswordResetRequest, strip_controls
 import main
 from main import address_payload, buyer_order_history, clear_other_defaults, current_customer, customer_payload, hash_password, ip_bucket, issue_customer_session, owned_address, queue_customer_verification, queue_email, record_auth_attempts, spend_customer_token, token_digest, utcnow, verify_password
 
@@ -143,7 +143,7 @@ def create_customer_address(slug: str, data: CustomerAddressInput, authorization
     if len(customer.addresses) >= 10:
         raise HTTPException(409, "You can save up to 10 addresses. Delete one first.")
     address = CustomerAddress(customer_id=customer.id, label=data.label, recipient_name=data.recipient_name,
-                              phone=data.phone, address=data.address,
+                              phone=data.phone, address=data.address, **data.model_dump(include=set(ADDRESS_FIELDS)),
                               is_default=data.is_default or not customer.addresses)
     db.add(address)
     db.flush()
@@ -161,6 +161,8 @@ def update_customer_address(slug: str, address_id: int, data: CustomerAddressInp
     address = owned_address(db, customer, address_id)
     address.label, address.recipient_name = data.label, data.recipient_name
     address.phone, address.address = data.phone, data.address
+    for f in ADDRESS_FIELDS:  # PUT is a full replace: omitted parts are cleared, like label
+        setattr(address, f, getattr(data, f))
     # The last remaining address stays the default; unsetting the only one would leave checkout nothing to prefill.
     address.is_default = data.is_default or len(customer.addresses) == 1
     if address.is_default:

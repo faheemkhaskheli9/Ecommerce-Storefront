@@ -4324,3 +4324,124 @@ def test_worker_purge_drops_old_events_and_stale_throttle_rows_but_keeps_recent_
     # Only rows older than the reporting window went, so the last 180 days of funnel counts are untouched.
     assert client.get(analytics, headers=owner, params=window).json()["funnel"] == inside_window
     assert client.get(analytics, headers=owner).json()["funnel"]["store_views"] == 2
+
+
+STRUCTURED = {"country": " pk ", "region": "Sindh", "city": "Karachi", "postal_code": "75500"}
+ADDRESS_PARTS = ("country", "region", "city", "postal_code")
+RECEIPT_KEYS = {"order_number", "status", "subtotal", "shipping", "tax", "discount", "total", "currency", "payment_method",
+                "payment_status", "advance_due", "advance_instructions", "message"}
+
+
+def merchant_order(client, owner, slug, order_number):
+    return next(o for o in client.get(f"/stores/{slug}/orders", headers=owner).json()["items"] if o["order_number"] == order_number)
+
+
+def test_checkout_stores_structured_address_and_merchant_list_returns_it(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    order = checkout(client, shop["slug"], item["id"], **STRUCTURED)
+    listed = merchant_order(client, owner, shop["slug"], order["order_number"])
+    assert {f: listed[f] for f in ADDRESS_PARTS} == {"country": "PK", "region": "Sindh", "city": "Karachi", "postal_code": "75500"}
+    assert listed["address"] == "9 Main Street"
+
+
+def test_checkout_without_structured_address_is_unchanged(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    order = checkout(client, shop["slug"], item["id"])
+    assert set(order) == RECEIPT_KEYS
+    listed = merchant_order(client, owner, shop["slug"], order["order_number"])
+    assert {f: listed[f] for f in ADDRESS_PARTS} == dict.fromkeys(ADDRESS_PARTS)
+    assert listed["address"] == "9 Main Street"
+    # The storefront form posts "" for untouched optional inputs; those store nothing.
+    blank = checkout(client, shop["slug"], item["id"], **dict.fromkeys(ADDRESS_PARTS, "  "))
+    assert set(blank) == RECEIPT_KEYS
+    listed = merchant_order(client, owner, shop["slug"], blank["order_number"])
+    assert {f: listed[f] for f in ADDRESS_PARTS} == dict.fromkeys(ADDRESS_PARTS)
+
+
+def test_checkout_rejects_bad_country_and_postal_code(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    base = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
+            "items": [{"product_id": item["id"], "quantity": 1}]}
+    url = f"/stores/{shop['slug']}/orders"
+    for country in ("Pakistan", "P1", "PKR", "ß"):  # "ß" would upper-case to a valid-looking "SS"
+        assert client.post(url, json={**base, "country": country}).status_code == 422, country
+    for postal_code in ("=1+2", "ﬁ1"):
+        assert client.post(url, json={**base, "postal_code": postal_code}).status_code == 422, postal_code
+    assert client.post(url, json={k: v for k, v in base.items() if k != "delivery_address"} | STRUCTURED).status_code == 422
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(Order)) == 0
+
+
+def test_orders_csv_export_includes_structured_address(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    with_parts = checkout(client, shop["slug"], item["id"], **STRUCTURED)["order_number"]
+    without = checkout(client, shop["slug"], item["id"])["order_number"]
+    header, *rows = list(csv.reader(io.StringIO(client.get(f"/stores/{shop['slug']}/exports/orders.csv", headers=owner).text.lstrip("﻿"))))
+    start = header.index("delivery_address") + 1
+    assert header[start:start + 4] == list(ADDRESS_PARTS)
+    by_number = {row[0]: row for row in rows}
+    assert by_number[with_parts][start:start + 4] == ["PK", "Sindh", "Karachi", "75500"]
+    assert by_number[without][start:start + 4] == ["", "", "", ""]
+
+
+def test_order_tracking_and_buyer_history_still_omit_address(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number = checkout(client, shop["slug"], item["id"], **STRUCTURED)["order_number"]
+    tracked = client.get(f"/stores/{shop['slug']}/orders/track", params={"order_number": number, "email": "buyer@example.com", "phone": "+923000000001"})
+    assert tracked.status_code == 200, tracked.text
+    assert not {"delivery_address", *ADDRESS_PARTS} & set(tracked.json())
+    assert client.post(f"/stores/{shop['slug']}/order-history/request", json={"email": "buyer@example.com"}).status_code == 202
+    history = client.post(f"/stores/{shop['slug']}/order-history", json={"token": history_token(client, "buyer@example.com")})
+    assert history.status_code == 200, history.text
+    assert not {"delivery_address", *ADDRESS_PARTS} & set(history.json()["orders"][0])
+
+
+def test_checkout_address_parts_reject_wrong_type_and_over_length(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])  # default inventory is 4: two 201s below plus two rejected 422s
+    base = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
+            "items": [{"product_id": item["id"], "quantity": 1}]}
+    url = f"/stores/{shop['slug']}/orders"
+    assert client.post(url, json={**base, "country": 92}).status_code == 422  # a number must not be coerced or crash the handler
+    assert client.post(url, json={**base, "region": ["Sindh"]}).status_code == 422
+    assert client.post(url, json={**base, "region": "A" * 100}).status_code == 201
+    assert client.post(url, json={**base, "region": "A" * 101}).status_code == 422
+    assert client.post(url, json={**base, "postal_code": "A" * 20}).status_code == 201
+    assert client.post(url, json={**base, "postal_code": "A" * 21}).status_code == 422
+
+
+def test_checkout_address_parts_normalise_whitespace_case_and_control_chars(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    order = checkout(client, shop["slug"], item["id"], postal_code=" sw1a  1aa ", city="\x07Lahore\x07")
+    listed = merchant_order(client, owner, shop["slug"], order["order_number"])
+    assert listed["postal_code"] == "SW1A 1AA"  # lower-cased, internal double space collapsed, upper-cased
+    assert listed["city"] == "Lahore"  # leading/trailing control characters dropped
+    order = checkout(client, shop["slug"], item["id"], city="New\tYork", postal_code="75\n500")
+    listed = merchant_order(client, owner, shop["slug"], order["order_number"])
+    assert (listed["city"], listed["postal_code"]) == ("New York", "75 500")  # whitespace controls separate words
+
+
+def test_orders_csv_export_neutralises_injection_in_address_parts(client):
+    """region/city carry no character pattern (unlike postal_code), so csv_text must defang them itself."""
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    number = checkout(client, shop["slug"], item["id"], region="-1+cmd", city="+SUM(1,1)")["order_number"]
+    header, *rows = list(csv.reader(io.StringIO(client.get(f"/stores/{shop['slug']}/exports/orders.csv", headers=owner).text.lstrip("﻿"))))
+    start = header.index("delivery_address") + 1
+    row = next(r for r in rows if r[0] == number)
+    assert row[start + 1] == "'-1+cmd"
+    assert row[start + 2] == "'+SUM(1,1)"

@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session, joinedload
 from database import SessionLocal, get_db
 from email_worker import cancel_cart_reminders
 from models import AbandonedCart, AuditLog, AuthAttempt, CartReminderSuppression, CartUnsubscribeToken, Conversation, Customer, CustomerAddress, CustomerToken, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Notification, Order, OrderLookupAttempt, Product, ProductVariant, ReturnRequest, Store, StoreMember, User
-from schemas import SuspensionUpdate, normalize_phone, strip_controls
+from schemas import ADDRESS_FIELDS, SuspensionUpdate, normalize_phone, strip_controls
 import media
 import uuid
 
@@ -676,7 +676,8 @@ def queue_customer_verification(db: Session, store: Store, customer: Customer) -
 
 def address_payload(address: CustomerAddress) -> dict:
     return {"id": address.id, "label": address.label, "recipient_name": address.recipient_name,
-            "phone": address.phone, "address": address.address, "is_default": address.is_default}
+            "phone": address.phone, "address": address.address, **{f: getattr(address, f) for f in ADDRESS_FIELDS},
+            "is_default": address.is_default}
 
 
 def owned_address(db: Session, customer: Customer, address_id: int) -> CustomerAddress:

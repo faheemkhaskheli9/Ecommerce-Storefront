@@ -87,7 +87,28 @@ class OrderLine(BaseModel):
     quantity: int = Field(gt=0, le=50)
 
 
-class OrderCreate(BaseModel):
+class AddressParts(BaseModel):
+    """Optional structured address parts shared by checkout and saved addresses; free-text address stays authoritative."""
+    country: str | None = Field(None, max_length=2, pattern=r"^[A-Z]{2}$")  # ISO 3166-1 alpha-2, format-checked only
+    region: str | None = Field(None, max_length=100)
+    city: str | None = Field(None, max_length=100)
+    postal_code: str | None = Field(None, max_length=20, pattern=r"^[A-Z0-9][A-Z0-9 -]*$")
+
+    @field_validator("country", "region", "city", "postal_code", mode="before")
+    @classmethod
+    def clean_part(cls, value, info):
+        if not isinstance(value, str):
+            return value
+        value = " ".join(strip_controls(value, keep="\t\n\r\v\f").split())  # whitespace controls become spaces
+        if info.field_name in {"country", "postal_code"} and value.isascii():  # "ß".upper() is "SS"; non-ASCII fails the pattern
+            value = value.upper()
+        return value or None
+
+
+ADDRESS_FIELDS = tuple(AddressParts.model_fields)
+
+
+class OrderCreate(AddressParts):
     buyer_name: str = Field(min_length=2, max_length=120)
     buyer_email: str = Field(min_length=5, max_length=254)
     buyer_phone: str = Field(min_length=7, max_length=40)
@@ -280,7 +301,7 @@ class FavoritesInput(BaseModel):
     merge: bool = False
 
 
-class CustomerAddressInput(BaseModel):
+class CustomerAddressInput(AddressParts):
     label: str = Field(default="", max_length=40)
     recipient_name: str = Field(min_length=2, max_length=120)
     phone: str = Field(min_length=7, max_length=40)
