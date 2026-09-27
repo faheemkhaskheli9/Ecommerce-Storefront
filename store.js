@@ -43,6 +43,9 @@ async function callIceServers() {
   catch { return [{urls:'stun:stun.l.google.com:19302'}]; }
 }
 const money = (value, currency) => new Intl.NumberFormat(undefined, { style: 'currency', currency: currency || store?.currency || 'USD', maximumFractionDigits: 2 }).format(Number(value || 0));
+// Every price a product can be bought at: only variants sell once it has any, and a variant with no
+// price of its own sells at the base price. Cards and the sort both read the lowest of these.
+const buyablePrices = p => (p.variants?.length ? p.variants.map(v => Number(v.price ?? p.price)) : [Number(p.price)]);
 const cartKey = () => `marketday:cart:${slug}`;
 const orderKey = () => `marketday:order-key:${slug}`;
 function nextOrderKey() {
@@ -190,7 +193,8 @@ function renderProducts() {
     const firstStock = variants.length ? variants[0].inventory : p.inventory;
     const choices = variants.length ? `<label class="variant-choice">Option<select data-variant-for="${p.id}">${variants.map(v => `<option value="${v.id}" data-stock="${v.inventory}">${safe(v.name)} · ${money(v.price ?? p.price)} · ${v.inventory} left</option>`).join('')}</select></label>` : '';
     const soldOut = variants.length ? variants.every(v => v.inventory < 1) : p.inventory < 1;
-    return `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" loading="lazy" decoding="async" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${firstStock < 5 && firstStock > 0 ? ` · only ${firstStock} left` : ''}</div><div class="product-price">${money(variants[0]?.price ?? p.price)}</div>${p.rating?.count ? `<details class="product-reviews" data-reviews-for="${p.id}"><summary><span aria-label="${p.rating.average} out of 5">${stars(p.rating.average)}</span> ${p.rating.count} review${p.rating.count === 1 ? '' : 's'}</summary><div></div></details>` : ''}${choices}<button class="buy-button" data-add="${p.id}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Sold out' : 'Add to bag'}</button><button type="button" class="share-button" data-save="${p.id}" aria-pressed="${favorites.has(p.id)}">${favorites.has(p.id) ? '♥ Saved' : '♡ Save'}</button><button type="button" class="share-button" data-share="${p.id}">Share</button></div></article>`;
+    const prices = buyablePrices(p), lowest = Math.min(...prices);
+    return `<article class="product-card"><div class="product-image">${p.image_url ? `<img src="${safe(p.image_url)}" alt="${safe(p.name)}" loading="lazy" decoding="async" />` : '<div class="product-art art-tote"><span class="art-object"></span></div>'}</div><div class="product-details"><div class="product-name">${safe(p.name)}</div><div class="product-category">${safe(p.category)}${firstStock < 5 && firstStock > 0 ? ` · only ${firstStock} left` : ''}</div><div class="product-price">${prices.some(value => value !== lowest) ? 'from ' : ''}${money(lowest)}</div>${p.rating?.count ? `<details class="product-reviews" data-reviews-for="${p.id}"><summary><span aria-label="${p.rating.average} out of 5">${stars(p.rating.average)}</span> ${p.rating.count} review${p.rating.count === 1 ? '' : 's'}</summary><div></div></details>` : ''}${choices}<button class="buy-button" data-add="${p.id}" ${soldOut ? 'disabled' : ''}>${soldOut ? 'Sold out' : 'Add to bag'}</button><button type="button" class="share-button" data-save="${p.id}" aria-pressed="${favorites.has(p.id)}">${favorites.has(p.id) ? '♥ Saved' : '♡ Save'}</button><button type="button" class="share-button" data-share="${p.id}">Share</button></div></article>`;
   }).join('') : '<div class="shop-error"><b>No products found.</b>Try another search or check back soon.</div>');
 }
 function renderCart() {
@@ -244,7 +248,7 @@ async function loadStore() {
   await loadFocused();
   const focused = focusedProduct;
   if (focused) {
-    const price = focused.variants?.[0]?.price ?? focused.price, inStock = focused.variants?.length ? focused.variants.some(v => v.inventory > 0) : focused.inventory > 0;
+    const price = Math.min(...buyablePrices(focused)), inStock = focused.variants?.length ? focused.variants.some(v => v.inventory > 0) : focused.inventory > 0;
     document.title = `${focused.name} · ${store.name}`;
     document.querySelector('meta[name="description"]').content = focused.description || `${focused.name} from ${store.name}`;
     const ld = document.createElement('script'); ld.type = 'application/ld+json';

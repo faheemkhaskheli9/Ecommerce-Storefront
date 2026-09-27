@@ -3245,19 +3245,33 @@ def test_sitemap_lists_published_product_urls(client, monkeypatch):
     assert f"product={hidden['id']}<" not in xml
 
 
-def test_product_share_page_uses_first_variant_price_in_offers_and_meta(client, monkeypatch):
+def test_product_share_page_uses_lowest_buyable_price_in_offers_and_meta(client, monkeypatch):
     monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example")
     owner = merchant(client)
     shop = store(client, owner)
+    # The dearest variant is listed first and the 25.00 base price is not buyable at all once variants
+    # exist, so only the lowest variant price is a price a shopper can pay.
     created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
         "name": "Cotton shirt", "price": "25.00", "inventory": 0,
-        "variants": [{"name": "Small", "price": "20.00", "inventory": 2}, {"name": "Large", "inventory": 1}],
+        "variants": [{"name": "Large", "price": "30.00", "inventory": 1}, {"name": "Small", "price": "20.00", "inventory": 2}],
     })
     assert created.status_code == 201, created.text
     body = client.get(f"/stores/{shop['slug']}/products/{created.json()['id']}/share").text
     assert '<meta property="product:price:amount" content="20.00">' in body
     ld = json.loads(body.split('<script type="application/ld+json">', 1)[1].split("</script>", 1)[0])
     assert ld["offers"]["price"] == "20.00"
+
+
+def test_product_share_page_falls_back_to_base_price_for_a_variant_without_one(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
+        "name": "Cotton shirt", "price": "12.00", "inventory": 0,
+        "variants": [{"name": "Large", "price": "30.00", "inventory": 1}, {"name": "Plain", "inventory": 2}],
+    })
+    assert created.status_code == 201, created.text
+    body = client.get(f"/stores/{shop['slug']}/products/{created.json()['id']}/share").text
+    assert '<meta property="product:price:amount" content="12.00">' in body
 
 
 def test_product_share_page_image_meta_is_absolute_url_with_summary_large_image(client, tmp_path, monkeypatch):
@@ -3430,7 +3444,48 @@ def test_catalog_sorts_by_name_and_price(client):
 
     assert order("name") == [a["id"], b["id"], b2["id"]]
     assert order("price") == [b["id"], b2["id"], a["id"]]
+    assert order("price_desc") == [a["id"], b["id"], b2["id"]]
     assert order("newest") == [b2["id"], a["id"], b["id"]]
+
+
+def test_catalog_price_sort_uses_lowest_variant_price(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    # A shop whose base prices are placeholders and whose variants carry the real ones. Sorting on the
+    # base price alone would read 1/2/3 and put these in exactly the wrong order.
+    dear = add_product(client, owner, shop["slug"], name="dear rug", price="1.00",
+                       variants=[{"name": "Large", "price": "90.00", "inventory": 2}, {"name": "Small", "price": "80.00", "inventory": 2}])
+    cheap = add_product(client, owner, shop["slug"], name="cheap cup", price="2.00",
+                        variants=[{"name": "Plain", "price": "5.00", "inventory": 2}])
+    # No price of its own, so this variant sells at the 3.00 base price.
+    mid = add_product(client, owner, shop["slug"], name="mid mug", price="30.00",
+                      variants=[{"name": "Default", "inventory": 2}, {"name": "Gift boxed", "price": "44.00", "inventory": 2}])
+    plain = add_product(client, owner, shop["slug"], name="plain plate", price="20.00")
+
+    def order(sort):
+        return [item["id"] for item in catalog(client, shop["slug"], sort=sort)["items"]]
+
+    assert order("price") == [cheap["id"], plain["id"], mid["id"], dear["id"]]
+    assert order("price_desc") == [dear["id"], mid["id"], plain["id"], cheap["id"]]
+    # Another store's cheaper products never enter this listing.
+    rival = store(client, merchant(client, email="rival@example.com"), slug="rival-goods", name="Rival Goods")
+    add_product(client, owner, shop["slug"], name="shared name", price="99.00")
+    assert order("price")[0] == cheap["id"] and len(order("price")) == 5
+    assert catalog(client, rival["slug"], sort="price")["items"] == []
+
+
+def test_catalog_price_sort_pages_without_repeats_or_gaps(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    # Two products share a lowest price, so the id tie-break is what keeps paging stable.
+    made = [add_product(client, owner, shop["slug"], name=f"item {n}", price="7.00",
+                        variants=[{"name": "One", "price": "7.00", "inventory": 1}])["id"] for n in range(5)]
+    seen, offset = [], 0
+    while offset is not None:
+        page = catalog(client, shop["slug"], sort="price", limit=2, offset=offset)
+        seen += [item["id"] for item in page["items"]]
+        offset = page["next_offset"]
+    assert seen == made
 
 
 def test_catalog_name_sort_is_case_insensitive(client):
