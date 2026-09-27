@@ -839,11 +839,22 @@ def store_products(slug: str, limit: int = PAGE_LIMIT_DEFAULT, before_id: int | 
 CATALOG_OFFSET_MAX = 5000
 
 
+def lowest_price_column():
+    """The lowest price a product can actually be bought at.
+
+    Checkout requires a variant once a product has any, so a variant-priced product never sells at its
+    base price; a variant with no price of its own does sell at the base price, hence the inner coalesce.
+    """
+    cheapest_variant = (select(func.min(func.coalesce(ProductVariant.price, Product.price)))
+                        .where(ProductVariant.product_id == Product.id).correlate(Product).scalar_subquery())
+    return func.coalesce(cheapest_variant, Product.price)
+
+
 @app.get("/stores/{slug}/catalog")
 def public_catalog(slug: str, q: str = Query("", max_length=100), category: str | None = Query(None, max_length=80), in_stock: bool = False,
                    min_price: Decimal | None = Query(None, ge=0), max_price: Decimal | None = Query(None, ge=0),
                    option: str | None = Query(None, max_length=80),
-                   sort: Literal["newest", "name", "price"] = "newest", before_id: int | None = None, offset: int = 0,
+                   sort: Literal["newest", "name", "price", "price_desc"] = "newest", before_id: int | None = None, offset: int = 0,
                    limit: int = PAGE_LIMIT_DEFAULT, ids: list[int] | None = Query(None), db: Session = Depends(get_db)):
     store = public_store_or_404(slug, db)
     conditions = [Product.store_id == store.id, Product.published.is_(True)]
@@ -883,9 +894,11 @@ def public_catalog(slug: str, q: str = Query("", max_length=100), category: str 
             raise HTTPException(422, f"offset must be between 0 and {CATALOG_OFFSET_MAX}")
         if not 1 <= limit <= PAGE_LIMIT_MAX:
             raise HTTPException(422, f"limit must be between 1 and {PAGE_LIMIT_MAX}")
-        # ponytail: price sort uses the base price while cards show the first variant's price; sort by min variant price if that confuses shoppers.
-        column = func.lower(Product.name) if sort == "name" else Product.price
-        rows = db.scalars(stmt.order_by(column, Product.id).offset(offset).limit(limit + 1)).all()
+        # ponytail: the correlated min cannot use ix_products_store_published_price, but offsets are capped
+        # at CATALOG_OFFSET_MAX; store a lowest_price column on the product if sorted pages get slow.
+        column = func.lower(Product.name) if sort == "name" else lowest_price_column()
+        order = column.desc() if sort == "price_desc" else column
+        rows = db.scalars(stmt.order_by(order, Product.id).offset(offset).limit(limit + 1)).all()
         products, next_id = rows[:limit], None
         next_offset = offset + limit if len(rows) > limit else None
     stats = {pid: (avg, n) for pid, avg, n in db.execute(
@@ -2469,8 +2482,8 @@ def product_share_page(slug: str, product_id: int, request: Request, db: Session
     image = media.public_url(product.image_key) if product.image_key else None
     variants = product.variants
     in_stock = any(v.inventory > 0 for v in variants) if variants else product.inventory > 0
-    # Mirrors the storefront card: first variant's price when set, else the product price.
-    price = f"{variants[0].price if variants and variants[0].price is not None else product.price:.2f}"
+    # Mirrors the storefront card and the price sort: the lowest price the product can be bought at.
+    price = f"{min((v.price if v.price is not None else product.price) for v in variants) if variants else product.price:.2f}"
     description = product.description or f"{product.name} from {store.name}"
     rating_avg, rating_count = db.execute(select(func.avg(Review.rating), func.count(Review.id)).where(
         Review.product_id == product.id, Review.store_id == store.id, Review.status == "approved")).one()

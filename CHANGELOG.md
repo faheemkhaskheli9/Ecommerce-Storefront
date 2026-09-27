@@ -31,8 +31,11 @@ owner's steps (see `docs/RELEASE_CHECKLIST.md`).
 ### Storefront and buyers
 
 - Public shop pages with server-side search, category, in-stock, price-range and option
-  filters, newest/name/price sorting, and keyset or offset paging, with the filter state
-  kept in the URL.
+  filters, newest/name/price sorting (both directions on price, ordered by the lowest
+  price a product can be bought at, so variant prices are respected), and keyset or offset
+  paging, with the filter state kept in the URL. Product cards, the share page's Open
+  Graph and JSON-LD offer, and the sort all quote that same lowest buyable price, shown as
+  "from X" when the variants differ.
 - Cash-on-delivery checkout in USD or PKR with product options, delivery fees, tax rates
   and discount codes, all totals computed on the server. Merchants can require an advance
   paid by bank transfer, Raast or wallet.
@@ -80,7 +83,6 @@ owner's steps (see `docs/RELEASE_CHECKLIST.md`).
   by hand rather than sent to a provider.
 - No TURN service, so calls may fail on restrictive networks; calls and messages need
   both parties online.
-- Sorting by price uses a product's base price only, ignoring variant prices.
 - Retention deletion runs only when the store's retention action is called, and there is
   no export before delete.
 - Custom domains and DNS are not provisioned automatically; images referenced by URL in a
