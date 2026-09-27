@@ -222,6 +222,8 @@ __marimo__/
 __pycache__/
 *.py[cod]
 *.db
+*.db.bak
+api/.local-media/
 .pytest_cache/
 .ruff_cache/
 dist/

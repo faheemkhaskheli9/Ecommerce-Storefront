@@ -1474,6 +1474,40 @@ def test_server_startup_still_rejects_weak_production_config(monkeypatch):
             pass
 
 
+def test_production_startup_requires_https_public_app_url(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("MEDIA_SIGNING_KEY", "k" * 32)
+    monkeypatch.setattr(api_main, "origins", ["https://shop.example"])
+    monkeypatch.delenv("PUBLIC_APP_URL", raising=False)
+    with pytest.raises(RuntimeError, match="PUBLIC_APP_URL"):
+        with TestClient(api_main.app):
+            pass
+    monkeypatch.setenv("PUBLIC_APP_URL", "http://shop.example")
+    with pytest.raises(RuntimeError, match="PUBLIC_APP_URL"):
+        with TestClient(api_main.app):
+            pass
+    monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example")
+    api_main.check_production_config()  # the guard is satisfied; a TestClient here would use the real database
+
+
+def test_worker_startup_requires_https_public_app_url(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.delenv("PUBLIC_APP_URL", raising=False)
+    with pytest.raises(RuntimeError, match="PUBLIC_APP_URL"):
+        email_worker.main()  # raises before the delivery loop starts
+
+
+def test_public_app_url_guard_is_off_outside_production(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.delenv("PUBLIC_APP_URL", raising=False)
+    api_main.check_public_app_url()
+
+
+def test_health_reports_version(client):
+    body = client.get("/health").json()
+    assert body == {"status": "ok", "database": "ready", "version": "1.0.0"}
+
+
 def test_auto_cancel_off_by_default_and_ignores_legacy_pending(client):
     owner = merchant(client)
     shop = store(client, owner)
