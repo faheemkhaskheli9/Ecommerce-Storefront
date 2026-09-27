@@ -56,6 +56,8 @@ services:
       - key: TURN_CREDENTIAL
         sync: false
 
+  # Background worker: email outbox, unconfirmed-order auto-cancel, cart reminders, hourly purge.
+  # The service keeps its v1 name - renaming a Blueprint service makes Render create a new one.
   - type: worker
     name: marketday-email-worker
     runtime: python

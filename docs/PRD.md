@@ -264,7 +264,7 @@ Core persisted entities:
 - Migrations: Alembic.
 - Media: Cloudflare R2 in production; local media folder in development.
 - Email: SMTP-backed database outbox worker.
-- Deployment: Render Blueprint provisions API service, email worker, and PostgreSQL.
+- Deployment: Render Blueprint provisions API service, background worker, and PostgreSQL.
 
 ## 11. API Surface
 

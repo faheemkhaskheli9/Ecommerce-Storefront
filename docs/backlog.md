@@ -23,7 +23,7 @@ v1.0.0 release (plan: `docs/IMPLEMENTATION_PLAN.md`; acceptance criteria in each
 v2 M0, foundation, release 1.1 (plan: `docs/PLAN-v2.md`; spec: `docs/PRD-v2.md`):
 
 - [x] #57 [P1] v2 M0: split api/main.py into routers by area
-- [ ] #58 [P2] v2 M0: call the email worker the background worker in docs and Render
+- [x] #58 [P2] v2 M0: call the email worker the background worker in docs and Render
 - [ ] #59 [P1] v2 M0: structured checkout address fields on orders and saved addresses
 
 Blocked / deferred:
