@@ -1,0 +1,93 @@
+# Changelog
+
+Notable changes per release. This project follows [Semantic Versioning](https://semver.org).
+
+## 1.0.0 — unreleased
+
+First release. The version is drafted here before the tag; tagging and deploying are the
+owner's steps (see `docs/RELEASE_CHECKLIST.md`).
+
+### Merchant
+
+- Registration, sign-in, 30-day revocable sessions, email verification, and emailed
+  one-time password reset.
+- Multiple shops per account, with store team members by email in owner, manager,
+  fulfillment and support roles.
+- Per-shop catalog with merchant-defined categories, per-option SKU/price/stock, and
+  product photos uploaded straight to Cloudflare R2 through a short-lived signed URL.
+- Orders view with status updates, a courier and tracking number per order, in-app
+  notifications, and low-stock alerts by notification and email.
+- An inventory ledger recording every stock change (create, edit, order, cancel, return,
+  import) with who made it and the resulting quantity.
+- Validated CSV catalog import and product/order CSV export.
+- Store profile, template and colour themes, editable search metadata, custom domains
+  claimed by a DNS TXT challenge, a sitemap, and a Meta/Google product feed CSV.
+- Dashboard analytics: completed sales and order totals, daily sales, top products,
+  most-viewed products, and a shopper funnel with bag-to-order and checkout completion
+  rates, counting orders from order records rather than browser events.
+- Audit entries for sensitive changes, and a per-store retention period for messages,
+  audit logs and analytics events.
+
+### Storefront and buyers
+
+- Public shop pages with server-side search, category, in-stock, price-range and option
+  filters, newest/name/price sorting, and keyset or offset paging, with the filter state
+  kept in the URL.
+- Cash-on-delivery checkout in USD or PKR with product options, delivery fees, tax rates
+  and discount codes, all totals computed on the server. Merchants can require an advance
+  paid by bank transfer, Raast or wallet.
+- Orders start unconfirmed; merchants confirm or reject them, and a store can auto-cancel
+  and restock orders left unconfirmed.
+- Order tracking by order number, email and phone; an emailed link listing all orders at
+  that shop; buyer cancellation of an unconfirmed, unpaid order with stock restored.
+- Returns inside a store-published return window, with approve/reject, an optional
+  restock, and a refund state tracked apart from the order.
+- Optional buyer accounts per shop: password sign-in, persistent order history, saved
+  delivery addresses that prefill checkout, guest orders claimed after email
+  confirmation, and a wishlist that merges from the browser at sign-in.
+- Verified product reviews from completed orders, with a rating, optional headline,
+  approve/reject moderation, a storefront rating summary, and a merchant reply beside the
+  review.
+- Order-verified private conversations with the shop, plus WebRTC audio/video calls with
+  consent-gated local recording.
+- Consent-based abandoned-cart email reminders, one per bag, with an unsubscribe link
+  that applies across every Marketday shop.
+- Shareable product links with Open Graph and Product/Offer JSON-LD for crawlers.
+- Anonymous storefront analytics keyed only to a per-tab UUID, with a per-store off
+  switch.
+
+### Platform and operations
+
+- Transactional email through a database outbox, with a worker that retries temporary
+  SMTP errors, runs the unconfirmed-order and abandoned-cart sweeps, and purges stale
+  analytics, rate-limit and call-signalling rows hourly.
+- Platform admin, support and abuse console at `admin.html` with re-authenticated
+  suspensions and its own audit trail, granted only by `PLATFORM_ADMIN_EMAILS`.
+- Rate limits on sign-in, registration, password reset, checkout, discount codes, order
+  lookup and analytics ingestion, storing only one-day HMAC digests of emails and IPs.
+- Production startup refuses to run without `ENVIRONMENT`, a strong
+  `MEDIA_SIGNING_KEY`, HTTPS `ALLOWED_ORIGINS` and an `https://` `PUBLIC_APP_URL`;
+  `/health` reports the running version.
+- stdlib logging to stdout (`LOG_LEVEL`) carrying no buyer data and no exception message;
+  every request gets an `X-Request-Id` that unhandled 500s are traced by.
+- Security headers, no-store on private resources, tenant scoping on every merchant and
+  customer route, Cloudflare Pages frontend build, Render Blueprint, and CI running the
+  tests on SQLite and PostgreSQL plus lint, a migration round trip and `pip-audit`.
+
+### Known limits
+
+- No online payments: checkout is cash on delivery, and refunds for a return are recorded
+  by hand rather than sent to a provider.
+- No TURN service, so calls may fail on restrictive networks; calls and messages need
+  both parties online.
+- Sorting by price uses a product's base price only, ignoring variant prices.
+- Retention deletion runs only when the store's retention action is called, and there is
+  no export before delete.
+- Custom domains and DNS are not provisioned automatically; images referenced by URL in a
+  CSV import are recorded, not downloaded.
+- Analytics count completed orders as sales; they are not settlement or payout reports.
+- Transactional email depends on SMTP credentials and a running worker; delivery is
+  retried eight times, then marked failed for operator follow-up.
+- Google AdSense is not enabled.
+
+Full detail is in `README.md` under "Current features" and "Known limits and next work".

@@ -321,24 +321,36 @@ Key endpoint groups:
 
 ### MVP Production Readiness
 
+Tracked in `docs/IMPLEMENTATION_PLAN.md`; the release steps are in `docs/RELEASE_CHECKLIST.md`.
+
 - Finalize deployment configuration for Render, Cloudflare Pages, R2, SMTP, and allowed origins.
 - Add production monitoring and alerting outside the repository.
 - Run full release smoke test and manual happy path before launch.
 - Validate backup and restore process.
 
+### Shipped since the first MVP
+
+- Email verification for merchant accounts; merchant team roles and staff permissions, with an owner-only Team section in Store settings.
+- CSV variant import and image URL capture; per-store retention period for messages, audit logs and analytics events.
+- Funnel event collection and API totals; the conversion funnel, most-viewed products, bag-to-order and checkout completion rates in the dashboard, counting completed orders from order records; and a per-store analytics off switch.
+- Buyer accounts per shop: password sign-in, persistent order history, saved delivery addresses that prefill checkout, and guest orders claimed after email confirmation. Guest checkout and the emailed history link still work unchanged.
+- Wishlist: a per-shop saved list kept in the browser for guests and synced to the buyer's account at sign-in.
+- Catalog discovery at scale: server-side search, category, in-stock, price-range and option filters, newest/name/price sorting, and keyset or offset paging, with the filter state kept in the URL.
+- Verified product reviews: purchase-proved submission, a rating, optional headline and text, approve/reject moderation, storefront rating summary, a merchant reply beside a review, and the aggregate rating in the product share page's JSON-LD.
+- Order cancellation and returns: a buyer cancels an unconfirmed order, or requests a return inside the store's published return window; merchants approve or reject, optionally restock, and track the refund state apart from the order.
+- Platform admin, support and abuse console (`admin.html`, API `/admin/*`) for the platform operator, with re-authenticated suspensions and its own audit trail.
+
 ### Near-Term Enhancements
 
-- Shipped: email verification for merchant accounts; merchant team roles and staff permissions, with an owner-only Team section in Store settings; CSV variant import and image URL capture; per-store retention period for messages, audit logs and analytics events; funnel event collection and API totals;
-  the conversion funnel, most-viewed products, bag-to-order and checkout completion rates in the dashboard, counting completed orders from order records; and a per-store analytics off switch.
 - Import images from captured URLs into R2 (today they are listed as missing images for re-upload).
 - Retention export before delete, and scheduled retention instead of a manual apply.
+- Sort the catalog by the lowest buyable price, including variant prices, rather than the base price only.
 
 ### Future Enhancements
 
-- Online payments and refunds.
+- Online payments, and provider-driven refunds for the returns flow (refunds are recorded by hand today).
 - Shipping/carrier integrations.
 - TURN service and more reliable call infrastructure.
 - Automated custom-domain provisioning.
-- Customer accounts and saved order history.
 - Marketing integrations such as email campaigns.
 

@@ -17,6 +17,7 @@
 
 ## Release and migration checks
 
+- For a tagged release, work through `docs/RELEASE_CHECKLIST.md`: the gates before tagging, the staging and production deploys, and the manual smoke test.
 - Changes go through a pull request. CI runs Python tests and lint, JavaScript syntax checks, a frontend build, a clean Alembic upgrade, and `pip-audit` against the lockfile.
 - The Render web service runs Alembic migrations as a pre-deploy command. Take/confirm a database backup before a release that changes schema or stored data.
 - Check the deployment health endpoint and Render logs after rollout. The health endpoint checks database connectivity; it does not replace alerting or uptime monitoring.
@@ -27,6 +28,7 @@
 - Confirm database backup availability and perform a restore rehearsal before relying on the service for live orders.
 - Keep an operator contact and incident notes outside this repository. Rotate SMTP, R2, and signing credentials in Render after suspected exposure; redeploy services that use the changed secret.
 - Check `/health`, email-worker logs, failed outbox rows, storage usage, and order completion status during routine operations.
+- The email worker is the only scheduler. Besides sending mail it runs the unconfirmed-order auto-cancel sweep every 60 seconds, the abandoned-cart sweep every 5 minutes, and an hourly purge of storefront analytics events older than 180 days, rate-limit digests older than a day, and call-signalling rows older than two hours. None of that happens while the worker is down; a store's own stricter retention period is applied only by calling its retention endpoint.
 - Both services log to stdout with stdlib `logging` (`LOG_LEVEL`, default `INFO`). Watch for `ERROR`: an unhandled 500 logs the method, the route template, a request id and the exception type and code location, and the worker logs email retries at `WARNING` and a give-up at `ERROR` with the outbox id. Log lines deliberately carry no buyer data and no exception message, so reproducing a 500 means matching the request id the caller was given against the code location in the line.
 - Configure Render/Cloudflare uptime alerts and error reporting in their dashboards; this repository does not provision external alerting accounts.
 - Do not serve application secrets in frontend configuration. `config.js` contains only the public API origin.
