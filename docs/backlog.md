@@ -15,7 +15,7 @@ v1.0.0 release (plan: `docs/IMPLEMENTATION_PLAN.md`; acceptance criteria in each
 
 - [x] #50 [P0] v1: require HTTPS PUBLIC_APP_URL in production and report version in /health
 - [x] #51 [P0] v1: log unhandled errors, orders and email failures without PII
-- [ ] #52 [P0] v1: pre-release verification, code review and security audit of unverified commits
+- [x] #52 [P0] v1: pre-release verification, code review and security audit of unverified commits (PostgreSQL job still unrun: no local server)
 - [ ] #53 [P1] v1: purge old storefront events and stale rate-limit and call rows
 - [ ] #54 [P1] v1: sync docs, release checklist and changelog for 1.0.0
 - [ ] #55 [P2] Sort catalog by the lowest buyable price, including variants
