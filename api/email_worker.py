@@ -1,6 +1,7 @@
 """Delivery worker for transactional emails stored in the database outbox."""
 import hashlib
 import json
+import logging
 import os
 import secrets
 import smtplib
@@ -23,6 +24,7 @@ CART_UNSUBSCRIBE_LINK_LIFETIME = timedelta(days=365)
 CART_SWEEP_SECONDS = 300
 CART_REMINDERS_PER_OWNER_DAY = 50
 _warned_missing_app_url = False
+logger = logging.getLogger("marketday.email")
 
 
 def send_email(recipient: str, subject: str, body: str) -> None:
@@ -74,6 +76,12 @@ def deliver_one() -> bool:
             row.next_attempt_at = datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
             # Keep the error actionable without placing message contents or credentials in logs.
             row.last_error = f"{type(error).__name__}: delivery failed"[:300]
+            # Recipient and body stay out of the line; the outbox id and event key are enough to find the row.
+            # The team-invite key embeds the invited address, so any segment holding one is dropped.
+            safe_key = ":".join("<email>" if "@" in part else part for part in row.event_key.split(":"))
+            log = logger.error if row.status == "failed" else logger.warning
+            log("email delivery %s outbox=%s event=%s attempt=%s error=%s",
+                "gave up" if row.status == "failed" else "retrying", row.id, safe_key, row.attempts, type(error).__name__)
         db.commit()
         return True
 
@@ -122,7 +130,7 @@ def sweep_abandoned_carts(db: Session, now: datetime) -> int:
     # Fail closed: only a development box may fall back to localhost links.
     if not app_url and os.getenv("ENVIRONMENT", "").lower() != "development":
         if not _warned_missing_app_url:
-            print("Abandoned-cart reminders paused: PUBLIC_APP_URL is not set", flush=True)
+            logger.error("abandoned-cart reminders paused: PUBLIC_APP_URL is not set")
             _warned_missing_app_url = True
         return 0
     app_url = (app_url or "http://localhost:8788").rstrip("/")
@@ -156,7 +164,7 @@ def sweep_abandoned_carts(db: Session, now: datetime) -> int:
                 if queue_cart_reminder(db, cart, now, app_url):
                     sent_today[owner_id] = sent_today.get(owner_id, 0) + 1
         except Exception as error:
-            print(f"Abandoned-cart reminder failed: {type(error).__name__}", flush=True)
+            logger.error("abandoned-cart reminder failed cart=%s error=%s", cart.id, type(error).__name__)
             cart.reminded_at = now  # never retry a bag that cannot be rendered
         handled += 1
     db.commit()
@@ -203,7 +211,8 @@ def queue_cart_reminder(db: Session, cart: AbandonedCart, now: datetime, app_url
 
 def main() -> None:
     # Imported here, not at module scope, so the worker only builds the web app's module graph when it actually starts.
-    from main import check_public_app_url
+    from main import check_public_app_url, configure_logging
+    configure_logging()
     check_public_app_url()
     last_sweep = last_cart_sweep = 0.0
     while True:
@@ -212,7 +221,7 @@ def main() -> None:
                 sweep_unconfirmed_orders()
             except Exception as error:
                 # Type only, matching the outbox errors: no order data or credentials in logs.
-                print(f"Unconfirmed order sweep failed: {type(error).__name__}", flush=True)
+                logger.error("unconfirmed order sweep failed error=%s", type(error).__name__)
             last_sweep = time.monotonic()
         if time.monotonic() - last_cart_sweep >= CART_SWEEP_SECONDS:
             try:
@@ -220,7 +229,7 @@ def main() -> None:
                     sweep_abandoned_carts(db, datetime.now(timezone.utc))
             except Exception as error:
                 # Type only: messages could carry shopper emails.
-                print(f"Abandoned-cart sweep failed: {type(error).__name__}", flush=True)
+                logger.error("abandoned-cart sweep failed error=%s", type(error).__name__)
             last_cart_sweep = time.monotonic()
         if not deliver_one():
             time.sleep(10)
