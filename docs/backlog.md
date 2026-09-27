@@ -18,7 +18,7 @@ v1.0.0 release (plan: `docs/IMPLEMENTATION_PLAN.md`; acceptance criteria in each
 - [x] #52 [P0] v1: pre-release verification, code review and security audit of unverified commits (PostgreSQL job still unrun: no local server)
 - [x] #53 [P1] v1: purge old storefront events and stale rate-limit and call rows
 - [x] #54 [P1] v1: sync docs, release checklist and changelog for 1.0.0 (issue comments still unposted — needs the owner)
-- [ ] #55 [P2] Sort catalog by the lowest buyable price, including variants
+- [x] #55 [P2] Sort catalog by the lowest buyable price, including variants
 
 Blocked / deferred:
 
