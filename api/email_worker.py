@@ -13,7 +13,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, joinedload
 
 from database import SessionLocal
-from models import AbandonedCart, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, EmailOutbox, Product, Store, User
+from models import AbandonedCart, AuthAttempt, CallSignal, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, EmailOutbox, OrderLookupAttempt, Product, Store, StorefrontEvent, User
 
 MAX_ATTEMPTS = 8
 SWEEP_SECONDS = 60
@@ -23,6 +23,10 @@ CART_RETENTION = timedelta(days=30)
 CART_UNSUBSCRIBE_LINK_LIFETIME = timedelta(days=365)
 CART_SWEEP_SECONDS = 300
 CART_REMINDERS_PER_OWNER_DAY = 50
+EVENT_RETENTION = timedelta(days=180)
+THROTTLE_RETENTION = timedelta(days=1)  # the rate-limit windows are 15 minutes; a day is already generous
+CALL_SIGNAL_RETENTION = timedelta(hours=2)
+PURGE_SWEEP_SECONDS = 3600
 _warned_missing_app_url = False
 logger = logging.getLogger("marketday.email")
 
@@ -91,6 +95,24 @@ def sweep_unconfirmed_orders() -> int:
     from main import cancel_stale_unconfirmed_orders
     with SessionLocal() as db:
         return cancel_stale_unconfirmed_orders(db)
+
+
+def purge_stale_rows(db: Session, now: datetime) -> dict[str, int]:
+    """Drop rows nothing reads any more, oldest-growing table first.
+
+    `storefront_events` had no purge at all unless a store opted into a retention policy and someone
+    called /retention/apply by hand. The other three are pruned by the request paths that write them,
+    but only for the key being checked (`order_lookup_attempts`) or only while that traffic keeps
+    flowing, so a quiet deployment kept them forever.
+    """
+    cutoffs = ((StorefrontEvent, StorefrontEvent.created_at, EVENT_RETENTION),
+               (AuthAttempt, AuthAttempt.attempted_at, THROTTLE_RETENTION),
+               (OrderLookupAttempt, OrderLookupAttempt.attempted_at, THROTTLE_RETENTION),
+               (CallSignal, CallSignal.created_at, CALL_SIGNAL_RETENTION))
+    deleted = {model.__tablename__: db.execute(delete(model).where(column < now - lifetime)).rowcount
+               for model, column, lifetime in cutoffs}
+    db.commit()
+    return deleted
 
 
 def canonical_email(email: str) -> str:
@@ -214,7 +236,7 @@ def main() -> None:
     from main import check_public_app_url, configure_logging
     configure_logging()
     check_public_app_url()
-    last_sweep = last_cart_sweep = 0.0
+    last_sweep = last_cart_sweep = last_purge = 0.0
     while True:
         if time.monotonic() - last_sweep >= SWEEP_SECONDS:
             try:
@@ -231,6 +253,15 @@ def main() -> None:
                 # Type only: messages could carry shopper emails.
                 logger.error("abandoned-cart sweep failed error=%s", type(error).__name__)
             last_cart_sweep = time.monotonic()
+        if time.monotonic() - last_purge >= PURGE_SWEEP_SECONDS:
+            try:
+                with SessionLocal() as db:
+                    deleted = purge_stale_rows(db, datetime.now(timezone.utc))
+                if any(deleted.values()):
+                    logger.info("purged stale rows %s", deleted)  # counts only; these tables hold digests and anonymous events
+            except Exception as error:
+                logger.error("stale row purge failed error=%s", type(error).__name__)
+            last_purge = time.monotonic()
         if not deliver_one():
             time.sleep(10)
 
