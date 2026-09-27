@@ -534,10 +534,11 @@ def public_store(slug: str, db: Session = Depends(get_db)):
     for key in ("advance_mode", "advance_value", "advance_min_order_total", "advance_payment_instructions"):
         result.pop(key, None)
     # Products are paged through /stores/{slug}/catalog; only the filter options ride along here.
-    result["categories"] = list(db.scalars(select(Product.category).distinct().where(
-        Product.store_id == store.id, Product.published.is_(True), Product.category != "").order_by(Product.category)))
-    result["options"] = list(db.scalars(select(ProductVariant.name).distinct().join(Product).where(
-        Product.store_id == store.id, Product.published.is_(True)).order_by(ProductVariant.name)))
+    # Sorted here, not in SQL: ORDER BY follows the database collation, so SQLite and PostgreSQL disagree on case.
+    result["categories"] = sorted(db.scalars(select(Product.category).distinct().where(
+        Product.store_id == store.id, Product.published.is_(True), Product.category != "")), key=str.casefold)
+    result["options"] = sorted(db.scalars(select(ProductVariant.name).distinct().join(Product).where(
+        Product.store_id == store.id, Product.published.is_(True))), key=str.casefold)
     result["price_range"] = [str(value) for value in db.execute(select(func.min(Product.price), func.max(Product.price)).where(
         Product.store_id == store.id, Product.published.is_(True))).one() if value is not None]
     return result
