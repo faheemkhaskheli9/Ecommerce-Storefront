@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 import pytest
 from fastapi.testclient import TestClient
-from models import AbandonedCart, AuditLog, AuthAttempt, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, EmailOutbox, InventoryAdjustment, Notification, Order, OrderHistoryToken, OrderItem, Product, ProductVariant, Review, Store, StorefrontEvent
+from models import AbandonedCart, AuditLog, AuthAttempt, CallSignal, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, EmailOutbox, InventoryAdjustment, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, Product, ProductVariant, Review, Store, StorefrontEvent
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from conftest import TEST_DATABASE_URL, merchant, product, store, verification_token, verify_email
@@ -4180,3 +4180,46 @@ def test_email_failures_log_retries_then_the_give_up_without_the_recipient(clien
     assert len(gave_up) == 1 and "gave up" in gave_up[0].getMessage()
     assert "event=team:1:<email>:manager" in caplog.text
     assert "shopper@example.com" not in caplog.text
+
+
+def test_worker_purge_drops_old_events_and_stale_throttle_rows_but_keeps_recent_ones(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    assert client.post(f"/stores/{shop['slug']}/events", json={"session_id": "session-0001", "event_type": "store_view"}).status_code == 204
+    order = client.post(f"/stores/{shop['slug']}/orders", json={"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "555-0100",
+                                                               "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}).json()
+    started = client.post(f"/stores/{shop['slug']}/conversations", json={"order_number": order["order_number"], "email": "buyer@example.com",
+                                                                        "phone": "555-0100", "message": "When does it ship?"})
+    assert started.status_code == 201, started.text
+    now = datetime.now(timezone.utc)
+    fresh = now - timedelta(minutes=5)
+    with client.test_session_factory() as db:
+        store_id = db.scalar(select(Store.id).where(Store.slug == shop["slug"]))
+        db.add_all([
+            StorefrontEvent(store_id=store_id, session_id="old-tab", event_type="store_view", created_at=now - email_worker.EVENT_RETENTION - timedelta(days=1)),
+            StorefrontEvent(store_id=store_id, session_id="old-tab", event_type="store_view", created_at=now - email_worker.EVENT_RETENTION + timedelta(days=1)),
+            AuthAttempt(key_hash="a" * 64, attempted_at=now - timedelta(days=2)),
+            AuthAttempt(key_hash="b" * 64, attempted_at=fresh),
+            OrderLookupAttempt(store_id=store_id, client_hash="c" * 64, attempted_at=now - timedelta(days=2)),
+            OrderLookupAttempt(store_id=store_id, client_hash="d" * 64, attempted_at=fresh),
+            CallSignal(conversation_id=started.json()["conversation_id"], call_id="call-old", sender="customer", payload="{}", created_at=now - timedelta(hours=3)),
+            CallSignal(conversation_id=started.json()["conversation_id"], call_id="call-new", sender="customer", payload="{}", created_at=fresh),
+        ])
+        db.commit()
+    analytics = f"/stores/{shop['slug']}/analytics"
+    window = {"start_date": (now - email_worker.EVENT_RETENTION).date().isoformat()}
+    inside_window = client.get(analytics, headers=owner, params=window).json()["funnel"]
+    assert inside_window["store_views"] == 2  # the live view plus the 179-day-old one; the 181-day-old one is already outside
+    assert client.get(analytics, headers=owner).json()["funnel"]["store_views"] == 3
+
+    with client.test_session_factory() as db:
+        assert email_worker.purge_stale_rows(db, now) == {"storefront_events": 1, "auth_attempts": 1, "order_lookup_attempts": 1, "call_signals": 1}
+        # Registering the owner and tracking the order write their own fresh throttle rows, so check membership, not the whole table.
+        assert "b" * 64 in set(db.scalars(select(AuthAttempt.key_hash)).all()) and "a" * 64 not in set(db.scalars(select(AuthAttempt.key_hash)).all())
+        assert "d" * 64 in set(db.scalars(select(OrderLookupAttempt.client_hash)).all()) and "c" * 64 not in set(db.scalars(select(OrderLookupAttempt.client_hash)).all())
+        assert db.scalars(select(CallSignal.call_id)).all() == ["call-new"]
+        assert email_worker.purge_stale_rows(db, now) == {"storefront_events": 0, "auth_attempts": 0, "order_lookup_attempts": 0, "call_signals": 0}
+    # Only rows older than the reporting window went, so the last 180 days of funnel counts are untouched.
+    assert client.get(analytics, headers=owner, params=window).json()["funnel"] == inside_window
+    assert client.get(analytics, headers=owner).json()["funnel"]["store_views"] == 2
