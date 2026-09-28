@@ -4366,3 +4366,301 @@ def test_worker_purge_drops_old_events_and_stale_throttle_rows_but_keeps_recent_
     # Only rows older than the reporting window went, so the last 180 days of funnel counts are untouched.
     assert client.get(analytics, headers=owner, params=window).json()["funnel"] == inside_window
     assert client.get(analytics, headers=owner).json()["funnel"]["store_views"] == 2
+
+
+STRUCTURED = {"country": " pk ", "region": "Sindh", "city": "Karachi", "postal_code": "75500"}
+ADDRESS_PARTS = ("country", "region", "city", "postal_code")
+RECEIPT_KEYS = {"order_number", "status", "subtotal", "shipping", "tax", "discount", "total", "currency", "payment_method",
+                "payment_status", "advance_due", "advance_instructions", "message"}
+
+
+def merchant_order(client, owner, slug, order_number):
+    return next(o for o in client.get(f"/stores/{slug}/orders", headers=owner).json()["items"] if o["order_number"] == order_number)
+
+
+def test_checkout_stores_structured_address_and_merchant_list_returns_it(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    order = checkout(client, shop["slug"], item["id"], **STRUCTURED)
+    listed = merchant_order(client, owner, shop["slug"], order["order_number"])
+    assert {f: listed[f] for f in ADDRESS_PARTS} == {"country": "PK", "region": "Sindh", "city": "Karachi", "postal_code": "75500"}
+    assert listed["address"] == "9 Main Street"
+
+
+def test_checkout_without_structured_address_is_unchanged(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    order = checkout(client, shop["slug"], item["id"])
+    assert set(order) == RECEIPT_KEYS
+    listed = merchant_order(client, owner, shop["slug"], order["order_number"])
+    assert {f: listed[f] for f in ADDRESS_PARTS} == dict.fromkeys(ADDRESS_PARTS)
+    assert listed["address"] == "9 Main Street"
+    # The storefront form posts "" for untouched optional inputs; those store nothing.
+    blank = checkout(client, shop["slug"], item["id"], **dict.fromkeys(ADDRESS_PARTS, "  "))
+    assert set(blank) == RECEIPT_KEYS
+    listed = merchant_order(client, owner, shop["slug"], blank["order_number"])
+    assert {f: listed[f] for f in ADDRESS_PARTS} == dict.fromkeys(ADDRESS_PARTS)
+
+
+def test_checkout_rejects_bad_country_and_postal_code(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    base = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
+            "items": [{"product_id": item["id"], "quantity": 1}]}
+    url = f"/stores/{shop['slug']}/orders"
+    for country in ("Pakistan", "P1", "PKR", "ß"):  # "ß" would upper-case to a valid-looking "SS"
+        assert client.post(url, json={**base, "country": country}).status_code == 422, country
+    for postal_code in ("=1+2", "ﬁ1"):
+        assert client.post(url, json={**base, "postal_code": postal_code}).status_code == 422, postal_code
+    assert client.post(url, json={k: v for k, v in base.items() if k != "delivery_address"} | STRUCTURED).status_code == 422
+    with client.test_session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(Order)) == 0
+
+
+def test_orders_csv_export_includes_structured_address(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    with_parts = checkout(client, shop["slug"], item["id"], **STRUCTURED)["order_number"]
+    without = checkout(client, shop["slug"], item["id"])["order_number"]
+    header, *rows = list(csv.reader(io.StringIO(client.get(f"/stores/{shop['slug']}/exports/orders.csv", headers=owner).text.lstrip("﻿"))))
+    start = header.index("delivery_address") + 1
+    assert header[start:start + 4] == list(ADDRESS_PARTS)
+    by_number = {row[0]: row for row in rows}
+    assert by_number[with_parts][start:start + 4] == ["PK", "Sindh", "Karachi", "75500"]
+    assert by_number[without][start:start + 4] == ["", "", "", ""]
+
+
+def test_order_tracking_and_buyer_history_still_omit_address(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])
+    number = checkout(client, shop["slug"], item["id"], **STRUCTURED)["order_number"]
+    tracked = client.get(f"/stores/{shop['slug']}/orders/track", params={"order_number": number, "email": "buyer@example.com", "phone": "+923000000001"})
+    assert tracked.status_code == 200, tracked.text
+    assert not {"delivery_address", *ADDRESS_PARTS} & set(tracked.json())
+    assert client.post(f"/stores/{shop['slug']}/order-history/request", json={"email": "buyer@example.com"}).status_code == 202
+    history = client.post(f"/stores/{shop['slug']}/order-history", json={"token": history_token(client, "buyer@example.com")})
+    assert history.status_code == 200, history.text
+    assert not {"delivery_address", *ADDRESS_PARTS} & set(history.json()["orders"][0])
+
+
+def test_checkout_address_parts_reject_wrong_type_and_over_length(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"])  # default inventory is 4: two 201s below plus two rejected 422s
+    base = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
+            "items": [{"product_id": item["id"], "quantity": 1}]}
+    url = f"/stores/{shop['slug']}/orders"
+    assert client.post(url, json={**base, "country": 92}).status_code == 422  # a number must not be coerced or crash the handler
+    assert client.post(url, json={**base, "region": ["Sindh"]}).status_code == 422
+    assert client.post(url, json={**base, "region": "A" * 100}).status_code == 201
+    assert client.post(url, json={**base, "region": "A" * 101}).status_code == 422
+    assert client.post(url, json={**base, "postal_code": "A" * 20}).status_code == 201
+    assert client.post(url, json={**base, "postal_code": "A" * 21}).status_code == 422
+
+
+def test_checkout_address_parts_normalise_whitespace_case_and_control_chars(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    order = checkout(client, shop["slug"], item["id"], postal_code=" sw1a  1aa ", city="\x07Lahore\x07")
+    listed = merchant_order(client, owner, shop["slug"], order["order_number"])
+    assert listed["postal_code"] == "SW1A 1AA"  # lower-cased, internal double space collapsed, upper-cased
+    assert listed["city"] == "Lahore"  # leading/trailing control characters dropped
+    order = checkout(client, shop["slug"], item["id"], city="New\tYork", postal_code="75\n500")
+    listed = merchant_order(client, owner, shop["slug"], order["order_number"])
+    assert (listed["city"], listed["postal_code"]) == ("New York", "75 500")  # whitespace controls separate words
+
+
+def test_orders_csv_export_neutralises_injection_in_address_parts(client):
+    """region/city carry no character pattern (unlike postal_code), so csv_text must defang them itself."""
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], inventory=10)
+    number = checkout(client, shop["slug"], item["id"], region="-1+cmd", city="+SUM(1,1)")["order_number"]
+    header, *rows = list(csv.reader(io.StringIO(client.get(f"/stores/{shop['slug']}/exports/orders.csv", headers=owner).text.lstrip("﻿"))))
+    start = header.index("delivery_address") + 1
+    row = next(r for r in rows if r[0] == number)
+    assert row[start + 1] == "'-1+cmd"
+    assert row[start + 2] == "'+SUM(1,1)"
+
+
+RTO = ("confirmed", "packed", "shipped", "returned_to_origin")
+
+
+def test_rto_only_from_shipped(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug, inventory=10)
+    for statuses in (("confirmed",), ("confirmed", "packed"), ("confirmed", "packed", "shipped", "completed"), ("cancelled",)):
+        number, _ = completed_order(client, owner, slug, item, statuses=statuses)
+        assert client.patch(f"/stores/{slug}/orders/{number}?status=returned_to_origin", headers=owner).status_code == 409
+    number, _ = completed_order(client, owner, slug, item, statuses=RTO)
+    assert client.patch(f"/stores/{slug}/orders/{number}?status=completed", headers=owner).status_code == 409
+
+
+def test_rto_restocks_once_with_rto_ledger_reason(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug, inventory=10)
+    number, _ = completed_order(client, owner, slug, item, statuses=("confirmed", "packed", "shipped"))
+    with client.test_session_factory() as db:
+        assert db.get(Product, item["id"]).inventory == 9
+    path = f"/stores/{slug}/orders/{number}?status=returned_to_origin"
+    assert client.patch(path, headers=owner).json()["status"] == "returned_to_origin"
+    assert client.patch(path, headers=owner).status_code == 200  # repeat is a no-op, not a second restock
+    with client.test_session_factory() as db:
+        assert db.get(Product, item["id"]).inventory == 10
+    rto_rows = [row for row in inventory_log(client, owner, slug, item["id"]) if row["reason"] == "rto"]
+    assert len(rto_rows) == 1 and rto_rows[0]["change"] == 1
+
+
+def test_only_owner_and_manager_can_mark_rto(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug, inventory=10)
+    fulfillment = team_member(client, owner, slug, "packer@example.com", "fulfillment")
+    support = team_member(client, owner, slug, "support@example.com", "support")
+    manager = team_member(client, owner, slug, "manager@example.com", "manager")
+    number, _ = completed_order(client, owner, slug, item, statuses=("confirmed", "packed"))
+    path = f"/stores/{slug}/orders/{number}"
+    assert client.patch(f"{path}?status=shipped", headers=fulfillment).status_code == 200
+    for staffer in (fulfillment, support):
+        assert client.patch(f"{path}?status=returned_to_origin", headers=staffer).status_code == 403
+    with client.test_session_factory() as db:
+        assert db.scalar(select(Order.status).where(Order.order_number == number)) == "shipped"
+        assert db.get(Product, item["id"]).inventory == 9
+    def status_changes():
+        return [row["action"] for row in client.get(f"/stores/{slug}/audit-logs", headers=owner).json()].count("order.status_changed")
+    before = status_changes()
+    assert client.patch(f"{path}?status=returned_to_origin", headers=manager).status_code == 200
+    assert status_changes() == before + 1  # the RTO move itself is audited
+    other, _ = completed_order(client, owner, slug, item, statuses=("confirmed", "packed", "shipped"))
+    assert client.patch(f"/stores/{slug}/orders/{other}?status=completed", headers=fulfillment).status_code == 200
+
+
+def test_rto_payment_status_mirrors_cancel_and_sends_no_buyer_email(client):
+    owner, slug, path = advance_order(client)
+    number = path.rsplit("/", 1)[1]
+    assert client.patch(f"{path}?payment_status=partially_paid", headers=owner).status_code == 200
+    for status in RTO:
+        assert client.patch(f"{path}?status={status}", headers=owner).status_code == 200
+    assert client.patch(path, headers=owner, params={"status": "returned_to_origin"}).json()["payment_status"] == "partially_paid"
+    item_id = client.get(f"/stores/{slug}/catalog").json()["items"][0]["id"]
+    cod = checkout(client, slug, item_id)["order_number"]
+    for status in RTO:
+        result = client.patch(f"/stores/{slug}/orders/{cod}?status={status}", headers=owner)
+        assert result.status_code == 200
+    assert result.json()["payment_status"] == "cancelled"  # same as a cancel: an unpaid COD parcel owes nothing
+    assert "order.payment_updated:pending->cancelled" in [row["action"] for row in client.get(f"/stores/{slug}/audit-logs", headers=owner).json()]
+    with client.test_session_factory() as db:
+        for n in (number, cod):
+            assert db.scalar(select(EmailOutbox).where(EmailOutbox.event_key == f"order:{n}:status:returned_to_origin")) is None
+            assert db.scalar(select(Notification).where(Notification.body == "Parcel returned by the courier; stock put back.", Notification.title == f"Order #{n} updated")) is not None
+
+
+def test_analytics_excludes_rto_and_reports_rate(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    empty = client.get(f"/stores/{slug}/analytics", headers=owner).json()
+    assert (empty["returned_to_origin_count"], empty["returned_to_origin_rate"]) == (0, 0)
+    item = product(client, owner, slug, inventory=10)
+    completed_order(client, owner, slug, item)
+    completed_order(client, owner, slug, item, statuses=RTO)
+    data = client.get(f"/stores/{slug}/analytics", headers=owner).json()
+    assert data["gross_sales"] == 25.0 and data["completed_order_count"] == 1
+    assert data["returned_to_origin_count"] == 1 and data["returned_to_origin_rate"] == 0.5
+    assert [p["units_sold"] for p in data["top_products"]] == [1]
+
+
+def test_return_request_rejected_for_rto_order(client, returns_on):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug)
+    set_commerce(client, owner, slug, return_window_days=30)
+    number, buyer = completed_order(client, owner, slug, item, statuses=RTO)
+    refused = request_return(client, slug, number, buyer)
+    assert refused.status_code == 409 and refused.json()["detail"].startswith("Returns open once the order is completed")
+    tracked = track(client, slug, number, buyer)
+    assert tracked["status"] == "returned_to_origin" and tracked["returns_open"] is False
+    assert review(client, slug, number, buyer, item["id"]).status_code == 409
+
+
+def test_orders_csv_includes_rto_status(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    number, _ = completed_order(client, owner, slug, product(client, owner, slug), statuses=RTO)
+    header, *rows = list(csv.reader(io.StringIO(client.get(f"/stores/{slug}/exports/orders.csv", headers=owner).text.lstrip("﻿"))))
+    assert next(r for r in rows if r[0] == number)[header.index("status")] == "returned_to_origin"
+
+
+def test_rto_order_cannot_be_marked_paid(client):
+    # The refused parcel earned nothing, same as cancelled: no payment transition should reopen it.
+    owner, slug, path = advance_order(client)
+    assert client.patch(f"{path}?payment_status=partially_paid", headers=owner).status_code == 200
+    for status in RTO:
+        assert client.patch(f"{path}?status={status}", headers=owner).status_code == 200
+    result = client.patch(f"{path}?payment_status=paid", headers=owner)
+    assert result.status_code == 409
+    number = path.rsplit("/", 1)[1]
+    with client.test_session_factory() as db:
+        assert db.scalar(select(Order.payment_status).where(Order.order_number == number)) == "partially_paid"
+
+
+def test_rto_restocks_the_selected_variant(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
+        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
+        "variants": [{"name": "Small", "inventory": 3}],
+    }).json()
+    small = created["variants"][0]
+    number = buy(client, shop["slug"], created["id"], 2, 1, variant_id=small["id"])
+    for status in ("confirmed", "packed", "shipped", "returned_to_origin"):
+        assert client.patch(f"/stores/{shop['slug']}/orders/{number}?status={status}", headers=owner).status_code == 200
+    log = inventory_log(client, owner, shop["slug"], created["id"])
+    rto_row = next(row for row in log if row["reason"] == "rto")
+    assert rto_row["variant_id"] == small["id"]
+    assert rto_row["change"] == 2
+    assert rto_row["quantity"] == 3
+    assert rto_row["order_number"] == number
+
+
+def test_combining_rto_status_with_payment_change_is_denied_and_leaves_order_unchanged(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug, inventory=10)
+    fulfillment = team_member(client, owner, slug, "packer@example.com", "fulfillment")
+    number, _ = completed_order(client, owner, slug, item, statuses=("confirmed", "packed", "shipped"))
+    result = client.patch(f"/stores/{slug}/orders/{number}?status=returned_to_origin&payment_status=paid", headers=fulfillment)
+    assert result.status_code == 404  # owner_store requires record_payments once payment_status is set, before the RTO-role check runs
+    with client.test_session_factory() as db:
+        assert db.scalar(select(Order.status).where(Order.order_number == number)) == "shipped"
+        assert db.scalar(select(Order.payment_status).where(Order.order_number == number)) == "pending"
+        assert db.get(Product, item["id"]).inventory == 9
+
+
+def test_analytics_date_filter_excludes_rto_outside_window(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug, inventory=10)
+    completed_order(client, owner, slug, item, statuses=RTO)
+    future = client.get(f"/stores/{slug}/analytics", headers=owner, params={"start_date": "2099-01-01", "end_date": "2099-01-02"}).json()
+    assert (future["returned_to_origin_count"], future["returned_to_origin_rate"]) == (0, 0)
+    data = client.get(f"/stores/{slug}/analytics", headers=owner).json()
+    assert data["returned_to_origin_count"] == 1
+
+
+def test_buyer_self_cancel_rejected_for_rto_order(client):
+    owner = merchant(client)
+    slug = store(client, owner)["slug"]
+    item = product(client, owner, slug, inventory=10)
+    number, buyer = completed_order(client, owner, slug, item, statuses=RTO)
+    result = client.post(f"/stores/{slug}/orders/{number}/cancel", json={"email": buyer["buyer_email"], "phone": buyer["buyer_phone"]})
+    assert result.status_code == 409
+    with client.test_session_factory() as db:
+        assert db.scalar(select(Order.status).where(Order.order_number == number)) == "returned_to_origin"

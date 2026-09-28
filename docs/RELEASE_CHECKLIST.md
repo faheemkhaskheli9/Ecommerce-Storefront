@@ -21,7 +21,7 @@ Stop at the first unexpected result and fix it before continuing.
       nothing open that is actually done, nothing closed that is not.
 - [ ] `CHANGELOG.md` has an entry for this version — expected: features and known limits
       match the docs above.
-- [ ] Production startup guard reviewed — expected: the API and the email worker both
+- [ ] Production startup guard reviewed — expected: the API and the background worker both
       refuse to start in production without `ENVIRONMENT`, `MEDIA_SIGNING_KEY`, HTTPS
       `ALLOWED_ORIGINS` and an `https://` `PUBLIC_APP_URL`.
 - [ ] Database backup taken and a restore rehearsed into a scratch database — expected:
@@ -32,7 +32,7 @@ Stop at the first unexpected result and fix it before continuing.
 
 ## 2. Deploy
 
-- [ ] Deploy the API and email worker to staging — expected: the pre-deploy migration
+- [ ] Deploy the API and background worker to staging — expected: the pre-deploy migration
       succeeds and `/health` returns `{"status":"ok","database":"ready","version":"<this
       version>"}`. Check `version`; a stale value means the old build is still live.
 - [ ] `API_BASE_URL=... FRONTEND_URL=... python scripts/smoke_test.py` — expected: every

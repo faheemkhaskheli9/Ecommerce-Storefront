@@ -12,6 +12,16 @@ Notable changes per release. This project follows [Semantic Versioning](https://
   including the checkout buyer email, must be a single address, so a "," or ";" can no longer add
   recipients (#61).
 
+### Merchant
+
+- A shipped order can be marked "Returned by courier" (`returned_to_origin`) by the owner
+  or a manager. It is terminal, puts the stock back once (inventory ledger reason `rto`),
+  cancels a pending payment and freezes the payment status (a received advance is left as
+  is), notifies the merchant in-app with no buyer email, and is not a sale, so it cannot be
+  returned or reviewed.
+- Dashboard analytics add a returned-by-courier count and rate, returned / (completed +
+  returned).
+
 ## 1.0.0 — unreleased
 
 First release. The version is drafted here before the tag; tagging and deploying are the
