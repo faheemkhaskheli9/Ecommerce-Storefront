@@ -53,7 +53,7 @@ def create_store(data: StoreCreate, user: User = Depends(current_user), db: Sess
 def public_store(slug: str, db: Session = Depends(get_db)):
     store = main.public_store_or_404(slug, db)
     result = store_payload(store)
-    result.pop("discount_code", None)
+    result.pop("cod_risk_threshold", None)
     result.pop("low_stock_threshold", None)
     result.pop("unconfirmed_cancel_hours", None)
     # Bank details reach buyers only through their own order receipt, never the public catalogue.
@@ -95,8 +95,6 @@ def update_store(slug: str, data: StoreUpdate, user: User = Depends(current_user
 @router.patch("/stores/{slug}/settings")
 def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db, "manage_settings")
-    if data.discount_percent > 0 and not data.discount_code:
-        raise HTTPException(422, "Set a discount code when the discount is greater than zero")
     if data.slug is not None:
         if data.slug in SLUG_RESERVED:
             raise HTTPException(422, "Choose another store URL")
@@ -112,13 +110,15 @@ def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = 
         raise HTTPException(422, "Add payment instructions and an advance amount")
     if mode == "percent" and value > 100:
         raise HTTPException(422, "An advance percentage cannot exceed 100")
+    # Flagged numbers pay the store's advance; with no advance to ask for, the setting would do nothing.
+    # ponytail: the "require online payment" half of PRD 7.19 lands with payments in M2.
+    if (data.cod_risk_threshold if data.cod_risk_threshold is not None else store.cod_risk_threshold or 0) > 0 and mode == "off":
+        raise HTTPException(422, "Turn on advance payment before asking flagged numbers for one")
     instructions_changed = data.advance_payment_instructions is not None and data.advance_payment_instructions.strip() != (store.advance_payment_instructions or "")
     for key, value in data.model_dump().items():
         if value is None:
             continue
         setattr(store, key, value.strip() if isinstance(value, str) else value)
-    if store.discount_code:
-        store.discount_code = store.discount_code.upper()
     audit(db, store, user, "store.settings_updated", "store", store.id)
     if instructions_changed:
         # A hijacked session could redirect buyers' advances to another account; tell the owner out of band.

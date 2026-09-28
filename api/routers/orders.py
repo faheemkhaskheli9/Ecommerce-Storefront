@@ -8,10 +8,12 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 from database import get_db
 from email_worker import cart_reminder_key, email_hash
-from models import AbandonedCart, EmailOutbox, Notification, Order, OrderHistoryToken, OrderItem, Product, ProductVariant, ReturnRequest, Store, User
+from models import AbandonedCart, EmailOutbox, Notification, Order, OrderHistoryToken, OrderItem, Product, ProductVariant, ReturnRequest, ShippingMethod, Store, User
 from schemas import ADDRESS_FIELDS, OrderCancelRequest, OrderCreate, OrderHistoryExchange, OrderHistoryRequest, strip_controls
 import main
-from main import PAGE_LIMIT_DEFAULT, PAYMENT_CORRECTIONS, PAYMENT_TRANSITIONS, ROLE_PERMISSIONS, advance_due_for, alert_low_stock, audit, buyer_order_history, csv_response, current_user, find_customer_order, ip_bucket, keyset_page, logger, order_receipt, owner_store, queue_email, record_auth_attempts, record_order_lookup_attempt, record_stock, return_payload, return_window_close, review_display_name, stock_threshold, store_role, suspension_message, token_digest, utcnow, whatsapp_link
+from routers.promotions import CodeRejected, price_code, redeem
+from routers.shipping import match_zone, method_fee, store_has_shipping
+from main import PAGE_LIMIT_DEFAULT, PAYMENT_CORRECTIONS, PAYMENT_TRANSITIONS, ROLE_PERMISSIONS, advance_due_for, alert_low_stock, audit, buyer_order_history, cod_risk_counts, csv_response, current_user, find_customer_order, ip_bucket, keyset_page, logger, order_receipt, owner_store, queue_email, record_auth_attempts, record_order_lookup_attempt, record_stock, return_payload, return_window_close, review_display_name, stock_threshold, store_role, suspension_message, token_digest, utcnow, whatsapp_link
 
 router = APIRouter()
 
@@ -70,20 +72,45 @@ def place_order(slug: str, data: OrderCreate, request: Request, db: Session = De
         (Decimal(line_prices[key]) * quantity for key, quantity in quantities.items()),
         Decimal("0.00"),
     ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    discount = Decimal("0.00")
+    snapshot, pickup = {}, False
+    if store_has_shipping(db, store.id):
+        method = db.get(ShippingMethod, data.shipping_method_id) if data.shipping_method_id else None
+        if not method or method.store_id != store.id:
+            raise HTTPException(422, "Choose a delivery method")
+        pickup, zone = method.zone_id is None, None
+        if not pickup:
+            zone = match_zone(db, store.id, data.country, data.region, data.city)
+            if zone is None:
+                raise HTTPException(422, "This shop doesn't deliver to that address yet. Check the country, province and city.")
+            if method.zone_id != zone.id:
+                raise HTTPException(422, "That delivery method isn't available for this address. Choose another.")
+        if not method.cod_allowed:
+            raise HTTPException(422, f"{method.name} needs online payment, which this shop doesn't take yet. Choose another delivery method.")
+        shipping = method_fee(method, subtotal)
+        snapshot = {"shipping_zone": zone.name if zone else None, "shipping_method": method.name, "shipping_estimate": method.estimate or None}
+    else:
+        shipping = Decimal(store.shipping_fee or 0).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if not pickup and len(data.delivery_address.strip()) < 5:
+        raise HTTPException(422, "Enter a delivery address")
+    discount, code, waived = Decimal("0.00"), None, Decimal("0.00")
     if data.discount_code:
-        if not store.discount_code or data.discount_code.strip().upper() != store.discount_code.upper():
-            db.rollback()  # release the row locks, then count the guess in a fresh commit
-            record_auth_attempts(db, fail_key)
-            raise HTTPException(422, "That discount code is not valid")
-        discount = (subtotal * Decimal(store.discount_percent) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    shipping = Decimal(store.shipping_fee or 0).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        lines = [(by_id[product_id], quantity, line_prices[(product_id, variant_id)]) for (product_id, variant_id), quantity in quantities.items()]
+        try:
+            code, discount, free_shipping = price_code(db, store, data.discount_code, lines, data.buyer_email)
+        except CodeRejected as rejected:
+            db.rollback()  # release the row locks, then count a guess in a fresh commit
+            if rejected.guess:
+                record_auth_attempts(db, fail_key)
+            raise HTTPException(422, rejected.message)
+        if free_shipping:
+            waived, shipping = shipping, Decimal("0.00")
     taxable = max(Decimal("0.00"), subtotal - discount)
     tax = (taxable * Decimal(store.tax_rate or 0) / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     total = (taxable + tax + shipping).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    advance_due = advance_due_for(store, total)
+    flagged = bool(store.cod_risk_threshold) and sum(cod_risk_counts(db, store.id, [data.buyer_phone]).get(data.buyer_phone, {}).values()) >= store.cod_risk_threshold
+    advance_due = advance_due_for(store, total, flagged)
     instructions = (store.advance_payment_instructions or "") if advance_due > 0 else ""
-    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone, delivery_address=data.delivery_address.strip(), **data.model_dump(include=set(ADDRESS_FIELDS)), subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="unconfirmed", payment_method="cash_on_delivery", payment_status="pending", advance_due=advance_due, advance_instructions=instructions)
+    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone, delivery_address=data.delivery_address.strip(), **data.model_dump(include=set(ADDRESS_FIELDS)), **snapshot, discount_code_id=code.id if code else None, subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="unconfirmed", payment_method="cash_on_delivery", payment_status="pending", advance_due=advance_due, advance_instructions=instructions)
     low = []
     moved = []
     for (product_id, variant_id), quantity in quantities.items():
@@ -102,6 +129,8 @@ def place_order(slug: str, data: OrderCreate, request: Request, db: Session = De
     db.flush()
     for stocked, quantity in moved:
         record_stock(db, store.id, stocked, "order", -quantity, None, order.id)
+    if code:
+        redeem(db, code, order, waived if waived else discount)
     # Match by email as well as token, so ordering from another device still closes the bag and cancels its reminder.
     match = AbandonedCart.email_canon_hash == email_hash(order.buyer_email)
     if data.cart_token:
@@ -137,7 +166,16 @@ def merchant_orders(slug: str, limit: int = PAGE_LIMIT_DEFAULT, before_id: int |
     store = owner_store(slug, user, db, "manage_orders")
     orders, next_id = keyset_page(db, select(Order).options(joinedload(Order.items)).where(Order.store_id == store.id), Order.id, limit, before_id)
     total = db.scalar(select(func.count(Order.id)).where(Order.store_id == store.id))
+    risk = cod_risk_counts(db, store.id, [order.buyer_phone for order in orders])
+
+    def other_orders(order):  # the order's own cancellation or refusal is not history against it
+        counts = dict(risk.get(order.buyer_phone, {"refused": 0, "cancelled": 0}))
+        own = {"returned_to_origin": "refused", "cancelled": "cancelled"}.get(order.status)
+        if own:
+            counts[own] -= 1
+        return counts
     return {"items": [{"order_number": order.order_number, "buyer_name": order.buyer_name, "buyer_email": order.buyer_email,
+             "cod_risk": other_orders(order), "shipping_method": order.shipping_method, "shipping_zone": order.shipping_zone,
              "address": order.delivery_address, **{f: getattr(order, f) for f in ADDRESS_FIELDS}, "status": order.status, "total": float(order.total), "currency": order.currency,
              "payment_method": order.payment_method, "payment_status": order.payment_status,
              "courier": order.courier, "tracking_number": order.tracking_number,
@@ -301,10 +339,10 @@ def export_orders(slug: str, start_date: date | None = None, end_date: date | No
     if end_date:
         filters.append(Order.created_at < datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc))
     orders = db.scalars(select(Order).options(joinedload(Order.items)).where(*filters).order_by(Order.created_at.desc())).unique().all()
-    rows = [["order_number", "created_at", "status", "payment_method", "payment_status", "courier", "tracking_number", "buyer_name", "buyer_email", "buyer_phone", "delivery_address", *ADDRESS_FIELDS, "currency", "subtotal", "shipping", "tax", "discount", "total", "advance_due", "items"]]
+    rows = [["order_number", "created_at", "status", "payment_method", "payment_status", "courier", "tracking_number", "buyer_name", "buyer_email", "buyer_phone", "delivery_address", *ADDRESS_FIELDS, "currency", "subtotal", "shipping", "tax", "discount", "total", "advance_due", "items", "shipping_method"]]
     rows.extend([[o.order_number, o.created_at.isoformat(), o.status, o.payment_method, o.payment_status, o.courier or "", o.tracking_number or "", o.buyer_name, o.buyer_email, o.buyer_phone,
                   o.delivery_address, *(getattr(o, f) or "" for f in ADDRESS_FIELDS), o.currency, o.subtotal, o.shipping, o.tax, o.discount, o.total, o.advance_due or 0,
-                  "; ".join(f"{i.product_name} x{i.quantity}" for i in o.items)] for o in orders])
+                  "; ".join(f"{i.product_name} x{i.quantity}" for i in o.items), o.shipping_method or ""] for o in orders])
     audit(db, store, user, "data.exported", "orders_csv", len(orders))
     db.commit()
     return csv_response(f"{store.slug}-orders.csv", rows)

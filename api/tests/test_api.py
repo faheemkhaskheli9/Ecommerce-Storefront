@@ -144,13 +144,13 @@ def test_store_profile_and_commerce_settings_are_owner_scoped(client):
     profile = {"name": "Sunday Market", "description": "Local crafts"}
     assert client.patch(path, headers=stranger, json=profile).status_code == 404
     assert client.patch(path, headers=owner, json=profile).json()["name"] == "Sunday Market"
-    settings = {"currency": "PKR", "shipping_fee": "100.00", "tax_rate": "5.00", "discount_code": "HELLO10", "discount_percent": "10.00", "seo_title": "Sunday Market", "seo_description": "Local handmade crafts"}
+    settings = {"currency": "PKR", "shipping_fee": "100.00", "tax_rate": "5.00", "seo_title": "Sunday Market", "seo_description": "Local handmade crafts"}
     assert client.patch(f"{path}/settings", headers=stranger, json=settings).status_code == 404
     result = client.patch(f"{path}/settings", headers=owner, json=settings)
     assert result.status_code == 200, result.text
-    assert result.json()["currency"] == "PKR" and result.json()["discount_code"] == "HELLO10"
+    assert result.json()["currency"] == "PKR"
     public = client.get(path).json()
-    assert public["currency"] == "PKR" and "discount_code" not in public
+    assert public["currency"] == "PKR" and "cod_risk_threshold" not in public
 
 
 def test_names_that_reach_email_subjects_are_single_line(client, monkeypatch):
@@ -184,8 +184,9 @@ def test_checkout_calculates_discount_tax_shipping_and_notifications(client):
     owner = merchant(client)
     shop = store(client, owner)
     item = product(client, owner, shop["slug"], price="100.00", inventory=3)
-    settings = {"currency": "PKR", "shipping_fee": "100.00", "tax_rate": "10.00", "discount_code": "SAVE10", "discount_percent": "10.00", "seo_title": "", "seo_description": ""}
+    settings = {"currency": "PKR", "shipping_fee": "100.00", "tax_rate": "10.00", "seo_title": "", "seo_description": ""}
     client.patch(f"/stores/{shop['slug']}/settings", headers=owner, json=settings)
+    assert client.post(f"/stores/{shop['slug']}/discounts", headers=owner, json={"code": "save10", "kind": "percent", "value": "10"}).status_code == 201
     payload = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street", "discount_code": "save10", "idempotency_key": "checkout-once-key-123", "items": [{"product_id": item["id"], "quantity": 1}]}
     result = client.post(f"/stores/{shop['slug']}/orders", json=payload)
     assert result.status_code == 201, result.text
@@ -1908,7 +1909,8 @@ def test_advance_is_computed_on_total_after_shipping_tax_and_discount(client):
     shop = store(client, owner)
     item = product(client, owner, shop["slug"], price="100.00")
     set_advance(client, owner, shop["slug"], advance_mode="percent", advance_value="50.00", advance_payment_instructions=BANK_DETAILS,
-                shipping_fee="5.00", tax_rate="10.00", discount_code="SAVE10", discount_percent="10.00")
+                shipping_fee="5.00", tax_rate="10.00")
+    assert client.post(f"/stores/{shop['slug']}/discounts", headers=owner, json={"code": "SAVE10", "kind": "percent", "value": "10"}).status_code == 201
     order = checkout(client, shop["slug"], item["id"], discount_code="SAVE10")
     # subtotal 100 - discount 10 = 90 taxable; +9 tax +5 shipping = 104 total; a naive advance off the 100 subtotal would give 50, not 52.
     assert order["total"] == 104 and order["advance_due"] == 52
