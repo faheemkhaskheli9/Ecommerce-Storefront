@@ -19,12 +19,16 @@ v1.0.0 release (plan: `docs/IMPLEMENTATION_PLAN.md`; acceptance criteria in each
 - [x] #53 [P1] v1: purge old storefront events and stale rate-limit and call rows
 - [x] #54 [P1] v1: sync docs, release checklist and changelog for 1.0.0 (issue comments still unposted — needs the owner)
 - [x] #55 [P2] Sort catalog by the lowest buyable price, including variants
+- [x] #60 [P1] Sync requirements.lock with requirements.txt and guard drift in CI
+- [x] #61 [P1] Newline in store name breaks email subjects
+- [x] Advance prepayment switched off behind `ADVANCE_PAYMENTS_ENABLED` for 1.0
 
 v2 M0, foundation, release 1.1 (plan: `docs/PLAN-v2.md`; spec: `docs/PRD-v2.md`):
 
 - [x] #57 [P1] v2 M0: split api/main.py into routers by area
 - [x] #58 [P2] v2 M0: call the email worker the background worker in docs and Render
 - [x] #59 [P1] v2 M0: structured checkout address fields on orders and saved addresses
+- [x] Record COD parcels returned by the courier (`returned_to_origin`)
 
 Blocked / deferred:
 
@@ -34,9 +38,10 @@ Blocked / deferred:
   of scope, not a v1 blocker.
 - #56 [P0] v1 owner steps — needs the owner, not an autonomous run. Decided 2026-09-27:
   returns are off in v1 (`RETURNS_ENABLED` unset) and calls ship as beta on STUN only;
-  both are done on `release/v1.0.0`. Still open: merge `release/v1.0.0` and push `main`
-  (Actions billing left aside; run the local gates before each push); staging deploy and
-  soak; backup restore rehearsal; tag `v1.0.0` and deploy.
+  both are done. All branches are merged into `main` (2026-09-28). `main` now also holds
+  v2 M0, so tag `v1.0.0` at `12dc611` (v1 plus the #60/#61/advance-off fixes, before the
+  v2 merge). Still open: push `main` (Actions billing left aside; run the local gates
+  before each push); staging deploy and soak; backup restore rehearsal; tag and deploy.
 - #38 [P0] Inventory reservation — remaining work (payment holds) waits on #7 payments.
   The per-product low-stock threshold is merged into `release/v1.0.0`.
 - #39 provider refunds — cancellation, returns and a hand-recorded refund state shipped; calling a
