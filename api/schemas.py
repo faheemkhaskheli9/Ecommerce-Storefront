@@ -1,11 +1,31 @@
 import re
 import unicodedata
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from typing import Annotated
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 from decimal import Decimal
 
 
 def normalize_phone(value: str) -> str:
     return re.sub(r"[\s().-]", "", value.strip())
+
+
+# One address only: these values become To headers, where "," or ";" would add recipients.
+EMAIL_RE = r"[^\s@,;<>\"()]+@[^\s@,;<>\"()]+\.[^\s@,;<>\"()]+"
+
+
+def strip_controls(value: str, keep: str = "") -> str:
+    """Drop Unicode control (Cc) and format (Cf: bidi overrides, zero-width) characters, except those in keep."""
+    return "".join(c for c in value if c in keep or unicodedata.category(c) not in {"Cc", "Cf"})
+
+
+def one_line(value: str) -> str:
+    """Drop control/format characters and collapse all whitespace runs, newlines included, to single spaces."""
+    return " ".join(strip_controls(value, keep="\t\n\r").split())
+
+
+# Store names reach email Subject headers, where a newline makes EmailMessage raise; product names are
+# kept single-line to match. Runs before the length checks so they measure the cleaned value.
+OneLine = Annotated[str, BeforeValidator(lambda v: one_line(v) if isinstance(v, str) else v)]
 
 
 class Credentials(BaseModel):
@@ -16,13 +36,13 @@ class Credentials(BaseModel):
     @classmethod
     def normalize_email(cls, value: str) -> str:
         value = value.strip().lower()
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+        if not re.fullmatch(EMAIL_RE, value):
             raise ValueError("Enter a valid email address")
         return value
 
 
 class StoreCreate(BaseModel):
-    name: str = Field(min_length=2, max_length=80)
+    name: OneLine = Field(min_length=2, max_length=80)
     slug: str = Field(min_length=2, max_length=60, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
     description: str = Field(default="", max_length=500)
 
@@ -33,12 +53,12 @@ class StoreDesignUpdate(BaseModel):
 
 
 class StoreUpdate(BaseModel):
-    name: str = Field(min_length=2, max_length=80)
+    name: OneLine = Field(min_length=2, max_length=80)
     description: str = Field(default="", max_length=500)
 
 
 class CommerceSettingsUpdate(BaseModel):
-    name: str | None = Field(default=None, min_length=2, max_length=80)
+    name: OneLine | None = Field(default=None, min_length=2, max_length=80)
     description: str | None = Field(default=None, max_length=500)
     slug: str | None = Field(default=None, min_length=2, max_length=60, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
     currency: str = Field(pattern=r"^(USD|PKR)$")
@@ -69,7 +89,7 @@ class ProductVariantInput(BaseModel):
 
 class ProductCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    name: str = Field(min_length=2, max_length=120)
+    name: OneLine = Field(min_length=2, max_length=120)
     description: str = Field(default="", max_length=1000)
     category: str = Field(default="Other", max_length=80)
     price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
@@ -97,6 +117,15 @@ class OrderCreate(BaseModel):
     idempotency_key: str | None = Field(default=None, min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     cart_token: str | None = Field(default=None, min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
 
+    @field_validator("buyer_email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        # It becomes the To header: a comma list would mail third parties, a newline fails every send.
+        value = value.strip().lower()
+        if not re.fullmatch(EMAIL_RE, value):
+            raise ValueError("Enter a valid email address")
+        return value
+
     @field_validator("buyer_phone")
     @classmethod
     def validate_phone(cls, value: str) -> str:
@@ -119,7 +148,7 @@ class CartSave(BaseModel):
         if value is None:
             return None
         value = value.strip().lower()
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+        if not re.fullmatch(EMAIL_RE, value):
             raise ValueError("Enter a valid email address")
         return value
 
@@ -130,7 +159,7 @@ class CartUnsubscribe(BaseModel):
 
 class ProductUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    name: str = Field(min_length=2, max_length=120)
+    name: OneLine = Field(min_length=2, max_length=120)
     description: str = Field(default="", max_length=1000)
     category: str = Field(default="Other", max_length=80)
     price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
@@ -161,7 +190,7 @@ class PasswordResetRequest(BaseModel):
     @classmethod
     def normalize_email(cls, value: str) -> str:
         value = value.strip().lower()
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+        if not re.fullmatch(EMAIL_RE, value):
             raise ValueError("Enter a valid email address")
         return value
 
@@ -184,11 +213,6 @@ class ConversationStart(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     phone: str = Field(min_length=3, max_length=40)
     message: str = Field(min_length=1, max_length=2000)
-
-
-def strip_controls(value: str, keep: str = "") -> str:
-    """Drop Unicode control (Cc) and format (Cf: bidi overrides, zero-width) characters, except those in keep."""
-    return "".join(c for c in value if c in keep or unicodedata.category(c) not in {"Cc", "Cf"})
 
 
 class OrderCancelRequest(BaseModel):
@@ -309,7 +333,7 @@ class StoreMemberCreate(BaseModel):
     @classmethod
     def normalize_email(cls, value: str) -> str:
         value = value.strip().lower()
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+        if not re.fullmatch(EMAIL_RE, value):
             raise ValueError("Enter a valid email address")
         return value
 
@@ -335,7 +359,7 @@ class AbuseReportCreate(BaseModel):
     @classmethod
     def normalize_email(cls, value: str) -> str:
         value = value.strip().lower()
-        if value and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+        if value and not re.fullmatch(EMAIL_RE, value):
             raise ValueError("Enter a valid email address")
         return value
 

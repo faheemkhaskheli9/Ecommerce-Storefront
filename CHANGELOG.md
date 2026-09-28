@@ -2,6 +2,16 @@
 
 Notable changes per release. This project follows [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+### Fixed
+
+- A newline in a store name no longer stops every email with the name in its subject
+  (order notifications, confirmation and password-reset mail). Store and product names are
+  saved as one line, including CSV-imported names. Every address the app sends mail to, now
+  including the checkout buyer email, must be a single address, so a "," or ";" can no longer add
+  recipients (#61).
+
 ## 1.0.0 — unreleased
 
 First release. The version is drafted here before the tag; tagging and deploying are the

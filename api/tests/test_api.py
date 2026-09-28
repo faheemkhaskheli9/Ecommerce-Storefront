@@ -153,6 +153,33 @@ def test_store_profile_and_commerce_settings_are_owner_scoped(client):
     assert public["currency"] == "PKR" and "discount_code" not in public
 
 
+def test_names_that_reach_email_subjects_are_single_line(client, monkeypatch):
+    owner = merchant(client)
+    shop = store(client, owner, name="Sunday\nGoods\u202e")
+    assert shop["name"] == "Sunday Goods"
+    path = f"/stores/{shop['slug']}"
+    assert client.patch(path, headers=owner, json={"name": "Sunday\r\n  Market"}).json()["name"] == "Sunday Market"
+    assert client.patch(path, headers=owner, json={"name": "\n\nA\n"}).status_code == 422  # length is checked after cleaning
+    settings = {"currency": "USD", "name": "Market\tDay"}
+    assert client.patch(f"{path}/settings", headers=owner, json=settings).json()["name"] == "Market Day"
+    assert product(client, owner, shop["slug"], name="Linen\ntote")["name"] == "Linen tote"
+    imported = client.post(f"{path}/products/import.csv", headers={**owner, "Content-Type": "text/csv"},
+                           content='name,price,inventory\n"Cotton\nbag",10,1\n')
+    assert imported.json()["imported"] == 1
+    assert "Cotton bag" in client.get(f"{path}/exports/products.csv", headers=owner).text
+    # buyer_email becomes the To header, so a comma list (third-party relay) or a newline is refused.
+    for bad in ("buyer@example.com,victim@example.org", "postmaster,buyer@example.com", "buyer@example.com\nBcc: x@y.z"):
+        assert client.post(f"{path}/orders", json=order_payload(1, buyer_email=bad)).status_code == 422
+    # Rows queued before names were cleaned still send instead of failing all retries.
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "shop@example.com")
+    monkeypatch.setenv("SMTP_STARTTLS", "false")
+    with mock.patch.object(email_worker.smtplib, "SMTP") as smtp:
+        email_worker.send_email("buyer@example.com", "Order confirmed - Sunday\nGoods", "body")
+    sent = smtp.return_value.send_message.call_args.args[0]
+    assert sent["Subject"] == "Order confirmed - Sunday Goods"
+
+
 def test_checkout_calculates_discount_tax_shipping_and_notifications(client):
     owner = merchant(client)
     shop = store(client, owner)
