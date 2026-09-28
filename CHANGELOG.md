@@ -4,6 +4,20 @@ Notable changes per release. This project follows [Semantic Versioning](https://
 
 ## Unreleased
 
+### Shipping and promotions (v2 M1)
+
+- Shipping zones by country, province or city (the most specific match wins; overlaps are
+  refused on save), each with delivery methods: fee, free-over threshold, estimate and
+  whether cash on delivery is allowed. Optional store pickup needs no address. Checkout
+  asks for a method once a store has any and keeps a snapshot of it on the order. Stores
+  without zones keep the flat delivery fee, unchanged.
+- Discount codes are now their own records, managed under Settings → Promotions: percent,
+  amount or free delivery, with a minimum spend, dates, a total-use cap, a per-buyer limit
+  and a category scope. Each v1 store code is carried over. Cancelling an unpaid order gives
+  its use back.
+- The order list shows how many orders from the same phone were refused by the courier or
+  cancelled at your shop. You can ask those numbers for your advance payment.
+
 ### Fixed
 
 - A newline in a store name no longer stops every email with the name in its subject
