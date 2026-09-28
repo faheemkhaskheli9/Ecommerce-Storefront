@@ -22,6 +22,10 @@ v1.0.0 release (plan: `docs/IMPLEMENTATION_PLAN.md`; acceptance criteria in each
 
 Blocked / deferred:
 
+- Skipped by the owner for now: GitHub Actions (billing) and payments (#7). Advance
+  prepayment is switched off behind `ADVANCE_PAYMENTS_ENABLED`; checkout is cash on
+  delivery only. Work that waits on #7 (#38 payment holds, #39 gateway refunds) is out
+  of scope, not a v1 blocker.
 - #56 [P0] v1 owner steps — needs the owner, not an autonomous run. Decided 2026-09-27:
   returns are off in v1 (`RETURNS_ENABLED` unset) and calls ship as beta on STUN only;
   both are done on `release/v1.0.0`. Still open: merge `release/v1.0.0` and push `main`

@@ -1764,6 +1764,21 @@ def test_advance_fixed_amount_is_capped_at_order_total(client):
     assert "\\n" not in body and body.startswith("Hello Buyer Name,\n\n")
 
 
+def test_advance_payments_off_by_default_keep_checkout_cash_on_delivery(client, monkeypatch):
+    owner = merchant(client)
+    shop = store(client, owner)
+    item = product(client, owner, shop["slug"], price="199.00")
+    set_advance(client, owner, shop["slug"], advance_mode="fixed", advance_value="50.00", advance_payment_instructions=BANK_DETAILS)
+    monkeypatch.delenv("ADVANCE_PAYMENTS_ENABLED")
+    # A store that turned advances on before the switch stops asking for one.
+    order = checkout(client, shop["slug"], item["id"])
+    assert order["advance_due"] == 0 and order["advance_instructions"] == ""
+    assert client.get("/stores", headers=owner).json()[0]["advance_payments_enabled"] is False
+    refused = set_advance(client, owner, shop["slug"], advance_mode="percent", advance_value="10.00", advance_payment_instructions=BANK_DETAILS)
+    assert refused.status_code == 422 and "not available" in refused.text
+    assert set_advance(client, owner, shop["slug"], advance_mode="off", seo_title="Still saves").status_code == 200
+
+
 def test_advance_percent_rounds_half_up_to_two_places(client):
     owner = merchant(client)
     shop = store(client, owner)

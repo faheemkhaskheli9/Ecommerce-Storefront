@@ -32,6 +32,7 @@
 - Both services log to stdout with stdlib `logging` (`LOG_LEVEL`, default `INFO`). Watch for `ERROR`: an unhandled 500 logs the method, the route template, a request id and the exception type and code location, and the worker logs email retries at `WARNING` and a give-up at `ERROR` with the outbox id. Log lines deliberately carry no buyer data and no exception message, so reproducing a 500 means matching the request id the caller was given against the code location in the line.
 - Configure Render/Cloudflare uptime alerts and error reporting in their dashboards; this repository does not provision external alerting accounts.
 - Do not serve application secrets in frontend configuration. `config.js` contains only the public API origin.
+- Leave `ADVANCE_PAYMENTS_ENABLED` unset for v1: checkout stays cash on delivery only. Set it to `1` on the API to bring back merchant-configured advance prepayment.
 - Set `PLATFORM_ADMIN_EMAILS` on the API to the comma-separated addresses that may open the platform console at `admin.html`. Those accounts register and verify their email like any other user; the variable is the only thing that grants the role, so revoking access means editing it and redeploying the API. Keep the list short, use accounts that exist only for operations, and review `/admin/audit-logs` after any support or abuse action.
 
 ## Custom domains and sitemap
