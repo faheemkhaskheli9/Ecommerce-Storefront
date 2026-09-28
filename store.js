@@ -16,6 +16,9 @@ let catalogGen = 0;
 let focusedProduct = null;
 let searchTimer;
 let cart = [];
+let shippingQuote = null;  // null = not loaded yet or v1 flat fee; the server re-checks everything at order time
+let methodPicked = false;
+let quoteGeneration = 0;
 let toastTimer;
 let lastOrder = null;
 let customerConversation = null;
@@ -204,12 +207,45 @@ function renderCart() {
     return { ...row, product, variant, unitPrice: variant?.price ?? product?.price ?? 0 };
   }).filter(row => row.product);
   const subtotal = lines.reduce((sum, row) => sum + Number(row.unitPrice) * row.quantity, 0);
-  const shipping = Number(store?.shipping_fee || 0), tax = Math.round(Math.max(0, subtotal) * Number(store?.tax_rate || 0)) / 100;
+  const method = selectedMethod();
+  // Mirrors the server: free-over compares the item subtotal before any discount code.
+  const shipping = shippingQuote?.configured ? (method ? (method.free_over != null && subtotal >= method.free_over ? 0 : Number(method.fee)) : 0) : Number(store?.shipping_fee || 0);
+  const tax = Math.round(Math.max(0, subtotal) * Number(store?.tax_rate || 0)) / 100;
   const estimate = subtotal + shipping + tax;
   $('#cart-lines').innerHTML = lines.length ? lines.map(row => `<div class="cart-line"><span><b>${safe(row.product.name)}</b>${row.variant ? ` · ${safe(row.variant.name)}` : ''} × ${row.quantity}</span><span>${money(Number(row.unitPrice) * row.quantity)}</span><button type="button" data-remove="${row.product.id}" data-variant="${row.variant?.id || ''}">Remove</button></div>`).join('') : '<div class="empty-products">Your bag is empty.</div>';
   $('#cart-breakdown').innerHTML = `<div><span>Items</span><b>${money(subtotal)}</b></div><div><span>Delivery</span><b>${money(shipping)}</b></div>${tax ? `<div><span>Estimated tax</span><b>${money(tax)}</b></div>` : ''}<small>Discount codes are validated at checkout. Final totals are calculated by the store.</small>`;
   $('#cart-total').textContent = money(estimate);
   $('#checkout-form button[type="submit"]').disabled = !lines.length;
+}
+function selectedMethod() {
+  const id = Number(new FormData($('#checkout-form')).get('shipping_method'));
+  return shippingQuote?.methods.find(m => m.id === id) || null;
+}
+function renderShipping() {
+  const form = $('#checkout-form'), box = $('#shipping-choice'), quote = shippingQuote;
+  box.hidden = !quote?.configured;
+  if (!quote?.configured) { setAddressRequired(true); return; }
+  // Keep only a choice the buyer made; never preselect pickup, or a buyer could order it without noticing.
+  const previous = methodPicked ? selectedMethod()?.id : null, usable = quote.methods.filter(m => m.cod_allowed);
+  const chosen = usable.some(m => m.id === previous) ? previous : usable.find(m => !m.pickup)?.id;
+  $('#shipping-methods').innerHTML = quote.methods.map(m => `<label class="shipping-option"><input type="radio" name="shipping_method" value="${m.id}" ${m.id === chosen ? 'checked' : ''} ${m.cod_allowed ? '' : 'disabled'} /> <span><b>${safe(m.name)}</b> · ${m.free_over != null ? `${money(m.fee)}, free from ${money(m.free_over)}` : money(m.fee)}${m.estimate ? ` · ${safe(m.estimate)}` : ''}${m.cod_allowed ? '' : ' · needs online payment (not available yet)'}${m.pickup && m.instructions ? `<br><small style="white-space:pre-line">${safe(m.instructions)}</small>` : ''}</span></label>`).join('');
+  const country = form.elements.country.value.trim();
+  $('#shipping-note').textContent = quote.zone ? '' : !country ? 'Enter your country, province and city to see delivery options.' : "This shop doesn't deliver to this address yet. Check the country, province and city.";
+  setAddressRequired(!selectedMethod()?.pickup);
+}
+function setAddressRequired(required) {
+  const address = $('#checkout-form').elements.delivery_address;
+  address.required = required; address.minLength = required ? 5 : 0;
+}
+async function refreshShipping() {
+  const parts = addressParts(new FormData($('#checkout-form')));
+  if (parts.country) parts.country = parts.country.toUpperCase();
+  const generation = ++quoteGeneration;  // each address field fires its own quote; only the latest may render
+  let quote = null;
+  try { quote = await request(`/stores/${encodeURIComponent(slug)}/shipping/quote`, { method: 'POST', body: JSON.stringify(parts) }); } catch { /* flat fee view; the server still checks */ }
+  if (generation !== quoteGeneration) return;
+  shippingQuote = quote;
+  renderShipping(); renderCart();
 }
 async function loadStore() {
   if (!slug) {
@@ -344,13 +380,15 @@ document.addEventListener('toggle', async event => {
     list.innerHTML = page.items.map(r => `<p>${stars(r.rating)} <b>${safe(r.display_name)}</b>${r.title ? ` <b>${safe(r.title)}</b>` : ''} ${safe(r.text)}${r.reply ? `<br><small><b>${safe(store?.name || 'Shop')} replied:</b> ${safe(r.reply)}</small>` : ''}</p>`).join('');
   } catch (error) { delete details.dataset.loaded; list.textContent = error.message; }
 }, true);
-$('#bag-open').addEventListener('click', () => { renderCart(); $('#checkout-error').textContent = ''; prefillCheckout(); $('#checkout-dialog').showModal(); if (cart.length) recordEvent('checkout_start'); });
+$('#bag-open').addEventListener('click', () => { renderCart(); $('#checkout-error').textContent = ''; prefillCheckout(); $('#checkout-dialog').showModal(); refreshShipping(); if (cart.length) recordEvent('checkout_start'); });
+for (const field of ['country', 'region', 'city']) $('#checkout-form').elements[field].addEventListener('change', refreshShipping);
+$('#shipping-methods').addEventListener('change', () => { methodPicked = true; setAddressRequired(!selectedMethod()?.pickup); renderCart(); });
 $('#checkout-close').addEventListener('click', () => $('#checkout-dialog').close());
 $('#cart-lines').addEventListener('click', event => { const button = event.target.closest('[data-remove]'); if (!button) return; cart = cart.filter(line => !(line.product_id === Number(button.dataset.remove) && String(line.variant_id || '') === button.dataset.variant)); saveCart(); renderCart(); });
 $('#checkout-form').addEventListener('submit', async event => {
   event.preventDefault(); $('#checkout-error').textContent = '';
   const form = new FormData(event.currentTarget);
-  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), ...addressParts(form), discount_code: form.get('discount_code').trim() || null, idempotency_key: nextOrderKey(), cart_token: localStorage.getItem(cartTokenKey()), items: cart.map(({ product_id, variant_id, quantity }) => ({ product_id, variant_id: variant_id || null, quantity })) };
+  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), ...addressParts(form), discount_code: form.get('discount_code').trim() || null, shipping_method_id: Number(form.get('shipping_method')) || null, idempotency_key: nextOrderKey(), cart_token: localStorage.getItem(cartTokenKey()), items: cart.map(({ product_id, variant_id, quantity }) => ({ product_id, variant_id: variant_id || null, quantity })) };
   const button = $('#checkout-form button[type="submit"]'); button.disabled = true;
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
