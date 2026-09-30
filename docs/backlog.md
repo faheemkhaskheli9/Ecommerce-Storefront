@@ -40,8 +40,15 @@ v2 M1, shipping and promotions, release 1.2 (branch `feat/v2-m1-shipping-promoti
 - [x] M1 exit: PostgreSQL run (321 passed, none skipped, cap-race test included; migration round trip clean on postgres:16, 2026-09-30) and a keyboard-only pass (branch `feat/v2-m1-exit`)
 - [ ] Next release: drop `stores.discount_code`/`discount_percent`
 
-M2-M4 wait on owner answers in PRD-v2 §12: payment provider (Q1) before M2, billing (Q2/Q3) before M3.
-M4 needs Cloudflare API credentials and a staging domain.
+v2 M4, operator toil, release 2.2 (taken early: these items need no owner answer or credentials):
+
+- [x] Plan item 24: scheduled retention in the worker, with a pre-delete CSV download (branch `feat/v2-retention-schedule`, not merged)
+- [ ] Plan item 25: worker imports captured image URLs into storage (type, size, SSRF guard)
+- [ ] Delete a message's attachment from storage when retention deletes the message (found in item 24)
+- [ ] Retention leaves emptied conversations behind with the buyer's name and email (found in item 24)
+
+M2 and M3 wait on owner answers in PRD-v2 §12: payment provider (Q1) before M2, billing (Q2/Q3) before M3.
+M4 items 23 (custom hostnames) and 26 (TURN) need Cloudflare API credentials, a staging domain and PRD Q4.
 
 Blocked / deferred:
 

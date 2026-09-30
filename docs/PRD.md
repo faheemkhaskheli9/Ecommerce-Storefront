@@ -343,7 +343,6 @@ Tracked in `docs/IMPLEMENTATION_PLAN.md`; the release steps are in `docs/RELEASE
 ### Near-Term Enhancements
 
 - Import images from captured URLs into R2 (today they are listed as missing images for re-upload).
-- Retention export before delete, and scheduled retention instead of a manual apply.
 - Sort the catalog by the lowest buyable price, including variant prices, rather than the base price only.
 
 ### Future Enhancements

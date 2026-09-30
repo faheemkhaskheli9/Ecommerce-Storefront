@@ -707,6 +707,12 @@ $('#analytics-export').addEventListener('click', () => {
 
 $('#products-export').addEventListener('click', () => exportCsv(`/stores/${encodeURIComponent(tenant.slug)}/exports/products.csv`, `${tenant.slug}-products.csv`).catch(error => notify(error.message)));
 $('#orders-export').addEventListener('click', () => exportCsv(`/stores/${encodeURIComponent(tenant.slug)}/exports/orders.csv`, `${tenant.slug}-orders.csv`).catch(error => notify(error.message)));
+$('#retention-preview').addEventListener('click', () => {
+  // Reads the box, not the saved setting, so a period can be checked before it starts deleting.
+  const days = Number($('#settings-form').elements.retention_days.value);
+  if (!(days >= 1)) { notify('Enter the number of days to keep first.'); return; }
+  exportCsv(`/stores/${encodeURIComponent(tenant.slug)}/retention/preview.csv?retention_days=${Math.floor(days)}`, `${tenant.slug}-retention-preview.csv`).catch(error => notify(error.message));
+});
 $('#products-import').addEventListener('change', async event => {
   const file = event.target.files[0]; event.target.value = ''; if (!file) return;
   try {

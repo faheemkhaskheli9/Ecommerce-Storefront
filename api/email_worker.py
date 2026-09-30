@@ -27,6 +27,7 @@ EVENT_RETENTION = timedelta(days=180)
 THROTTLE_RETENTION = timedelta(days=1)  # the rate-limit windows are 15 minutes; a day is already generous
 CALL_SIGNAL_RETENTION = timedelta(hours=2)
 PURGE_SWEEP_SECONDS = 3600
+RETENTION_SWEEP_SECONDS = 24 * 3600  # also runs at each worker start; the delete is idempotent
 _warned_missing_app_url = False
 logger = logging.getLogger("marketday.email")
 
@@ -95,6 +96,12 @@ def sweep_unconfirmed_orders() -> int:
     from main import cancel_stale_unconfirmed_orders
     with SessionLocal() as db:
         return cancel_stale_unconfirmed_orders(db)
+
+
+def sweep_store_retention() -> int:
+    from main import apply_retention_policies
+    with SessionLocal() as db:
+        return apply_retention_policies(db)
 
 
 def purge_stale_rows(db: Session, now: datetime) -> dict[str, int]:
@@ -237,6 +244,7 @@ def main() -> None:
     configure_logging()
     check_public_app_url()
     last_sweep = last_cart_sweep = last_purge = 0.0
+    last_retention = float("-inf")  # not 0.0: monotonic() can be under a day on a fresh host, which would skip the first run
     while True:
         if time.monotonic() - last_sweep >= SWEEP_SECONDS:
             try:
@@ -262,6 +270,13 @@ def main() -> None:
             except Exception as error:
                 logger.error("stale row purge failed error=%s", type(error).__name__)
             last_purge = time.monotonic()
+        if time.monotonic() - last_retention >= RETENTION_SWEEP_SECONDS:
+            last_retention = time.monotonic()
+            try:
+                sweep_store_retention()  # per-store failures are logged inside; this catches a dead connection
+            except Exception as error:
+                logger.error("retention sweep failed error=%s", type(error).__name__)
+                last_retention -= RETENTION_SWEEP_SECONDS - PURGE_SWEEP_SECONDS  # try again in an hour, not tomorrow
         if not deliver_one():
             time.sleep(10)
 

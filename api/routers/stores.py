@@ -7,14 +7,14 @@ import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from fastapi import APIRouter, Depends, HTTPException, Response, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, Request
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from database import get_db
 from models import AuditLog, Conversation, EmailOutbox, Message, Notification, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
 from schemas import CommerceSettingsUpdate, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StoreUpdate
 import main
-from main import SLUG_RESERVED, advance_payments_enabled, audit, current_user, owner_store, queue_email, store_payload, utcnow
+from main import SLUG_RESERVED, advance_payments_enabled, apply_retention, audit, csv_response, current_user, owner_store, queue_email, retention_filters, store_payload, utcnow
 
 router = APIRouter()
 
@@ -257,17 +257,39 @@ def merchant_audit_logs(slug: str, user: User = Depends(current_user), db: Sessi
 @router.post("/stores/{slug}/retention/apply")
 def apply_retention_policy(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db, "view_operations")
-    if not store.retention_days:
-        return {"deleted_messages": 0, "deleted_audit_logs": 0, "deleted_events": 0, "retention_days": 0}
-    cutoff = utcnow() - timedelta(days=store.retention_days)
-    conversation_ids = select(Conversation.id).where(Conversation.store_id == store.id)
-    deleted_messages = db.query(Message).filter(Message.conversation_id.in_(conversation_ids), Message.created_at < cutoff).delete(synchronize_session=False)
-    deleted_audit = db.query(AuditLog).filter(AuditLog.store_id == store.id, AuditLog.created_at < cutoff).delete(synchronize_session=False)
-    deleted_events = db.query(StorefrontEvent).filter(StorefrontEvent.store_id == store.id, StorefrontEvent.created_at < cutoff).delete(synchronize_session=False)
-    audit(db, store, user, "retention.applied", "store", store.id)
+    deleted = apply_retention(db, store, utcnow())
+    if store.retention_days:
+        audit(db, store, user, "retention.applied", "store", store.id)
     db.commit()
-    return {"deleted_messages": deleted_messages, "deleted_audit_logs": deleted_audit, "deleted_events": deleted_events,
-            "retention_days": store.retention_days}
+    return {"deleted_messages": deleted["messages"], "deleted_audit_logs": deleted["audit_logs"], "deleted_events": deleted["storefront_events"],
+            "retention_days": store.retention_days or 0}
+
+
+@router.get("/stores/{slug}/retention/preview.csv")
+def retention_preview(slug: str, retention_days: int | None = Query(default=None, ge=1, le=3650),
+                      user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """What the retention policy deletes over the next day. `retention_days` previews a period that is not saved yet."""
+    store = owner_store(slug, user, db, "view_operations")
+    days = retention_days or store.retention_days
+    rows: list[list[object]] = [["type", "created_at", "reference", "detail", "count"]]
+    if days:
+        # The worker runs daily at no fixed hour, so the file looks a day ahead: whenever the next run comes, every row
+        # it deletes is in here. Later runs delete later rows, so an archive needs a fresh download.
+        (_, messages), (_, audits), (_, events) = retention_filters(store, utcnow() + timedelta(days=1) - timedelta(days=days))
+        # ponytail: built in memory like the other exports; stream it if a store's message history outgrows that.
+        for message, customer in db.execute(select(Message, Conversation.customer_name).join(Conversation).where(*messages).order_by(Message.created_at)):
+            rows.append(["message", message.created_at.isoformat(), f"conversation {message.conversation_id} ({customer})",
+                         f"{message.sender}: {message.body}" + (f" [attachment: {message.attachment_name}]" if message.attachment_name else ""), 1])
+        for row in db.scalars(select(AuditLog).where(*audits).order_by(AuditLog.created_at)):
+            rows.append(["audit_log", row.created_at.isoformat(), f"{row.resource_type} {row.resource_id}", row.action, 1])
+        # Anonymous steps are counted per day, not listed: a busy shop has tens of thousands and no row says anything alone.
+        day = func.date(StorefrontEvent.created_at)
+        for date, event_type, count in db.execute(select(day, StorefrontEvent.event_type, func.count()).where(*events)
+                                                  .group_by(day, StorefrontEvent.event_type).order_by(day, StorefrontEvent.event_type)):
+            rows.append(["storefront_events", str(date), "", event_type, count])
+    audit(db, store, user, "data.exported", "retention_preview_csv", len(rows) - 1)
+    db.commit()
+    return csv_response(f"{store.slug}-retention-preview.csv", rows)
 
 
 @router.get("/stores/{slug}/email-outbox")

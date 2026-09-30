@@ -18,6 +18,21 @@ Notable changes per release. This project follows [Semantic Versioning](https://
 - The order list shows how many orders from the same phone were refused by the courier or
   cancelled at your shop. You can ask those numbers for your advance payment.
 
+### Data retention
+
+- A store's retention period is now applied automatically once a day by the background
+  worker. Before, nothing was deleted until someone called the retention endpoint.
+  **Upgrade note:** a store that already has a retention period saved starts losing
+  messages, audit entries and analytics events older than that period as soon as the new
+  worker starts. Check `select slug, retention_days from stores where retention_days > 0`
+  before deploying. Suspended stores, and stores whose owner is suspended, are skipped.
+- Settings → Data retention has a "Download what would be deleted (CSV)" button. It uses
+  the number in the box, so a period can be checked before it is saved, and it covers the
+  next day's deletions. Messages and audit entries are listed one per line; anonymous
+  analytics events are counted per day.
+- Not covered: orders are never deleted, a conversation emptied of messages keeps the
+  buyer's name and email, and files attached to deleted messages stay in storage.
+
 ### Fixed
 
 - Checkout no longer drops keyboard focus when delivery options load after you tab on from

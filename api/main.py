@@ -17,13 +17,13 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from database import SessionLocal, get_db
 from email_worker import cancel_cart_reminders
-from models import AbandonedCart, AuditLog, AuthAttempt, CartReminderSuppression, CartUnsubscribeToken, Conversation, Customer, CustomerAddress, CustomerToken, DiscountCode, DiscountRedemption, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Notification, Order, OrderLookupAttempt, Product, ProductVariant, ReturnRequest, Store, StoreMember, User
+from models import AbandonedCart, AuditLog, AuthAttempt, CartReminderSuppression, CartUnsubscribeToken, Conversation, Customer, CustomerAddress, CustomerToken, DiscountCode, DiscountRedemption, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderLookupAttempt, Product, ProductVariant, ReturnRequest, Store, StoreMember, StorefrontEvent, User
 from schemas import ADDRESS_FIELDS, SuspensionUpdate, normalize_phone, strip_controls
 import media
 import uuid
@@ -419,6 +419,48 @@ def cancel_stale_unconfirmed_orders(db: Session, now: datetime | None = None) ->
             db.rollback()
             logger.error("unconfirmed order sweep failed store=%s error=%s", store_id, type(error).__name__)
     return cancelled
+
+
+def retention_filters(store: Store, cutoff: datetime):
+    """What a store's retention policy covers, as (model, conditions). The delete and its CSV preview share this,
+    so for one cutoff the download lists exactly the rows the policy removes."""
+    conversations = select(Conversation.id).where(Conversation.store_id == store.id)
+    return ((Message, (Message.conversation_id.in_(conversations), Message.created_at < cutoff)),
+            (AuditLog, (AuditLog.store_id == store.id, AuditLog.created_at < cutoff)),
+            (StorefrontEvent, (StorefrontEvent.store_id == store.id, StorefrontEvent.created_at < cutoff)))
+
+
+def apply_retention(db: Session, store: Store, now: datetime) -> dict[str, int]:
+    """Delete the store's rows older than its retention period; returns rows deleted per table. Caller commits."""
+    if not store.retention_days:
+        return {model.__tablename__: 0 for model, _ in retention_filters(store, now)}
+    cutoff = now - timedelta(days=store.retention_days)
+    return {model.__tablename__: db.execute(delete(model).where(*conditions).execution_options(synchronize_session=False)).rowcount
+            for model, conditions in retention_filters(store, cutoff)}
+
+
+def apply_retention_policies(db: Session, now: datetime | None = None) -> int:
+    """Apply every store's retention period (the worker's daily job); returns how many stores lost rows."""
+    now = now or utcnow()
+    applied = 0
+    # A suspended store, or one whose owner is suspended, is frozen for review: its messages and audit trail are
+    # evidence, and the owner cannot sign in to download them first.
+    for store_id in db.scalars(select(Store.id).join(User, User.id == Store.owner_id).where(
+            Store.retention_days > 0, Store.suspended_at.is_(None), User.suspended_at.is_(None))).all():
+        # Commit per store so one store's failure does not roll back the others.
+        try:
+            store = db.get(Store, store_id)
+            deleted = apply_retention(db, store, now)
+            if any(deleted.values()):
+                audit(db, store, None, "retention.applied", "store", store.id)
+            db.commit()
+            if any(deleted.values()):
+                logger.info("retention applied store=%s %s", store_id, deleted)  # counts only
+                applied += 1
+        except Exception as error:
+            db.rollback()
+            logger.error("retention sweep failed store=%s error=%s", store_id, type(error).__name__)
+    return applied
 
 
 def restock_order_items(db: Session, store: Store, order: Order, reason: str, actor: User | None) -> None:
