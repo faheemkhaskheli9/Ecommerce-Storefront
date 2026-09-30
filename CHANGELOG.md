@@ -20,6 +20,11 @@ Notable changes per release. This project follows [Semantic Versioning](https://
 
 ### Fixed
 
+- Checkout no longer drops keyboard focus when delivery options load after you tab on from
+  the address. In Settings, deleting a shipping zone or discount code, or turning off pickup,
+  keeps focus in that panel, and each Edit and Delete button names its zone or code for
+  screen readers.
+- Store settings no longer scroll sideways on a phone (the product feed URL now wraps).
 - A newline in a store name no longer stops every email with the name in its subject
   (order notifications, confirmation and password-reset mail). Store and product names are
   saved as one line, including CSV-imported names. Every address the app sends mail to, now

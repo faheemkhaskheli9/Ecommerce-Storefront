@@ -405,7 +405,7 @@ async function loadShipping() {
     if (tenant?.slug !== slug) return;
     shippingZones = data.zones;
     $('#shipping-empty').hidden = data.zones.length > 0 || Boolean(data.pickup);
-    $('#shipping-zones').innerHTML = data.zones.map(z => `<article class="order-row"><div><b>${safe(z.name)}</b><small>${z.rules.map(r => safe(ruleText(r))).join(' · ')}</small><small>${z.methods.map(m => `${safe(m.name)} ${money(m.fee)}${m.free_over != null ? ` (free from ${money(m.free_over)})` : ''}${m.estimate ? ` · ${safe(m.estimate)}` : ''}${m.cod_allowed ? '' : ' · online payment only'}`).join('<br>')}</small></div><span><button type="button" class="button secondary" data-zone-edit="${z.id}">Edit</button> <button type="button" class="button secondary" data-zone-delete="${z.id}" data-zone-name="${safe(z.name)}">Delete</button></span></article>`).join('');
+    $('#shipping-zones').innerHTML = data.zones.map(z => `<article class="order-row"><div><b>${safe(z.name)}</b><small>${z.rules.map(r => safe(ruleText(r))).join(' · ')}</small><small>${z.methods.map(m => `${safe(m.name)} ${money(m.fee)}${m.free_over != null ? ` (free from ${money(m.free_over)})` : ''}${m.estimate ? ` · ${safe(m.estimate)}` : ''}${m.cod_allowed ? '' : ' · online payment only'}`).join('<br>')}</small></div><span><button type="button" class="button secondary" data-zone-edit="${z.id}" aria-label="Edit zone ${safe(z.name)}">Edit</button> <button type="button" class="button secondary" data-zone-delete="${z.id}" data-zone-name="${safe(z.name)}" aria-label="Delete zone ${safe(z.name)}">Delete</button></span></article>`).join('');
     const pickup = $('#pickup-form');
     if (data.pickup) { pickup.elements.name.value = data.pickup.name; pickup.elements.fee.value = data.pickup.fee; pickup.elements.instructions.value = data.pickup.instructions; }
     $('#pickup-remove').hidden = !data.pickup; $('#pickup-submit').textContent = data.pickup ? 'Save pickup' : 'Offer pickup';
@@ -422,7 +422,7 @@ async function loadDiscounts() {
     if (tenant?.slug !== slug) return;
     discountCodes = data.codes;
     $('#promotions-empty').hidden = data.codes.length > 0;
-    $('#discount-list').innerHTML = data.codes.map(c => `<article class="order-row"><div><b>${safe(c.code)}</b> <small>${kindLabel(c)}${c.min_subtotal ? ` · from ${money(c.min_subtotal)}` : ''}${c.categories.length ? ` · ${c.categories.map(safe).join(', ')} only` : ''}${c.ends_at ? ` · ends ${new Date(c.ends_at).toLocaleString()}` : ''}</small><small>${c.active ? 'Active' : 'Off'} · used ${c.uses}${c.max_uses ? ` of ${c.max_uses}` : ''} · ${money(c.discount_given)} given</small></div><span><button type="button" class="button secondary" data-code-edit="${c.id}">Edit</button> <button type="button" class="button secondary" data-code-delete="${c.id}" data-code-name="${safe(c.code)}">Delete</button></span></article>`).join('');
+    $('#discount-list').innerHTML = data.codes.map(c => `<article class="order-row"><div><b>${safe(c.code)}</b> <small>${kindLabel(c)}${c.min_subtotal ? ` · from ${money(c.min_subtotal)}` : ''}${c.categories.length ? ` · ${c.categories.map(safe).join(', ')} only` : ''}${c.ends_at ? ` · ends ${new Date(c.ends_at).toLocaleString()}` : ''}</small><small>${c.active ? 'Active' : 'Off'} · used ${c.uses}${c.max_uses ? ` of ${c.max_uses}` : ''} · ${money(c.discount_given)} given</small></div><span><button type="button" class="button secondary" data-code-edit="${c.id}" aria-label="Edit code ${safe(c.code)}">Edit</button> <button type="button" class="button secondary" data-code-delete="${c.id}" data-code-name="${safe(c.code)}" aria-label="Delete code ${safe(c.code)}">Delete</button></span></article>`).join('');
     $('#promotions-panel').hidden = false;
   } catch { $('#promotions-panel').hidden = true; }
 }
@@ -629,7 +629,7 @@ $('#shipping-zones').addEventListener('click', async event => {
     $('#zone-submit').textContent = 'Save zone'; $('#zone-cancel').hidden = false; form.elements.name.focus();
   }
   if (remove && confirm(`Delete the zone ${remove.dataset.zoneName}? Addresses in it can no longer check out unless another zone covers them.`)) {
-    try { await api(storePath(`/shipping/zones/${remove.dataset.zoneDelete}`), {method: 'DELETE'}); notify('Zone deleted.'); await loadShipping(); }
+    try { await api(storePath(`/shipping/zones/${remove.dataset.zoneDelete}`), {method: 'DELETE'}); notify('Zone deleted.'); await loadShipping(); $('#zone-form').elements.name.focus(); }  // the clicked button is gone; keep keyboard focus in the panel
     catch (error) { notify(error.message); }
   }
 });
@@ -640,7 +640,7 @@ $('#pickup-form').addEventListener('submit', async event => {
   catch (error) { $('#pickup-error').textContent = error.message; }
 });
 $('#pickup-remove').addEventListener('click', async () => {
-  try { await api(storePath('/shipping/pickup'), {method: 'DELETE'}); notify('Pickup turned off.'); await loadShipping(); }
+  try { await api(storePath('/shipping/pickup'), {method: 'DELETE'}); notify('Pickup turned off.'); await loadShipping(); $('#pickup-submit').focus(); }
   catch (error) { notify(error.message); }
 });
 $('#shipping-test-form').addEventListener('submit', async event => {
@@ -678,7 +678,7 @@ $('#discount-list').addEventListener('click', async event => {
     $('#discount-submit').textContent = 'Save code'; $('#discount-cancel').hidden = false; form.elements.code.focus();
   }
   if (remove && confirm(`Delete the code ${remove.dataset.codeName}?`)) {
-    try { await api(storePath(`/discounts/${remove.dataset.codeDelete}`), {method: 'DELETE'}); notify('Code deleted.'); await loadDiscounts(); }
+    try { await api(storePath(`/discounts/${remove.dataset.codeDelete}`), {method: 'DELETE'}); notify('Code deleted.'); await loadDiscounts(); $('#discount-form').elements.code.focus(); }
     catch (error) { notify(error.message); }
   }
 });

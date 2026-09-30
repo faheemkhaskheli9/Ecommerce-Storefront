@@ -228,7 +228,10 @@ function renderShipping() {
   // Keep only a choice the buyer made; never preselect pickup, or a buyer could order it without noticing.
   const previous = methodPicked ? selectedMethod()?.id : null, usable = quote.methods.filter(m => m.cod_allowed);
   const chosen = usable.some(m => m.id === previous) ? previous : usable.find(m => !m.pickup)?.id;
-  $('#shipping-methods').innerHTML = quote.methods.map(m => `<label class="shipping-option"><input type="radio" name="shipping_method" value="${m.id}" ${m.id === chosen ? 'checked' : ''} ${m.cod_allowed ? '' : 'disabled'} /> <span><b>${safe(m.name)}</b> · ${m.free_over != null ? `${money(m.fee)}, free from ${money(m.free_over)}` : money(m.fee)}${m.estimate ? ` · ${safe(m.estimate)}` : ''}${m.cod_allowed ? '' : ' · needs online payment (not available yet)'}${m.pickup && m.instructions ? `<br><small style="white-space:pre-line">${safe(m.instructions)}</small>` : ''}</span></label>`).join('');
+  // A quote lands after the buyer has tabbed on from the address, so the rebuild below would drop keyboard focus to the page.
+  const list = $('#shipping-methods'), hadFocus = list.contains(document.activeElement);
+  list.innerHTML = quote.methods.map(m => `<label class="shipping-option"><input type="radio" name="shipping_method" value="${m.id}" ${m.id === chosen ? 'checked' : ''} ${m.cod_allowed ? '' : 'disabled'} /> <span><b>${safe(m.name)}</b> · ${m.free_over != null ? `${money(m.fee)}, free from ${money(m.free_over)}` : money(m.fee)}${m.estimate ? ` · ${safe(m.estimate)}` : ''}${m.cod_allowed ? '' : ' · needs online payment (not available yet)'}${m.pickup && m.instructions ? `<br><small style="white-space:pre-line">${safe(m.instructions)}</small>` : ''}</span></label>`).join('');
+  if (hadFocus) (list.querySelector('input:checked') || list.querySelector('input:not(:disabled)'))?.focus();
   const country = form.elements.country.value.trim();
   $('#shipping-note').textContent = quote.zone ? '' : !country ? 'Enter your country, province and city to see delivery options.' : "This shop doesn't deliver to this address yet. Check the country, province and city.";
   setAddressRequired(!selectedMethod()?.pickup);

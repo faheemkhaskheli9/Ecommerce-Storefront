@@ -37,7 +37,7 @@ v2 M1, shipping and promotions, release 1.2 (branch `feat/v2-m1-shipping-promoti
 - [x] Plan items 8-9: `DiscountCode`/`DiscountRedemption`, v1 code migrated, validation with the cap under a row lock
 - [x] Plan item 10: Promotions UI with uses and discount given
 - [x] Plan item 11: COD risk counts per phone per store; flagged numbers pay the advance (the online half waits on M2)
-- [ ] M1 exit: PostgreSQL run of the new cap-race test (Docker was not running) and a keyboard-only pass
+- [x] M1 exit: PostgreSQL run (321 passed, none skipped, cap-race test included; migration round trip clean on postgres:16, 2026-09-30) and a keyboard-only pass (branch `feat/v2-m1-exit`)
 - [ ] Next release: drop `stores.discount_code`/`discount_percent`
 
 M2-M4 wait on owner answers in PRD-v2 §12: payment provider (Q1) before M2, billing (Q2/Q3) before M3.
