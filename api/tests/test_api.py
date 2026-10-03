@@ -4324,3 +4324,12 @@ def test_worker_purge_drops_old_events_and_stale_throttle_rows_but_keeps_recent_
     # Only rows older than the reporting window went, so the last 180 days of funnel counts are untouched.
     assert client.get(analytics, headers=owner, params=window).json()["funnel"] == inside_window
     assert client.get(analytics, headers=owner).json()["funnel"]["store_views"] == 2
+
+
+def test_request_completion_is_logged_with_route_template_and_no_query_string(client, caplog):
+    with caplog.at_level(logging.INFO, logger="marketday"):
+        response = client.get("/health?email=buyer@example.com")
+    assert response.status_code == 200
+    assert "request method=GET route=/health status=200" in caplog.text
+    assert f"request_id={response.headers['X-Request-Id']}" in caplog.text
+    assert "buyer@example.com" not in caplog.text

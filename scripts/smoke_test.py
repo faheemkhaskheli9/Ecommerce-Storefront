@@ -27,7 +27,14 @@ def request_json(url: str, method: str = "GET", payload: dict | None = None, tok
 
 
 def check(url: str, expected_status: int = 200) -> None:
-    request_json(url, expected_status=expected_status)
+    # Pages and the sitemap are HTML/XML, so only the status is checked here, not a JSON body.
+    try:
+        with urlopen(Request(url, headers={"User-Agent": "Marketday-smoke-test/1.0"}), timeout=15) as response:
+            if response.status != expected_status:
+                raise RuntimeError(f"{url} returned HTTP {response.status}")
+            print(f"OK {response.status} {url}")
+    except (HTTPError, URLError, TimeoutError) as error:
+        raise RuntimeError(f"Smoke check failed for {url}: {error}") from error
 
 
 def happy_path(api: str) -> None:
@@ -56,7 +63,7 @@ def main() -> int:
     if not api or not frontend:
         print("Set API_BASE_URL and FRONTEND_URL.", file=sys.stderr)
         return 2
-    check(f"{api}/health")
+    request_json(f"{api}/health")
     check(f"{api}/sitemap.xml")
     check(f"{frontend}/")
     check(f"{frontend}/store.html")
