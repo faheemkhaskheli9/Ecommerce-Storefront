@@ -66,6 +66,17 @@ def object_exists(key: str) -> bool:
     return path.is_relative_to(LOCAL_MEDIA_ROOT) and path.is_file() and path.stat().st_size <= MAX_IMAGE_BYTES
 
 
+def delete_object(key: str) -> None:
+    """Remove a stored object; a key that is already gone is not an error."""
+    if r2_configured():
+        _client().delete_object(Bucket=os.environ["R2_BUCKET_NAME"], Key=key)
+        return
+    path = (LOCAL_MEDIA_ROOT / key).resolve()
+    if not path.is_relative_to(LOCAL_MEDIA_ROOT):
+        raise ValueError("Invalid media path")
+    path.unlink(missing_ok=True)
+
+
 def public_url(key: str) -> str:
     if r2_configured():
         return f"{os.environ['R2_PUBLIC_BASE_URL'].rstrip('/')}/{key}"

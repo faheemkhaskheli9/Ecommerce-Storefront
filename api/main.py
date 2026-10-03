@@ -435,8 +435,19 @@ def apply_retention(db: Session, store: Store, now: datetime) -> dict[str, int]:
     if not store.retention_days:
         return {model.__tablename__: 0 for model, _ in retention_filters(store, now)}
     cutoff = now - timedelta(days=store.retention_days)
-    return {model.__tablename__: db.execute(delete(model).where(*conditions).execution_options(synchronize_session=False)).rowcount
-            for model, conditions in retention_filters(store, cutoff)}
+    filters = retention_filters(store, cutoff)
+    attachment_keys = set(db.scalars(select(Message.attachment_key).where(*filters[0][1], Message.attachment_key.is_not(None))))
+    deleted = {model.__tablename__: db.execute(delete(model).where(*conditions).execution_options(synchronize_session=False)).rowcount
+               for model, conditions in filters}
+    # A buyer can reuse an upload key on a later message, so only drop files no surviving message points at.
+    attachment_keys -= set(db.scalars(select(Message.attachment_key).where(Message.attachment_key.in_(attachment_keys)))) if attachment_keys else set()
+    # Deleted before the caller commits: if the commit fails, the next run deletes these messages anyway.
+    for key in attachment_keys:
+        try:
+            media.delete_object(key)
+        except Exception as error:  # an orphaned file is not worth failing the store's retention run over
+            logger.warning("attachment delete failed store=%s error=%s", store.id, type(error).__name__)
+    return deleted
 
 
 def apply_retention_policies(db: Session, now: datetime | None = None) -> int:

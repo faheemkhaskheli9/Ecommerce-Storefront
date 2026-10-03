@@ -30,8 +30,11 @@ Notable changes per release. This project follows [Semantic Versioning](https://
   the number in the box, so a period can be checked before it is saved, and it covers the
   next day's deletions. Messages and audit entries are listed one per line; anonymous
   analytics events are counted per day.
-- Not covered: orders are never deleted, a conversation emptied of messages keeps the
-  buyer's name and email, and files attached to deleted messages stay in storage.
+- A file attached to a deleted message is removed from storage as well, unless a message
+  that is kept uses the same file. If storage cannot be reached, the messages are still
+  deleted and the file is left in place.
+- Not covered: orders are never deleted, and a conversation emptied of messages keeps the
+  buyer's name and email.
 
 ### Fixed
 
