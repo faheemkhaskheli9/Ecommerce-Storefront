@@ -47,6 +47,12 @@ v2 M4, operator toil, release 2.2 (taken early: these items need no owner answer
 - [ ] Delete a message's attachment from storage when retention deletes the message (found in item 24)
 - [ ] Retention leaves emptied conversations behind with the buyer's name and email (found in item 24)
 
+v2 M0 follow-ups (found in #59):
+
+- [x] (done 2026-10-03, on `main`; see progress log) Show the delivery address on the merchant dashboard's order row. The orders API already returns `address` and the structured parts; `app.js` never rendered them, so merchants had to export the CSV to see where to ship.
+- [ ] Checkout prefill keeps the saved city/region/postal code/country when the buyer rewrites the address text, so the parts can disagree with the text.
+- [ ] Orders keep `delivery_address` and its parts forever; no retention path anonymises old orders (needs an owner decision on how long, since orders are "never deleted").
+
 M2 and M3 wait on owner answers in PRD-v2 §12: payment provider (Q1) before M2, billing (Q2/Q3) before M3.
 M4 items 23 (custom hostnames) and 26 (TURN) need Cloudflare API credentials, a staging domain and PRD Q4.
 

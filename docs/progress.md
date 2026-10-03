@@ -42,3 +42,9 @@ One line per autonomous run: date, item, branch, result.
   - `PUT /products/{id}` keeps the link when the request omits it (the editor form never sends it; before, any edit silently dropped it) and drops it when a photo key is sent. A changed link clears the error. Missing-images list and product editor show the reason.
   - Tests: `tests/test_image_import.py` (14), with a local HTTP server standing in for a public host: private and reserved addresses, schemes, ports, a redirect to the metadata address, oversize, wrong signature, 404, redirect loop, worker success/failure, edit keeps link, storefront hides both fields.
   - Known limit: if the link changes mid-download the stored object is orphaned (marked `ponytail:` in the worker).
+- 2026-10-03 · v2 M0 follow-up (from #59): delivery address on the dashboard order row · `main` (no branch or worktree, by the owner's instruction) · done (front end only, no API change, no migration; `node --check app.js` clean; Python suite not re-run because no Python file changed).
+  - `GET /stores/{slug}/orders` already returned `address` plus `city`, `region`, `postal_code` and `country`, but `app.js` never rendered them, so a merchant had to export the CSV to see where to ship.
+  - The order row now has a "Ship to:" line: the address text, then city, "region postal code", then country. Blank parts are skipped. Pickup orders have no address, so they get no line. Everything passes through `safe()`.
+  - Checked in a browser against a scratch SQLite DB (not the repo's): an order with all parts read "House 12, Street 4, Lahore, Punjab 54000, PK"; an order with only `<b>1 Test Way</b>` showed the tags as escaped text.
+  - Not checked: the 375 px layout and a real pickup order (the empty-address guard is the only branch).
+  - Added the two other #59 follow-ups to the backlog: prefill parts going stale, and order addresses never being anonymised (needs an owner decision).

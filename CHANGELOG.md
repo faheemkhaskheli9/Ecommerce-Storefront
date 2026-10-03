@@ -17,6 +17,8 @@ Notable changes per release. This project follows [Semantic Versioning](https://
   its use back.
 - The order list shows how many orders from the same phone were refused by the courier or
   cancelled at your shop. You can ask those numbers for your advance payment.
+- Each order in the dashboard now shows where to ship it: the delivery address with its
+  city, province, postal code and country. Before, the address was only in the CSV export.
 
 ### Data retention
 
