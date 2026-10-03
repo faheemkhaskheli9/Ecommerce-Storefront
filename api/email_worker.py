@@ -6,12 +6,14 @@ import os
 import secrets
 import smtplib
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session, joinedload
 
+import media
 from database import SessionLocal
 from models import AbandonedCart, AuthAttempt, CallSignal, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, EmailOutbox, OrderLookupAttempt, Product, Store, StorefrontEvent, User
 
@@ -28,6 +30,7 @@ THROTTLE_RETENTION = timedelta(days=1)  # the rate-limit windows are 15 minutes;
 CALL_SIGNAL_RETENTION = timedelta(hours=2)
 PURGE_SWEEP_SECONDS = 3600
 RETENTION_SWEEP_SECONDS = 24 * 3600  # also runs at each worker start; the delete is idempotent
+IMAGE_IMPORT_BATCH = 10  # each download is capped at media.FETCH_DEADLINE_SECONDS, so one sweep holds the loop for minutes at most
 _warned_missing_app_url = False
 logger = logging.getLogger("marketday.email")
 
@@ -102,6 +105,35 @@ def sweep_store_retention() -> int:
     from main import apply_retention_policies
     with SessionLocal() as db:
         return apply_retention_policies(db)
+
+
+def import_pending_images(db: Session) -> int:
+    """Fetch image links captured by the CSV import into storage (PRD v2 7.18); returns links tried.
+
+    A link that fails validation keeps its reason in image_import_error and is not tried again until the merchant
+    changes it. A storage error is left for the next sweep. No transaction stays open across a download, and the
+    result is only written if the product still has the same link and no photo.
+    """
+    pending = db.execute(select(Product.id, Product.store_id, Product.pending_image_url)
+                         .where(Product.image_key.is_(None), Product.pending_image_url.is_not(None), Product.image_import_error.is_(None))
+                         .order_by(Product.id).limit(IMAGE_IMPORT_BATCH)).all()
+    db.rollback()
+    for product_id, store_id, url in pending:
+        try:
+            body, content_type = media.fetch_image(url)
+            key = f"products/{store_id}/{uuid.uuid4().hex}.{media.CONTENT_TYPES[content_type]}"
+            # ponytail: if the merchant changes the link mid-download the stored object is orphaned; rare and small
+            media.put_object(key, body, content_type)
+            values = {"image_key": key, "pending_image_url": None}
+        except media.ImageFetchError as error:
+            values = {"image_import_error": str(error)[:120]}
+            logger.warning("image import rejected product=%s reason=%s", product_id, error)  # never the link: it may carry a token
+        except Exception as error:
+            logger.error("image import failed product=%s error=%s", product_id, type(error).__name__)
+            continue
+        db.execute(update(Product).where(Product.id == product_id, Product.pending_image_url == url, Product.image_key.is_(None)).values(**values))
+        db.commit()
+    return len(pending)
 
 
 def purge_stale_rows(db: Session, now: datetime) -> dict[str, int]:
@@ -252,6 +284,11 @@ def main() -> None:
             except Exception as error:
                 # Type only, matching the outbox errors: no order data or credentials in logs.
                 logger.error("unconfirmed order sweep failed error=%s", type(error).__name__)
+            try:
+                with SessionLocal() as db:
+                    import_pending_images(db)
+            except Exception as error:
+                logger.error("image import sweep failed error=%s", type(error).__name__)
             last_sweep = time.monotonic()
         if time.monotonic() - last_cart_sweep >= CART_SWEEP_SECONDS:
             try:

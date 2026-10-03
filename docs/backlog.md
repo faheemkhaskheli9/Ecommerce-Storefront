@@ -43,7 +43,7 @@ v2 M1, shipping and promotions, release 1.2 (branch `feat/v2-m1-shipping-promoti
 v2 M4, operator toil, release 2.2 (taken early: these items need no owner answer or credentials):
 
 - [x] Plan item 24: scheduled retention in the worker, with a pre-delete CSV download (branch `feat/v2-retention-schedule`, not merged)
-- [ ] Plan item 25: worker imports captured image URLs into storage (type, size, SSRF guard)
+- [x] Plan item 25: worker imports captured image URLs into storage (type, size, SSRF guard) (on `main`, 2026-10-03; see progress log)
 - [ ] Delete a message's attachment from storage when retention deletes the message (found in item 24)
 - [ ] Retention leaves emptied conversations behind with the buyer's name and email (found in item 24)
 

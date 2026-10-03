@@ -77,6 +77,7 @@ class Product(Base):
     low_stock_threshold: Mapped[int | None] = mapped_column(Integer, nullable=True)  # None = store's level
     image_key: Mapped[str | None] = mapped_column(String(180), nullable=True)
     pending_image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    image_import_error: Mapped[str | None] = mapped_column(String(120), nullable=True)  # set = the worker gave up on the link
     published: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     store: Mapped[Store] = relationship(back_populates="products")

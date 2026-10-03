@@ -120,6 +120,11 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
         raise HTTPException(422, "Upload a valid product image for this store first")
     before_product = product.inventory
     before_variants = {variant.id: variant.inventory for variant in product.variants}
+    if "pending_image_url" not in data.model_fields_set:
+        # The product editor never sends the link: keep it for the worker until a photo replaces it.
+        data.pending_image_url = None if data.image_key else product.pending_image_url
+    if data.pending_image_url != product.pending_image_url:
+        product.image_import_error = None  # a changed link gets a fresh import attempt
     for key, value in data.model_dump(exclude={"variants"}).items():
         setattr(product, key, value)
     if data.variants is not None:
@@ -281,4 +286,5 @@ async def import_products(slug: str, request: Request, user: User = Depends(curr
 def missing_product_images(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db, "manage_products")
     rows = db.scalars(select(Product).where(Product.store_id == store.id, Product.image_key.is_(None)).order_by(Product.created_at.desc())).all()
-    return [{"id": product.id, "name": product.name, "pending_image_url": product.pending_image_url} for product in rows]
+    return [{"id": product.id, "name": product.name, "pending_image_url": product.pending_image_url, "image_import_error": product.image_import_error}
+            for product in rows]

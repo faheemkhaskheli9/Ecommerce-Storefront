@@ -230,7 +230,7 @@ def stock_threshold(store: Store, product: Product) -> int:
 def product_payload(product: Product):
     return {"id": product.id, "name": product.name, "description": product.description, "category": product.category,
             "price": float(product.price), "inventory": product.inventory, "low_stock_threshold": product.low_stock_threshold, "image_url": media.public_url(product.image_key) if product.image_key else None,
-            "image_key": product.image_key, "pending_image_url": product.pending_image_url, "published": product.published,
+            "image_key": product.image_key, "pending_image_url": product.pending_image_url, "image_import_error": product.image_import_error, "published": product.published,
             "variants": [{"id": v.id, "name": v.name, "sku": v.sku, "price": float(v.price) if v.price is not None else None, "inventory": v.inventory} for v in product.variants]}
 
 
@@ -238,6 +238,7 @@ def public_product_payload(product: Product):
     result = product_payload(product)
     result.pop("image_key", None)
     result.pop("pending_image_url", None)
+    result.pop("image_import_error", None)
     result.pop("low_stock_threshold", None)
     for variant in result["variants"]:
         variant.pop("sku", None)

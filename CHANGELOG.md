@@ -33,6 +33,15 @@ Notable changes per release. This project follows [Semantic Versioning](https://
 - Not covered: orders are never deleted, a conversation emptied of messages keeps the
   buyer's name and email, and files attached to deleted messages stay in storage.
 
+### Product images from import links
+
+- Image links in a product CSV import are now downloaded by the background worker and
+  become the product photo. Before, they were only recorded and the photo had to be
+  uploaded by hand. Links to private or internal addresses, other ports or schemes, files
+  over 2 MB and anything that is not a JPEG, PNG or WebP are refused; the reason shows in
+  the product editor. Editing a product keeps its link; changing the link retries it.
+  Needs migration `20261003imageimport`.
+
 ### Fixed
 
 - Checkout no longer drops keyboard focus when delivery options load after you tab on from

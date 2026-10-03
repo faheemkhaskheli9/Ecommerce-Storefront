@@ -238,7 +238,7 @@ function openProduct(product = null) {
     $('#stock-history').innerHTML = `<b>Stock history</b><ul>${rows.map(r => `<li>${safe(new Date(r.created_at).toLocaleString())} · ${safe(r.reason)} ${safe(r.change > 0 ? `+${r.change}` : r.change)} → ${safe(r.quantity)}${r.variant_id ? ` · ${safe(variantName(r.variant_id) || 'Removed option')}` : ''} · ${safe(r.actor_email || (r.reason === 'cancel' ? 'Auto-cancel (unconfirmed)' : 'Shopper'))}${r.order_number ? ` · #${safe(r.order_number)}` : ''}</li>`).join('')}</ul>`;
     $('#stock-history').hidden = false;
   }).catch(() => {});
-  if (product) { for (const key of ['name','price','category','description','inventory','low_stock_threshold']) $('#product-form').elements[key].value = product[key] ?? ''; $('#product-form').elements.variants.value = (product.variants || []).map(v => [v.name, v.sku || '', v.price ?? '', v.inventory].join(' | ')).join('\n'); $('#image-preview').innerHTML = product.image_url ? `<img src="${safe(product.image_url)}" alt="Current product photo" />` : '<span>No product photo</span>'; $('#photo-remove').hidden = !product.image_url; }
+  if (product) { for (const key of ['name','price','category','description','inventory','low_stock_threshold']) $('#product-form').elements[key].value = product[key] ?? ''; $('#product-form').elements.variants.value = (product.variants || []).map(v => [v.name, v.sku || '', v.price ?? '', v.inventory].join(' | ')).join('\n'); $('#image-preview').innerHTML = product.image_url ? `<img src="${safe(product.image_url)}" alt="Current product photo" />` : `<span>${product.image_import_error ? `Photo link could not be imported: ${safe(product.image_import_error)}. Upload a photo instead.` : product.pending_image_url ? 'Photo is being fetched from its image link.' : 'No product photo'}</span>`; $('#photo-remove').hidden = !product.image_url; }
   else { $('#product-form').elements.variants.value = ''; $('#image-preview').innerHTML = '<span>Image preview</span>'; $('#photo-remove').hidden = true; }
   $('#product-dialog').showModal();
 }
@@ -719,7 +719,7 @@ $('#products-import').addEventListener('change', async event => {
     const response = await fetch(`${API}/stores/${encodeURIComponent(tenant.slug)}/products/import.csv`, {method:'POST', headers:{Authorization:`Bearer ${token}`, 'Content-Type':'text/csv'}, body:file});
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.detail || 'CSV import failed.');
-    await loadProducts(); render(); notify(`${data.imported} products imported.${data.pending_images?.length ? ' Some images need upload follow-up.' : ''}`);
+    await loadProducts(); render(); notify(`${data.imported} products imported.${data.pending_images?.length ? ' Photos from image links are fetched in the background.' : ''}`);
   } catch(error) { notify(error.message); }
 });
 
