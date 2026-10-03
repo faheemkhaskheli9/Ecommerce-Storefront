@@ -45,7 +45,7 @@ v2 M4, operator toil, release 2.2 (taken early: these items need no owner answer
 - [x] Plan item 24: scheduled retention in the worker, with a pre-delete CSV download (branch `feat/v2-retention-schedule`, not merged)
 - [ ] Plan item 25: worker imports captured image URLs into storage (type, size, SSRF guard)
 - [x] Delete a message's attachment from storage when retention deletes the message (found in item 24; branch `feat/retention-attachments`, not merged)
-- [ ] Retention leaves emptied conversations behind with the buyer's name and email (found in item 24)
+- [x] Retention leaves emptied conversations behind with the buyer's name and email (found in item 24; branch `feat/retention-conversations`, stacked on `feat/retention-attachments`, not merged)
 
 M2 and M3 wait on owner answers in PRD-v2 §12: payment provider (Q1) before M2, billing (Q2/Q3) before M3.
 M4 items 23 (custom hostnames) and 26 (TURN) need Cloudflare API credentials, a staging domain and PRD Q4.

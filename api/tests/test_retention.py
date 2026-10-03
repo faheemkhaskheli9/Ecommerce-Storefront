@@ -116,6 +116,30 @@ def test_retention_deletes_an_expired_messages_attachment_but_not_one_still_in_u
     assert sorted(path.stem[0] for path in tmp_path.rglob("*.png")) == ["b", "c"]
 
 
+def test_retention_deletes_a_conversation_it_emptied_with_the_buyers_name_and_email(client):
+    owner, shop = shop_with_history(client, "a@example.com", "threads", retention_days=30)
+    shop_with_history(client, "b@example.com", "other-threads", retention_days=30)
+    old = datetime.now(timezone.utc) - timedelta(days=40)
+    with client.test_session_factory() as db:
+        live = db.scalar(select(Conversation).join(Store).where(Store.slug == "threads"))
+        live.created_at = old  # old thread, but its recent message keeps it
+        stale = Conversation(store_id=live.store_id, order_id=live.order_id, customer_name="Gone Buyer", customer_email="gone@example.com",
+                             customer_token_hash="s" * 64, created_at=old)
+        db.add(stale)
+        db.flush()
+        db.add(Message(conversation_id=stale.id, sender="customer", body="only old", created_at=old))
+        other = db.scalar(select(Conversation).join(Store).where(Store.slug == "other-threads"))
+        other.created_at = old
+        db.commit()
+    rows = preview(client, owner, "threads")
+    assert [row[3] for row in rows if row[0] == "conversation"] == ["Gone Buyer <gone@example.com>"]
+    assert client.post("/stores/threads/retention/apply", headers=owner).json()["deleted_conversations"] == 1
+    with client.test_session_factory() as db:
+        names = db.scalars(select(Conversation.customer_name).join(Store).where(Store.slug.in_(["threads", "other-threads"]))).all()
+    assert sorted(names) == ["Buyer Name", "Buyer Name"]
+    assert kept(client, "threads")[0] == ["recent question at threads"]
+
+
 def test_a_storage_failure_does_not_stop_the_retention_run(client, monkeypatch):
     shop_with_history(client, "a@example.com", "storage-down", retention_days=30)
     with client.test_session_factory() as db:
@@ -187,7 +211,7 @@ def test_retention_preview_lists_what_the_next_run_deletes_and_nothing_else(clie
     client.patch(f"/stores/{slug}/settings", headers=owner, json={"currency": "USD", "retention_days": 30})
     assert preview(client, owner, slug) == rows
     applied = client.post(f"/stores/{slug}/retention/apply", headers=owner).json()
-    assert applied == {"deleted_messages": 1, "deleted_audit_logs": 1, "deleted_events": 2, "retention_days": 30}
+    assert applied == {"deleted_messages": 1, "deleted_conversations": 0, "deleted_audit_logs": 1, "deleted_events": 2, "retention_days": 30}
     assert preview(client, owner, slug) == [due_tomorrow]  # today's run left it; it was already in yesterday's file
     assert kept(client, "other-shop")[0] == ["old question at other-shop", "recent question at other-shop"]
 

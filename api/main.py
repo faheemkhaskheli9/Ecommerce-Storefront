@@ -425,7 +425,11 @@ def retention_filters(store: Store, cutoff: datetime):
     """What a store's retention policy covers, as (model, conditions). The delete and its CSV preview share this,
     so for one cutoff the download lists exactly the rows the policy removes."""
     conversations = select(Conversation.id).where(Conversation.store_id == store.id)
+    # A thread with nothing newer than the cutoff is gone once its messages are, and it still holds the buyer's name and
+    # email. Deleted after the messages; the condition reads the same either side of that delete, so the preview matches.
+    newer = select(Message.id).where(Message.conversation_id == Conversation.id, Message.created_at >= cutoff).exists()
     return ((Message, (Message.conversation_id.in_(conversations), Message.created_at < cutoff)),
+            (Conversation, (Conversation.store_id == store.id, Conversation.created_at < cutoff, ~newer)),
             (AuditLog, (AuditLog.store_id == store.id, AuditLog.created_at < cutoff)),
             (StorefrontEvent, (StorefrontEvent.store_id == store.id, StorefrontEvent.created_at < cutoff)))
 
