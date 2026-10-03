@@ -545,8 +545,19 @@ function prefillCheckout() {
     // Copy the saved address as one unit, never mix its parts into a typed address.
     form.elements.delivery_address.value = preferred.address;
     for (const field of ADDRESS_PARTS) form.elements[field].value = preferred[field] ?? '';
+    prefilledAddress = preferred;
   }
 }
+// Rewriting the prefilled address text drops the saved parts the buyer left alone, so a stale city or country
+// cannot pick the delivery zone or reach the order. Even a typo fix clears them; the shipping note asks again.
+let prefilledAddress = null;
+$('#checkout-form').elements.delivery_address.addEventListener('change', event => {
+  const saved = prefilledAddress, form = event.target.form;
+  if (!saved || event.target.value === saved.address) return;
+  prefilledAddress = null;
+  for (const field of ADDRESS_PARTS) if (form.elements[field].value === (saved[field] ?? '')) form.elements[field].value = '';
+  refreshShipping();
+});
 $('#account-open').addEventListener('click', () => { $('#account-error').textContent = ''; $('#account-dialog').showModal(); });
 $('#account-close').addEventListener('click', () => $('#account-dialog').close());
 $('#account-toggle').addEventListener('click', () => {
