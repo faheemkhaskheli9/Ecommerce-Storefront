@@ -1,5 +1,6 @@
 import re
 import unicodedata
+from datetime import datetime
 from typing import Annotated
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 from decimal import Decimal
@@ -64,8 +65,6 @@ class CommerceSettingsUpdate(BaseModel):
     currency: str = Field(pattern=r"^(USD|PKR)$")
     shipping_fee: Decimal = Field(default=Decimal("0.00"), ge=0, max_digits=10, decimal_places=2)
     tax_rate: Decimal = Field(default=Decimal("0.00"), ge=0, le=100, max_digits=5, decimal_places=2)
-    discount_code: str | None = Field(default=None, min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
-    discount_percent: Decimal = Field(default=Decimal("0.00"), ge=0, le=100, max_digits=5, decimal_places=2)
     seo_title: str = Field(default="", max_length=70)
     seo_description: str = Field(default="", max_length=160)
     low_stock_threshold: int | None = Field(default=None, ge=0, le=1000000)
@@ -78,6 +77,7 @@ class CommerceSettingsUpdate(BaseModel):
     advance_mode: str | None = Field(default=None, pattern=r"^(off|fixed|percent)$")
     advance_value: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
     advance_min_order_total: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
+    cod_risk_threshold: int | None = Field(default=None, ge=0, le=100)
 
 
 class ProductVariantInput(BaseModel):
@@ -132,9 +132,10 @@ class OrderCreate(AddressParts):
     buyer_name: str = Field(min_length=2, max_length=120)
     buyer_email: str = Field(min_length=5, max_length=254)
     buyer_phone: str = Field(min_length=7, max_length=40)
-    delivery_address: str = Field(min_length=5, max_length=500)
+    delivery_address: str = Field(default="", max_length=500)  # required (5+ chars) unless the method is pickup; checked in place_order
     items: list[OrderLine] = Field(min_length=1, max_length=30)
     discount_code: str | None = Field(default=None, max_length=32)
+    shipping_method_id: int | None = Field(default=None, gt=0)
     idempotency_key: str | None = Field(default=None, min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     cart_token: str | None = Field(default=None, min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
 
@@ -395,6 +396,56 @@ class SuspensionUpdate(BaseModel):
     @classmethod
     def clean_reason(cls, value: str) -> str:
         return strip_controls(value).strip()
+
+
+Money = Annotated[Decimal, Field(ge=0, max_digits=10, decimal_places=2)]
+
+
+class ShippingMethodInput(BaseModel):
+    name: OneLine = Field(min_length=1, max_length=80)
+    fee: Money = Decimal("0.00")
+    free_over: Money | None = None  # the fee is waived when the bag's subtotal reaches this
+    estimate: OneLine = Field(default="", max_length=120)
+    instructions: str = Field(default="", max_length=500)  # pickup address and hours; shown at checkout
+    cod_allowed: bool = True
+
+    @field_validator("instructions")
+    @classmethod
+    def clean_instructions(cls, value: str) -> str:
+        return strip_controls(value, keep="\n").strip()
+
+
+class ShippingRuleInput(AddressParts):
+    country: str = Field(max_length=2, pattern=r"^[A-Z]{2}$")
+
+
+class ShippingZoneInput(BaseModel):
+    name: OneLine = Field(min_length=1, max_length=80)
+    rules: list[ShippingRuleInput] = Field(min_length=1, max_length=100)
+    methods: list[ShippingMethodInput] = Field(min_length=1, max_length=10)
+
+
+class ShippingQuoteRequest(AddressParts):
+    subtotal: Money | None = None
+
+
+class DiscountCodeInput(BaseModel):
+    code: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
+    kind: str = Field(pattern=r"^(percent|fixed|free_shipping)$")
+    value: Money = Decimal("0.00")
+    min_subtotal: Money = Decimal("0.00")
+    starts_at: datetime | None = None
+    ends_at: datetime | None = None
+    max_uses: int | None = Field(default=None, ge=1, le=1000000)
+    per_buyer_limit: int | None = Field(default=None, ge=1, le=1000)
+    active: bool = True
+    product_ids: list[int] = Field(default_factory=list, max_length=200)
+    categories: list[OneLine] = Field(default_factory=list, max_length=50)
+
+    @field_validator("code")
+    @classmethod
+    def upper_code(cls, value: str) -> str:
+        return value.upper()
 
 
 class AbuseReportResolution(BaseModel):

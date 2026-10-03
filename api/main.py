@@ -17,13 +17,13 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from database import SessionLocal, get_db
 from email_worker import cancel_cart_reminders
-from models import AbandonedCart, AuditLog, AuthAttempt, CartReminderSuppression, CartUnsubscribeToken, Conversation, Customer, CustomerAddress, CustomerToken, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Notification, Order, OrderLookupAttempt, Product, ProductVariant, ReturnRequest, Store, StoreMember, User
+from models import AbandonedCart, AuditLog, AuthAttempt, CartReminderSuppression, CartUnsubscribeToken, Conversation, Customer, CustomerAddress, CustomerToken, DiscountCode, DiscountRedemption, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderLookupAttempt, Product, ProductVariant, ReturnRequest, Store, StoreMember, StorefrontEvent, User
 from schemas import ADDRESS_FIELDS, SuspensionUpdate, normalize_phone, strip_controls
 import media
 import uuid
@@ -248,7 +248,7 @@ def store_payload(store: Store):
     result = {"id": store.id, "name": store.name, "slug": store.slug, "description": store.description,
               "template": store.template, "palette": store.palette, "currency": store.currency,
               "shipping_fee": float(store.shipping_fee or 0), "tax_rate": float(store.tax_rate or 0),
-              "discount_code": store.discount_code, "discount_percent": float(store.discount_percent or 0),
+              "cod_risk_threshold": store.cod_risk_threshold or 0,
               "seo_title": store.seo_title or "", "seo_description": store.seo_description or "",
               "low_stock_threshold": store.low_stock_threshold or 0, "retention_days": store.retention_days or 0,
               "analytics_enabled": bool(store.analytics_enabled),
@@ -268,9 +268,10 @@ def advance_payments_enabled() -> bool:
     return os.getenv("ADVANCE_PAYMENTS_ENABLED", "").lower() in ("1", "true", "yes")
 
 
-def advance_due_for(store: Store, total: Decimal) -> Decimal:
-    """Advance the buyer prepays by bank transfer/Raast; snapshotted on the order so later setting changes never alter it."""
-    if not advance_payments_enabled() or (store.advance_mode or "off") == "off" or total < Decimal(store.advance_min_order_total or 0):
+def advance_due_for(store: Store, total: Decimal, flagged: bool = False) -> Decimal:
+    """Advance the buyer prepays by bank transfer/Raast; snapshotted on the order so later setting changes never alter it.
+    A flagged COD number (PRD 7.19) pays it whatever the order size."""
+    if not advance_payments_enabled() or (store.advance_mode or "off") == "off" or (not flagged and total < Decimal(store.advance_min_order_total or 0)):
         return Decimal("0.00")
     value = Decimal(store.advance_value or 0)
     due = value if store.advance_mode == "fixed" else total * value / Decimal("100")
@@ -281,7 +282,9 @@ def order_receipt(order: Order, message: str) -> dict:
     return {"order_number": order.order_number, "status": order.status, "subtotal": float(order.subtotal), "shipping": float(order.shipping),
             "tax": float(order.tax), "discount": float(order.discount), "total": float(order.total), "currency": order.currency,
             "payment_method": order.payment_method, "payment_status": order.payment_status, "advance_due": float(order.advance_due or 0),
-            "advance_instructions": order.advance_instructions or "", "message": message}
+            "advance_instructions": order.advance_instructions or "", "message": message,
+            # only for stores with shipping zones, so a v1 flat-fee store's receipt keeps its exact shape
+            **({"shipping_method": order.shipping_method, "shipping_estimate": order.shipping_estimate} if order.shipping_method else {})}
 
 
 def queue_email(db: Session, event_key: str, recipient: str, subject: str, body: str, store_id: int | None = None):
@@ -418,6 +421,48 @@ def cancel_stale_unconfirmed_orders(db: Session, now: datetime | None = None) ->
     return cancelled
 
 
+def retention_filters(store: Store, cutoff: datetime):
+    """What a store's retention policy covers, as (model, conditions). The delete and its CSV preview share this,
+    so for one cutoff the download lists exactly the rows the policy removes."""
+    conversations = select(Conversation.id).where(Conversation.store_id == store.id)
+    return ((Message, (Message.conversation_id.in_(conversations), Message.created_at < cutoff)),
+            (AuditLog, (AuditLog.store_id == store.id, AuditLog.created_at < cutoff)),
+            (StorefrontEvent, (StorefrontEvent.store_id == store.id, StorefrontEvent.created_at < cutoff)))
+
+
+def apply_retention(db: Session, store: Store, now: datetime) -> dict[str, int]:
+    """Delete the store's rows older than its retention period; returns rows deleted per table. Caller commits."""
+    if not store.retention_days:
+        return {model.__tablename__: 0 for model, _ in retention_filters(store, now)}
+    cutoff = now - timedelta(days=store.retention_days)
+    return {model.__tablename__: db.execute(delete(model).where(*conditions).execution_options(synchronize_session=False)).rowcount
+            for model, conditions in retention_filters(store, cutoff)}
+
+
+def apply_retention_policies(db: Session, now: datetime | None = None) -> int:
+    """Apply every store's retention period (the worker's daily job); returns how many stores lost rows."""
+    now = now or utcnow()
+    applied = 0
+    # A suspended store, or one whose owner is suspended, is frozen for review: its messages and audit trail are
+    # evidence, and the owner cannot sign in to download them first.
+    for store_id in db.scalars(select(Store.id).join(User, User.id == Store.owner_id).where(
+            Store.retention_days > 0, Store.suspended_at.is_(None), User.suspended_at.is_(None))).all():
+        # Commit per store so one store's failure does not roll back the others.
+        try:
+            store = db.get(Store, store_id)
+            deleted = apply_retention(db, store, now)
+            if any(deleted.values()):
+                audit(db, store, None, "retention.applied", "store", store.id)
+            db.commit()
+            if any(deleted.values()):
+                logger.info("retention applied store=%s %s", store_id, deleted)  # counts only
+                applied += 1
+        except Exception as error:
+            db.rollback()
+            logger.error("retention sweep failed store=%s error=%s", store_id, type(error).__name__)
+    return applied
+
+
 def restock_order_items(db: Session, store: Store, order: Order, reason: str, actor: User | None) -> None:
     """Put an order's quantities back on the shelf and log each move. Deleted products are skipped. Caller commits."""
     product_ids = {item.product_id for item in order.items if item.product_id is not None}
@@ -446,6 +491,8 @@ def apply_order_status(db: Session, store: Store, order: Order, status: str, act
         audit(db, store, actor, f"order.payment_updated:{order.payment_status}->paid", "order", order.order_number)
         order.payment_status = "paid"
     if status in RESTOCK_REASONS and order.payment_status == "pending":
+        if status == "cancelled":  # a refused parcel still used the code; only a cancelled unpaid order gives it back
+            release_discount(db, order)
         audit(db, store, actor, "order.payment_updated:pending->cancelled", "order", order.order_number)
         order.payment_status = "cancelled"
     if changed:
@@ -458,6 +505,24 @@ def apply_order_status(db: Session, store: Store, order: Order, status: str, act
                         f"Hello {order.buyer_name},\n\nYour order from {store.name} is now {status}. Sign in to contact the store if you have questions."
                         + (f"\n{tracking}" if tracking else ""),
                         store.id)
+
+
+def cod_risk_counts(db: Session, store_id: int, phones) -> dict[str, dict[str, int]]:
+    """Refused (returned_to_origin) and cancelled orders per phone at one store only - never across stores."""
+    counts = {}
+    for phone, status, count in db.execute(select(Order.buyer_phone, Order.status, func.count(Order.id)).where(
+            Order.store_id == store_id, Order.buyer_phone.in_(set(phones)), Order.status.in_(("returned_to_origin", "cancelled")))
+            .group_by(Order.buyer_phone, Order.status)).all():
+        counts.setdefault(phone, {"refused": 0, "cancelled": 0})["refused" if status == "returned_to_origin" else "cancelled"] = count
+    return counts
+
+
+def release_discount(db: Session, order: Order) -> None:
+    redemption = db.scalar(select(DiscountRedemption).where(DiscountRedemption.order_id == order.id))
+    if redemption:
+        code = db.scalar(select(DiscountCode).where(DiscountCode.id == redemption.code_id).with_for_update())
+        code.uses = max(0, code.uses - 1)
+        db.delete(redemption)
 
 
 def client_ip(request: Request) -> str:
@@ -792,7 +857,7 @@ def apply_suspension(db: Session, admin: User, target: Store | User, data: Suspe
 # Routers import main, so this block must stay last. Names tests monkeypatch on main
 # (client_ip, enforce_auth_limit, apply_order_status, public_store_or_404, cancel_cart_reminders)
 # are called as main.<name> inside routers so the patch is seen.
-from routers import system, auth, stores, analytics, carts, catalog, uploads, orders, messaging, returns, customers, reviews, seo, admin  # noqa: E402
+from routers import system, auth, stores, analytics, carts, catalog, uploads, orders, messaging, returns, customers, reviews, seo, admin, shipping, promotions  # noqa: E402
 
-for module in (system, auth, stores, analytics, carts, catalog, uploads, orders, messaging, returns, customers, reviews, seo, admin):
+for module in (system, auth, stores, analytics, carts, catalog, uploads, orders, messaging, returns, customers, reviews, seo, admin, shipping, promotions):
     app.include_router(module.router)

@@ -4,8 +4,42 @@ Notable changes per release. This project follows [Semantic Versioning](https://
 
 ## Unreleased
 
+### Shipping and promotions (v2 M1)
+
+- Shipping zones by country, province or city (the most specific match wins; overlaps are
+  refused on save), each with delivery methods: fee, free-over threshold, estimate and
+  whether cash on delivery is allowed. Optional store pickup needs no address. Checkout
+  asks for a method once a store has any and keeps a snapshot of it on the order. Stores
+  without zones keep the flat delivery fee, unchanged.
+- Discount codes are now their own records, managed under Settings → Promotions: percent,
+  amount or free delivery, with a minimum spend, dates, a total-use cap, a per-buyer limit
+  and a category scope. Each v1 store code is carried over. Cancelling an unpaid order gives
+  its use back.
+- The order list shows how many orders from the same phone were refused by the courier or
+  cancelled at your shop. You can ask those numbers for your advance payment.
+
+### Data retention
+
+- A store's retention period is now applied automatically once a day by the background
+  worker. Before, nothing was deleted until someone called the retention endpoint.
+  **Upgrade note:** a store that already has a retention period saved starts losing
+  messages, audit entries and analytics events older than that period as soon as the new
+  worker starts. Check `select slug, retention_days from stores where retention_days > 0`
+  before deploying. Suspended stores, and stores whose owner is suspended, are skipped.
+- Settings → Data retention has a "Download what would be deleted (CSV)" button. It uses
+  the number in the box, so a period can be checked before it is saved, and it covers the
+  next day's deletions. Messages and audit entries are listed one per line; anonymous
+  analytics events are counted per day.
+- Not covered: orders are never deleted, a conversation emptied of messages keeps the
+  buyer's name and email, and files attached to deleted messages stay in storage.
+
 ### Fixed
 
+- Checkout no longer drops keyboard focus when delivery options load after you tab on from
+  the address. In Settings, deleting a shipping zone or discount code, or turning off pickup,
+  keeps focus in that panel, and each Edit and Delete button names its zone or code for
+  screen readers.
+- Store settings no longer scroll sideways on a phone (the product feed URL now wraps).
 - A newline in a store name no longer stops every email with the name in its subject
   (order notifications, confirmation and password-reset mail). Store and product names are
   saved as one line, including CSV-imported names. Every address the app sends mail to, now

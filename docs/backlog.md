@@ -30,6 +30,26 @@ v2 M0, foundation, release 1.1 (plan: `docs/PLAN-v2.md`; spec: `docs/PRD-v2.md`)
 - [x] #59 [P1] v2 M0: structured checkout address fields on orders and saved addresses
 - [x] Record COD parcels returned by the courier (`returned_to_origin`)
 
+v2 M1, shipping and promotions, release 1.2 (branch `feat/v2-m1-shipping-promotions`, not merged):
+
+- [x] Plan items 4-6: shipping zones, rules and methods, quote endpoint, method at checkout, pickup, `cod_allowed`
+- [x] Plan item 7: Shipping settings UI and checkout method picker
+- [x] Plan items 8-9: `DiscountCode`/`DiscountRedemption`, v1 code migrated, validation with the cap under a row lock
+- [x] Plan item 10: Promotions UI with uses and discount given
+- [x] Plan item 11: COD risk counts per phone per store; flagged numbers pay the advance (the online half waits on M2)
+- [x] M1 exit: PostgreSQL run (321 passed, none skipped, cap-race test included; migration round trip clean on postgres:16, 2026-09-30) and a keyboard-only pass (branch `feat/v2-m1-exit`)
+- [ ] Next release: drop `stores.discount_code`/`discount_percent`
+
+v2 M4, operator toil, release 2.2 (taken early: these items need no owner answer or credentials):
+
+- [x] Plan item 24: scheduled retention in the worker, with a pre-delete CSV download (branch `feat/v2-retention-schedule`, not merged)
+- [ ] Plan item 25: worker imports captured image URLs into storage (type, size, SSRF guard)
+- [ ] Delete a message's attachment from storage when retention deletes the message (found in item 24)
+- [ ] Retention leaves emptied conversations behind with the buyer's name and email (found in item 24)
+
+M2 and M3 wait on owner answers in PRD-v2 §12: payment provider (Q1) before M2, billing (Q2/Q3) before M3.
+M4 items 23 (custom hostnames) and 26 (TURN) need Cloudflare API credentials, a staging domain and PRD Q4.
+
 Blocked / deferred:
 
 - Skipped by the owner for now: GitHub Actions (billing) and payments (#7). Advance
