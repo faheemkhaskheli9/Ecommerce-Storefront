@@ -35,8 +35,10 @@ Notable changes per release. This project follows [Semantic Versioning](https://
 - A file attached to a deleted message is removed from storage as well, unless a message
   that is kept uses the same file. If storage cannot be reached, the messages are still
   deleted and the file is left in place.
-- Not covered: orders are never deleted, and a conversation emptied of messages keeps the
-  buyer's name and email.
+- A conversation is deleted, with the buyer's name and email it holds, once it is older than
+  the period and has no message inside it. The preview lists it on a `conversation` line.
+  `POST /retention/apply` also returns `deleted_conversations`.
+- Not covered: orders are never deleted.
 
 ### Product images from import links
 

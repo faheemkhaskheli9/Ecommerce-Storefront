@@ -261,7 +261,7 @@ def apply_retention_policy(slug: str, user: User = Depends(current_user), db: Se
     if store.retention_days:
         audit(db, store, user, "retention.applied", "store", store.id)
     db.commit()
-    return {"deleted_messages": deleted["messages"], "deleted_audit_logs": deleted["audit_logs"], "deleted_events": deleted["storefront_events"],
+    return {"deleted_messages": deleted["messages"], "deleted_conversations": deleted["conversations"], "deleted_audit_logs": deleted["audit_logs"], "deleted_events": deleted["storefront_events"],
             "retention_days": store.retention_days or 0}
 
 
@@ -275,11 +275,14 @@ def retention_preview(slug: str, retention_days: int | None = Query(default=None
     if days:
         # The worker runs daily at no fixed hour, so the file looks a day ahead: whenever the next run comes, every row
         # it deletes is in here. Later runs delete later rows, so an archive needs a fresh download.
-        (_, messages), (_, audits), (_, events) = retention_filters(store, utcnow() + timedelta(days=1) - timedelta(days=days))
+        (_, messages), (_, conversations), (_, audits), (_, events) = retention_filters(store, utcnow() + timedelta(days=1) - timedelta(days=days))
         # ponytail: built in memory like the other exports; stream it if a store's message history outgrows that.
         for message, customer in db.execute(select(Message, Conversation.customer_name).join(Conversation).where(*messages).order_by(Message.created_at)):
             rows.append(["message", message.created_at.isoformat(), f"conversation {message.conversation_id} ({customer})",
                          f"{message.sender}: {message.body}" + (f" [attachment: {message.attachment_name}]" if message.attachment_name else ""), 1])
+        for chat in db.scalars(select(Conversation).where(*conversations).order_by(Conversation.created_at)):
+            rows.append(["conversation", chat.created_at.isoformat(), f"conversation {chat.id} (order {chat.order_id})",
+                         f"{chat.customer_name} <{chat.customer_email}>", 1])
         for row in db.scalars(select(AuditLog).where(*audits).order_by(AuditLog.created_at)):
             rows.append(["audit_log", row.created_at.isoformat(), f"{row.resource_type} {row.resource_id}", row.action, 1])
         # Anonymous steps are counted per day, not listed: a busy shop has tens of thousands and no row says anything alone.
