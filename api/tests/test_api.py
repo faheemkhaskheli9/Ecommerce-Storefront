@@ -2751,6 +2751,32 @@ def test_withdraw_and_unsubscribe_cancel_pending_reminder(client):
     assert reminders(client) == [] and saved_carts(client) == []
 
 
+def test_store_can_turn_off_cart_reminders(client):
+    owner = cart_owner(client)
+    shop, other = store(client, owner), store(client, owner, "Other Shop", "other-shop")
+    item, other_item = product(client, owner, shop["slug"]), product(client, owner, other["slug"])
+    path = f"/stores/{shop['slug']}/carts"
+    client.post(path, json=cart_payload(item))
+    client.post(f"/stores/{other['slug']}/carts", json=cart_payload(other_item, token="other-cart-00000001", email="other@example.com"))
+    assert client.get(f"/stores/{shop['slug']}").json()["cart_reminders_enabled"] is True
+    assert sweep(client, timedelta(hours=5)) == 2 and len(reminders(client)) == 2
+    assert set_commerce(client, owner, shop["slug"], cart_reminders_enabled=False)["cart_reminders_enabled"] is False
+    # Off deletes this store's saved bags and undelivered reminders; the other store keeps its own.
+    assert [cart.store_id for cart in saved_carts(client)] == [other["id"]]
+    assert [mail.store_id for mail in reminders(client)] == [other["id"]]
+    assert client.get(f"/stores/{shop['slug']}").json()["cart_reminders_enabled"] is False
+    assert client.post(path, json=cart_payload(item, token="new-cart-000000001")).status_code == 204
+    assert [cart.store_id for cart in saved_carts(client)] == [other["id"]]
+    assert client.post(path, json=cart_payload(item, consent=False)).status_code == 204  # withdrawal still answers
+    # A bag saved just before the switch flipped is never mailed.
+    assert set_commerce(client, owner, shop["slug"], cart_reminders_enabled=True)["cart_reminders_enabled"] is True
+    client.post(path, json=cart_payload(item, token="late-cart-00000001", email="late@example.com"))
+    with client.test_session_factory() as db:
+        db.get(Store, shop["id"]).cart_reminders_enabled = False
+        db.commit()
+    assert sweep(client, timedelta(hours=5)) == 0 and len(reminders(client)) == 1
+
+
 def test_sweep_purges_old_finished_reminders_only(client):
     owner = cart_owner(client)
     shop = store(client, owner)

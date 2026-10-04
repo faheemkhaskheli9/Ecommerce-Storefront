@@ -8,10 +8,10 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, Request
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 from database import get_db
-from models import AuditLog, Conversation, EmailOutbox, Message, Notification, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
+from models import AbandonedCart, AuditLog, Conversation, EmailOutbox, Message, Notification, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
 from schemas import CommerceSettingsUpdate, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StoreUpdate
 import main
 from main import SLUG_RESERVED, advance_payments_enabled, apply_retention, audit, csv_response, current_user, owner_store, queue_email, retention_filters, store_payload, utcnow
@@ -115,6 +115,11 @@ def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = 
     if (data.cod_risk_threshold if data.cod_risk_threshold is not None else store.cod_risk_threshold or 0) > 0 and mode == "off":
         raise HTTPException(422, "Turn on advance payment before asking flagged numbers for one")
     instructions_changed = data.advance_payment_instructions is not None and data.advance_payment_instructions.strip() != (store.advance_payment_instructions or "")
+    if data.cart_reminders_enabled is False and store.cart_reminders_enabled:
+        # The saved bags hold emails collected only for the reminder, so they go with it. Bags first: on PostgreSQL that
+        # waits for a running sweep, so the pending-mail delete then also sees any reminder it just queued.
+        db.execute(delete(AbandonedCart).where(AbandonedCart.store_id == store.id))
+        db.execute(delete(EmailOutbox).where(EmailOutbox.store_id == store.id, EmailOutbox.event_key.like("cart-reminder:%"), EmailOutbox.status == "pending"))
     for key, value in data.model_dump().items():
         if value is None:
             continue

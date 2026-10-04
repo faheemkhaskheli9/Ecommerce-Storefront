@@ -252,7 +252,7 @@ def store_payload(store: Store):
               "cod_risk_threshold": store.cod_risk_threshold or 0,
               "seo_title": store.seo_title or "", "seo_description": store.seo_description or "",
               "low_stock_threshold": store.low_stock_threshold or 0, "retention_days": store.retention_days or 0,
-              "analytics_enabled": bool(store.analytics_enabled),
+              "analytics_enabled": bool(store.analytics_enabled), "cart_reminders_enabled": bool(store.cart_reminders_enabled),
               "unconfirmed_cancel_hours": store.unconfirmed_cancel_hours or 0,
               "return_window_days": store.return_window_days or 0, "return_policy": store.return_policy or "",
               "returns_enabled": returns_enabled(),

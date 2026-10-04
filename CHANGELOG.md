@@ -49,6 +49,13 @@ Notable changes per release. This project follows [Semantic Versioning](https://
   the product editor. Editing a product keeps its link; changing the link retries it.
   Needs migration `20261003imageimport`.
 
+### Bag reminders
+
+- A store can turn abandoned-cart reminder emails off under Settings → Bag reminders.
+  Off hides the reminder box at checkout, stops reminders, and deletes the bags and
+  queued reminder emails already saved for that store. On by default, so existing stores
+  are unchanged. Needs migration `20261004cartreminders`.
+
 ### Fixed
 
 - Checkout no longer drops keyboard focus when delivery options load after you tab on from

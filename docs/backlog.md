@@ -53,6 +53,12 @@ v2 M0 follow-ups (found in #59):
 - [x] (done 2026-10-03, on `main`; see progress log) Checkout prefill keeps the saved city/region/postal code/country when the buyer rewrites the address text, so the parts can disagree with the text.
 - [ ] Orders keep `delivery_address` and its parts forever; no retention path anonymises old orders (needs an owner decision on how long, since orders are "never deleted").
 
+#46 [P2] abandoned-cart recovery, open criteria (most of #46 shipped in v1; see the issue's 2026-09-30 status comment):
+
+- [x] (done 2026-10-04, on `main`; see progress log) Per-store on/off switch for reminder emails (`stores.cart_reminders_enabled`, migration `20261004cartreminders`)
+- [ ] Per-store reminder template settings (every store still sends the same fixed text)
+- [ ] Signed recovery link that restores the bag on another device (today the bag comes back only in the browser that saved it)
+
 M2 and M3 wait on owner answers in PRD-v2 §12: payment provider (Q1) before M2, billing (Q2/Q3) before M3.
 M4 items 23 (custom hostnames) and 26 (TURN) need Cloudflare API credentials, a staging domain and PRD Q4.
 

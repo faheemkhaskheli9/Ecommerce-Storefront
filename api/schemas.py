@@ -70,6 +70,7 @@ class CommerceSettingsUpdate(BaseModel):
     low_stock_threshold: int | None = Field(default=None, ge=0, le=1000000)
     retention_days: int | None = Field(default=None, ge=0, le=3650)
     analytics_enabled: bool | None = Field(default=None)
+    cart_reminders_enabled: bool | None = Field(default=None)
     unconfirmed_cancel_hours: int | None = Field(default=None, ge=0, le=720)
     return_window_days: int | None = Field(default=None, ge=0, le=365)
     return_policy: str | None = Field(default=None, max_length=1000)

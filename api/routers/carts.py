@@ -29,6 +29,8 @@ def save_cart(slug: str, data: CartSave, request: Request, db: Session = Depends
             db.delete(cart)
         db.commit()
         return Response(status_code=204)
+    if not store.cart_reminders_enabled:
+        return Response(status_code=204)  # the store sends no reminders, so the email is not kept
     record_auth_attempts(db, main.enforce_auth_limit(db, "cart-ip", ip_bucket(main.client_ip(request))))
     if not data.email or not data.items:
         raise HTTPException(422, "Enter your email and add an item to save this bag")

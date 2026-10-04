@@ -299,7 +299,10 @@ async function loadStore() {
   }
   cart = saved.filter(line => known.has(line.product_id));
   // Restore consent so unticking after a reload still withdraws the saved bag.
-  $('#checkout-form').elements.cart_reminder_consent.checked = Boolean(localStorage.getItem(cartTokenKey()) && localStorage.getItem(cartConsentKey()));
+  // A store with reminders off hides the offer; an old saved token then withdraws on the next bag sync.
+  const reminders = store.cart_reminders_enabled !== false, consentBox = $('#checkout-form').elements.cart_reminder_consent;
+  consentBox.closest('label').style.display = reminders ? 'flex' : 'none'; // inline display:flex would beat [hidden]
+  consentBox.checked = reminders && Boolean(localStorage.getItem(cartTokenKey()) && localStorage.getItem(cartConsentKey()));
   saveCart(); await loadCatalog();
   recordEvent('store_view');
 }
