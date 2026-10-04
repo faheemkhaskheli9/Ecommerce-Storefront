@@ -94,6 +94,45 @@ def test_one_stores_failed_retention_run_does_not_stop_or_undo_the_others(client
     assert kept(client, "works")[0] == ["recent question at works"]
 
 
+def test_retention_deletes_an_expired_messages_attachment_but_not_one_still_in_use(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(api_main.media, "LOCAL_MEDIA_ROOT", tmp_path)
+    shop_with_history(client, "a@example.com", "files", retention_days=30)
+    now = datetime.now(timezone.utc)
+    with client.test_session_factory() as db:
+        store_id = db.scalar(select(Store.id).where(Store.slug == "files"))
+        chat = db.scalar(select(Conversation).where(Conversation.store_id == store_id))
+        keys = {name: f"messages/{store_id}/{name * 32}.png" for name in "abcd"}
+        for key in keys.values():
+            api_main.media.save_local(key, b"\x89PNG")
+        old, recent = now - timedelta(days=31), now - timedelta(days=1)
+        # a: expired, its own file. b: expired, but the buyer sent the same upload again recently. c: recent only.
+        # d: expired, and its file is already gone from storage.
+        for key, when in ((keys["a"], old), (keys["b"], old), (keys["b"], recent), (keys["c"], recent), (keys["d"], old)):
+            db.add(Message(conversation_id=chat.id, sender="customer", body="photo", attachment_key=key, attachment_name="p.png", attachment_type="image/png", created_at=when))
+        db.commit()
+    (tmp_path / keys["d"]).unlink()
+    with client.test_session_factory() as db:
+        assert api_main.apply_retention_policies(db) == 1
+    assert sorted(path.stem[0] for path in tmp_path.rglob("*.png")) == ["b", "c"]
+
+
+def test_a_storage_failure_does_not_stop_the_retention_run(client, monkeypatch):
+    shop_with_history(client, "a@example.com", "storage-down", retention_days=30)
+    with client.test_session_factory() as db:
+        chat = db.scalar(select(Conversation).join(Store).where(Store.slug == "storage-down"))
+        db.add(Message(conversation_id=chat.id, sender="customer", body="photo", attachment_key=f"messages/{chat.store_id}/{'e' * 32}.png",
+                       created_at=datetime.now(timezone.utc) - timedelta(days=40)))
+        db.commit()
+
+    def down(key):
+        raise ConnectionError("R2 unreachable")
+
+    monkeypatch.setattr(api_main.media, "delete_object", down)
+    with client.test_session_factory() as db:
+        assert api_main.apply_retention_policies(db) == 1
+    assert kept(client, "storage-down")[0] == ["recent question at storage-down"]
+
+
 def test_worker_runs_retention_on_its_first_pass_and_retries_a_failed_run_within_the_hour(monkeypatch):
     class Stop(Exception):
         pass

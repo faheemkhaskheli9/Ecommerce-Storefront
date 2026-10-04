@@ -44,7 +44,7 @@ v2 M4, operator toil, release 2.2 (taken early: these items need no owner answer
 
 - [x] Plan item 24: scheduled retention in the worker, with a pre-delete CSV download (branch `feat/v2-retention-schedule`, not merged)
 - [x] Plan item 25: worker imports captured image URLs into storage (type, size, SSRF guard) (on `main`, 2026-10-03; see progress log)
-- [ ] Delete a message's attachment from storage when retention deletes the message (found in item 24) — built on unmerged branch `feat/retention-attachments` (worktree `E:\Projects\storefront-retention-attach`, e324e02); needs review and a merge, not a rebuild
+- [x] Delete a message's attachment from storage when retention deletes the message (found in item 24) — reviewed and merged into `main` from `feat/retention-attachments` (e324e02), 2026-10-04; see progress log
 - [ ] Retention leaves emptied conversations behind with the buyer's name and email (found in item 24) — built on unmerged branch `feat/retention-conversations` (worktree `E:\Projects\storefront-retention-convo`, dca61b2, stacked on the attachments branch); needs review and a merge
 
 v2 M0 follow-ups (found in #59):
