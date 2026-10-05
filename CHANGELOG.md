@@ -55,6 +55,10 @@ Notable changes per release. This project follows [Semantic Versioning](https://
   Off hides the reminder box at checkout, stops reminders, and deletes the bags and
   queued reminder emails already saved for that store. On by default, so existing stores
   are unchanged. Needs migration `20261004cartreminders`.
+- A store can write the opening message of its reminder email (up to 500 characters)
+  under Settings → Bag reminders. The item list, prices note, shop link and unsubscribe
+  link are always added below it. Empty keeps the standard text. Needs migration
+  `20261005cartremindermsg`.
 
 ### Fixed
 

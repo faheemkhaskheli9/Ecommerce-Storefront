@@ -47,6 +47,7 @@ class Store(Base):
     retention_days: Mapped[int] = mapped_column(Integer, default=0)
     analytics_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     cart_reminders_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    cart_reminder_message: Mapped[str] = mapped_column(String(500), default="")  # opens the reminder email; "" = fixed text only
     unconfirmed_cancel_hours: Mapped[int] = mapped_column(Integer, default=0)
     return_window_days: Mapped[int] = mapped_column(Integer, default=0)  # 0 = the shop takes no returns
     return_policy: Mapped[str] = mapped_column(String(1000), default="")

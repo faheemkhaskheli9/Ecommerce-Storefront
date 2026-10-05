@@ -2777,6 +2777,21 @@ def test_store_can_turn_off_cart_reminders(client):
     assert sweep(client, timedelta(hours=5)) == 0 and len(reminders(client)) == 1
 
 
+def test_store_sets_its_cart_reminder_message(client):
+    owner = cart_owner(client)
+    shop, other = store(client, owner), store(client, owner, "Other Shop", "other-shop")
+    client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(product(client, owner, shop["slug"])))
+    client.post(f"/stores/{other['slug']}/carts", json=cart_payload(product(client, owner, other["slug"]), token="other-cart-00000001", email="other@example.com"))
+    assert set_commerce(client, owner, shop["slug"], cart_reminder_message="  Still thinking it over?\nWe saved your picks.  ")["cart_reminder_message"] == "Still thinking it over?\nWe saved your picks."
+    too_long = client.patch(f"/stores/{shop['slug']}/settings", headers=owner, json={"currency": "USD", "cart_reminder_message": "x" * 501})
+    assert too_long.status_code == 422
+    assert sweep(client, timedelta(hours=5)) == 2
+    mine, theirs = sorted(reminders(client), key=lambda mail: mail.store_id != shop["id"])
+    assert mine.body.startswith("Still thinking it over?\nWe saved your picks.\n\nYou left these items in your bag:\n")
+    assert "cart_unsubscribe=" in mine.body  # the opt-out is never replaced by the store's text
+    assert theirs.body.startswith("You left these items in your bag:\n")  # another store keeps the fixed text
+
+
 def test_sweep_purges_old_finished_reminders_only(client):
     owner = cart_owner(client)
     shop = store(client, owner)

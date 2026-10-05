@@ -260,7 +260,9 @@ def queue_cart_reminder(db: Session, cart: AbandonedCart, now: datetime, app_url
     db.add(CartUnsubscribeToken(token_hash=hashlib.sha256(raw_token.encode()).hexdigest(), store_id=store.id, email_canon_hash=cart.email_canon_hash))
     db.add(CartReminderLog(email_canon_hash=cart.email_canon_hash, created_at=now))
     link = f"{app_url}/store.html?slug={store.slug}"
-    body = "\n".join(["You left these items in your bag:", *lines, "", "Prices and stock are confirmed at checkout.",
+    # The store's own words open the email; items, price note and both links stay fixed so a template cannot drop the opt-out.
+    intro = [store.cart_reminder_message.strip(), ""] if (store.cart_reminder_message or "").strip() else []
+    body = "\n".join([*intro, "You left these items in your bag:", *lines, "", "Prices and stock are confirmed at checkout.",
                       f"Finish your order: {link}", "",
                       # Slug-free, so the opt-out still works after the store is renamed or deleted.
                       # Fragment, not query: it never reaches static-host access logs or a Referer header.

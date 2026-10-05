@@ -56,7 +56,7 @@ v2 M0 follow-ups (found in #59):
 #46 [P2] abandoned-cart recovery, open criteria (most of #46 shipped in v1; see the issue's 2026-09-30 status comment):
 
 - [x] (done 2026-10-04, on `main`; see progress log) Per-store on/off switch for reminder emails (`stores.cart_reminders_enabled`, migration `20261004cartreminders`)
-- [ ] Per-store reminder template settings (every store still sends the same fixed text)
+- [x] (done 2026-10-05, on `main`; see progress log) Per-store reminder template settings: the store writes the email's opening message (`stores.cart_reminder_message`, migration `20261005cartremindermsg`)
 - [ ] Signed recovery link that restores the bag on another device (today the bag comes back only in the browser that saved it)
 
 M2 and M3 wait on owner answers in PRD-v2 §12: payment provider (Q1) before M2, billing (Q2/Q3) before M3.
