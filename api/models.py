@@ -359,6 +359,8 @@ class AbandonedCart(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
     reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     recovered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # sha256 of the emailed recovery token; the link dies with the bag (30 days) or once it is ordered.
+    recovery_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
 
 
 class CartReminderSuppression(Base):

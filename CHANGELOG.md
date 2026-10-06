@@ -59,6 +59,10 @@ Notable changes per release. This project follows [Semantic Versioning](https://
   under Settings → Bag reminders. The item list, prices note, shop link and unsubscribe
   link are always added below it. Empty keeps the standard text. Needs migration
   `20261005cartremindermsg`.
+- The reminder email's shop link now brings the bag back on any device, not only in the
+  browser that saved it. The link stops working once the bag is ordered, unsubscribed or
+  purged after 30 days. Bags reminded before this release keep the plain shop link. Needs
+  migration `20261006cartrecovery`.
 
 ### Fixed
 

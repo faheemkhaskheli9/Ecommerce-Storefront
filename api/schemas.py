@@ -181,6 +181,10 @@ class CartUnsubscribe(BaseModel):
     token: str = Field(min_length=32, max_length=128)
 
 
+class CartRestore(CartUnsubscribe):
+    pass
+
+
 class ProductUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: OneLine = Field(min_length=2, max_length=120)

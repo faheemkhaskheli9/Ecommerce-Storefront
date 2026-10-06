@@ -2541,6 +2541,34 @@ def test_cart_unsubscribe_deletes_snapshot(client):
     assert client.post(f"/stores/{shop['slug']}/carts/unsubscribe", json={"token": raw}).status_code in (404, 405)  # legacy route is gone
 
 
+def test_recovery_link_restores_bag_in_another_browser(client):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    other = store(client, owner, name="Other Goods", slug="other-goods")
+    item = product(client, owner, shop["slug"])
+    gone = product(client, owner, shop["slug"], name="Old mug")
+    payload = cart_payload(item)
+    payload["items"].append({"product_id": gone["id"], "variant_id": None, "quantity": 1})
+    client.post(f"/stores/{shop['slug']}/carts", json=payload)
+    sweep(client, timedelta(hours=5))
+    mail = reminders(client)[0]
+    assert f"/store.html?slug={shop['slug']}#cart_restore=" in mail.body
+    raw = mail.body.split("cart_restore=", 1)[1].split()[0]
+    assert saved_carts(client)[0].recovery_token_hash == api_main.token_digest(raw)  # only the digest is stored
+    path = f"/stores/{shop['slug']}/carts/restore"
+    update = {"name": gone["name"], "price": "25.00", "inventory": gone["inventory"], "category": "Accessories", "published": False}
+    assert client.put(f"/stores/{shop['slug']}/products/{gone['id']}", headers=owner, json=update).status_code == 200
+    response = client.post(path, json={"token": raw})
+    assert response.status_code == 200
+    assert response.json() == {"items": [{"product_id": item["id"], "variant_id": None, "quantity": 2}]}  # no email, no unpublished line
+    assert client.post(f"/stores/{other['slug']}/carts/restore", json={"token": raw}).status_code == 404  # tenant-scoped
+    assert client.post(path, json={"token": "x" * 43}).status_code == 404
+    with client.test_session_factory() as db:
+        db.query(AbandonedCart).update({"recovered_at": datetime.now(timezone.utc)})
+        db.commit()
+    assert client.post(path, json={"token": raw}).status_code == 404  # an ordered bag's link is dead
+
+
 def test_unsubscribe_with_existing_suppression_still_cancels_and_deletes(client):
     owner, shop, other, mail = reminded_in_two_stores(client)
     with client.test_session_factory() as db:

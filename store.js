@@ -6,7 +6,8 @@ const emailedTokens = new URLSearchParams(location.hash.slice(1));
 const historyToken = emailedTokens.get('history');
 const verifyToken = emailedTokens.get('customer_verify');
 const resetToken = emailedTokens.get('customer_reset');
-if (historyToken || verifyToken || resetToken) window.history.replaceState(null, '', location.pathname + location.search);
+const restoreToken = emailedTokens.get('cart_restore');
+if (historyToken || verifyToken || resetToken || restoreToken) window.history.replaceState(null, '', location.pathname + location.search);
 const productParam = Number(new URLSearchParams(location.search).get('product')) || null;
 let store = null;
 let products = [];
@@ -282,7 +283,16 @@ async function loadStore() {
   // The bag can hold products that are not on the first catalog page, so look them up by id.
   // ponytail: one lookup of at most 200 ids (the API cap); lines past that are dropped, batch the lookup if bags ever get that big.
   const saved = JSON.parse(localStorage.getItem(cartKey()) || '[]');
-  const ids = [...new Set(saved.map(line => line.product_id))].filter(Number.isInteger).slice(0, 200);
+  if (restoreToken) {
+    // The reminder's link refills the bag on any device. Merge, never replace: this browser may hold a newer bag.
+    try {
+      const { items } = await request(`/stores/${encodeURIComponent(slug)}/carts/restore`, { method: 'POST', body: JSON.stringify({ token: restoreToken }) });
+      items.forEach(line => { if (!saved.some(row => row.product_id === line.product_id && (row.variant_id || null) === line.variant_id)) saved.push(line); });
+      localStorage.setItem(cartKey(), JSON.stringify(saved));
+      notify(items.length ? 'Your saved bag is back. Prices and stock are confirmed at checkout.' : 'The items in your saved bag are no longer available.');
+    } catch (error) { notify(error.message); }
+  }
+  const ids =[...new Set(saved.map(line => line.product_id))].filter(Number.isInteger).slice(0, 200);
   if (ids.length) (await request(`/stores/${encodeURIComponent(slug)}/catalog?${new URLSearchParams([...ids.map(id => ['ids', id]), ['limit', '200']])}`)).items.forEach(p => known.set(p.id, p));
   await loadFocused();
   const focused = focusedProduct;

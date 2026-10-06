@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session, joinedload
 from database import get_db
 from email_worker import email_hash
 from models import AbandonedCart, CartReminderSuppression, Product
-from schemas import CartSave, CartUnsubscribe
+from schemas import CartRestore, CartSave, CartUnsubscribe
 import main
 from main import apply_cart_unsubscribe, ip_bucket, record_auth_attempts, token_digest, utcnow
 
@@ -71,6 +71,22 @@ def save_cart(slug: str, data: CartSave, request: Request, db: Session = Depends
         except IntegrityError:
             db.rollback()
     return Response(status_code=204)
+
+
+@router.post("/stores/{slug}/carts/restore")
+def restore_cart(slug: str, data: CartRestore, db: Session = Depends(get_db)):
+    """Return the reminded bag's lines that are still for sale, so the emailed link refills the bag in any browser."""
+    # POST so mail scanners prefetching the link read nothing; only lines go back, never the email, and the server re-prices at checkout.
+    store = main.public_store_or_404(slug, db)
+    cart = db.scalar(select(AbandonedCart).where(AbandonedCart.store_id == store.id, AbandonedCart.recovery_token_hash == token_digest(data.token),
+                                                 AbandonedCart.recovered_at.is_(None)))
+    if not cart:
+        raise HTTPException(404, "This bag link has expired")
+    items = json.loads(cart.items)
+    products = {product.id: product for product in db.scalars(select(Product).options(joinedload(Product.variants)).where(
+        Product.store_id == store.id, Product.id.in_({item["product_id"] for item in items}), Product.published.is_(True))).unique().all()}
+    return {"items": [item for item in items if item["product_id"] in products
+                      and (item["variant_id"] is None or any(v.id == item["variant_id"] for v in products[item["product_id"]].variants))]}
 
 
 @router.post("/carts/unsubscribe", status_code=204)

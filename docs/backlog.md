@@ -57,7 +57,7 @@ v2 M0 follow-ups (found in #59):
 
 - [x] (done 2026-10-04, on `main`; see progress log) Per-store on/off switch for reminder emails (`stores.cart_reminders_enabled`, migration `20261004cartreminders`)
 - [x] (done 2026-10-05, on `main`; see progress log) Per-store reminder template settings: the store writes the email's opening message (`stores.cart_reminder_message`, migration `20261005cartremindermsg`)
-- [ ] Signed recovery link that restores the bag on another device (today the bag comes back only in the browser that saved it)
+- [x] (done 2026-10-06, on `main`; see progress log) Signed recovery link that restores the bag on another device (`abandoned_carts.recovery_token_hash`, migration `20261006cartrecovery`, `POST /stores/{slug}/carts/restore`)
 
 M2 and M3 wait on owner answers in PRD-v2 §12: payment provider (Q1) before M2, billing (Q2/Q3) before M3.
 M4 items 23 (custom hostnames) and 26 (TURN) need Cloudflare API credentials, a staging domain and PRD Q4.
