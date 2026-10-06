@@ -59,6 +59,14 @@ v2 M0 follow-ups (found in #59):
 - [x] (done 2026-10-05, on `main`; see progress log) Per-store reminder template settings: the store writes the email's opening message (`stores.cart_reminder_message`, migration `20261005cartremindermsg`)
 - [x] (done 2026-10-06, on `main`; see progress log) Signed recovery link that restores the bag on another device (`abandoned_carts.recovery_token_hash`, migration `20261006cartrecovery`, `POST /stores/{slug}/carts/restore`)
 
+Improvement plan (audit 2026-10-06; none of these needs an owner answer or credentials; top first):
+
+- [ ] [P1] Worker purges expired auth rows and old email. `purge_stale_rows` (`api/email_worker.py`) covers only events, auth/lookup attempts and call signals. Expired `LoginSession`, `EmailVerificationToken` and `CustomerToken` rows are never deleted. Neither are sent/failed non-reminder `EmailOutbox` rows, which hold buyer emails and bodies (only `cart-reminder:%` rows are purged). Add cutoffs and a test in `tests/test_retention.py`. Size M.
+- [ ] [P2] Composite indexes on `orders`: `(store_id, buyer_email)` for history, lookup and customer pages, and `(store_id, buyer_phone, status)` for `cod_risk_counts`. Today both scan every order of the store. Needs a migration. Size S.
+- [ ] [P2] Rate-limit `POST /stores/{slug}/carts/restore` with a `cart-restore-ip` scope, like its siblings. This is defence in depth, since a 256-bit token cannot be guessed. Size S.
+- [ ] [P2] Stream the orders CSV export (keyset or `yield_per` chunks) instead of loading every order with its items into memory. `tests/test_api.py` already asserts the export is complete. Size M.
+- [ ] [P2] Accessible names on icon-only buttons: the `×` closers in `store.html` (`#checkout-close`, `#customer-chat-close`, `#account-close`) and `index.html` (the product dialog), and the call controls that have only a `title`. Size S.
+
 M2 and M3 wait on owner answers in PRD-v2 §12: payment provider (Q1) before M2, billing (Q2/Q3) before M3.
 M4 items 23 (custom hostnames) and 26 (TURN) need Cloudflare API credentials, a staging domain and PRD Q4.
 
