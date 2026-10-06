@@ -10,12 +10,13 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import and_, delete, func, select, update
 from sqlalchemy.orm import Session, joinedload
 
 import media
 from database import SessionLocal
-from models import AbandonedCart, AuthAttempt, CallSignal, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, EmailOutbox, OrderLookupAttempt, Product, Store, StorefrontEvent, User
+from models import (AbandonedCart, AuthAttempt, CallSignal, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, CustomerToken, EmailOutbox,
+                    EmailVerificationToken, LoginSession, OrderHistoryToken, OrderLookupAttempt, PasswordResetToken, Product, Store, StorefrontEvent, User)
 
 MAX_ATTEMPTS = 8
 SWEEP_SECONDS = 60
@@ -28,6 +29,8 @@ CART_REMINDERS_PER_OWNER_DAY = 50
 EVENT_RETENTION = timedelta(days=180)
 THROTTLE_RETENTION = timedelta(days=1)  # the rate-limit windows are 15 minutes; a day is already generous
 CALL_SIGNAL_RETENTION = timedelta(hours=2)
+TOKEN_GRACE = timedelta(days=1)  # past expires_at; the slack only keeps a row a clock-skewed request might still look up
+EMAIL_RETENTION = timedelta(days=90)  # sent/failed outbox rows; the runbook checks failed ones weekly
 PURGE_SWEEP_SECONDS = 3600
 RETENTION_SWEEP_SECONDS = 24 * 3600  # also runs at each worker start; the delete is idempotent
 IMAGE_IMPORT_BATCH = 10  # each download is capped at media.FETCH_DEADLINE_SECONDS, so one sweep holds the loop for minutes at most
@@ -144,12 +147,17 @@ def purge_stale_rows(db: Session, now: datetime) -> dict[str, int]:
     but only for the key being checked (`order_lookup_attempts`) or only while that traffic keeps
     flowing, so a quiet deployment kept them forever.
     """
-    cutoffs = ((StorefrontEvent, StorefrontEvent.created_at, EVENT_RETENTION),
-               (AuthAttempt, AuthAttempt.attempted_at, THROTTLE_RETENTION),
-               (OrderLookupAttempt, OrderLookupAttempt.attempted_at, THROTTLE_RETENTION),
-               (CallSignal, CallSignal.created_at, CALL_SIGNAL_RETENTION))
-    deleted = {model.__tablename__: db.execute(delete(model).where(column < now - lifetime)).rowcount
-               for model, column, lifetime in cutoffs}
+    cutoffs = ((StorefrontEvent, StorefrontEvent.created_at < now - EVENT_RETENTION),
+               (AuthAttempt, AuthAttempt.attempted_at < now - THROTTLE_RETENTION),
+               (OrderLookupAttempt, OrderLookupAttempt.attempted_at < now - THROTTLE_RETENTION),
+               (CallSignal, CallSignal.created_at < now - CALL_SIGNAL_RETENTION),
+               # An expired token is refused whether or not it was used, so the row only holds a hash (and for
+               # order-history links, the buyer's email) that nothing reads.
+               *((model, model.expires_at < now - TOKEN_GRACE)
+                 for model in (LoginSession, PasswordResetToken, EmailVerificationToken, CustomerToken, OrderHistoryToken)),
+               # Finished mail keeps a recipient and a body; pending rows are still owed a delivery.
+               (EmailOutbox, and_(EmailOutbox.status.in_(("sent", "failed")), EmailOutbox.created_at < now - EMAIL_RETENTION)))
+    deleted = {model.__tablename__: db.execute(delete(model).where(condition)).rowcount for model, condition in cutoffs}
     db.commit()
     return deleted
 

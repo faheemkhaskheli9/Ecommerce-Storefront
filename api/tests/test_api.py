@@ -4428,12 +4428,13 @@ def test_worker_purge_drops_old_events_and_stale_throttle_rows_but_keeps_recent_
     assert client.get(analytics, headers=owner).json()["funnel"]["store_views"] == 3
 
     with client.test_session_factory() as db:
-        assert email_worker.purge_stale_rows(db, now) == {"storefront_events": 1, "auth_attempts": 1, "order_lookup_attempts": 1, "call_signals": 1}
+        purged = {table: n for table, n in email_worker.purge_stale_rows(db, now).items() if n}  # token and outbox purges: test_retention.py
+        assert purged == {"storefront_events": 1, "auth_attempts": 1, "order_lookup_attempts": 1, "call_signals": 1}
         # Registering the owner and tracking the order write their own fresh throttle rows, so check membership, not the whole table.
         assert "b" * 64 in set(db.scalars(select(AuthAttempt.key_hash)).all()) and "a" * 64 not in set(db.scalars(select(AuthAttempt.key_hash)).all())
         assert "d" * 64 in set(db.scalars(select(OrderLookupAttempt.client_hash)).all()) and "c" * 64 not in set(db.scalars(select(OrderLookupAttempt.client_hash)).all())
         assert db.scalars(select(CallSignal.call_id)).all() == ["call-new"]
-        assert email_worker.purge_stale_rows(db, now) == {"storefront_events": 0, "auth_attempts": 0, "order_lookup_attempts": 0, "call_signals": 0}
+        assert not any(email_worker.purge_stale_rows(db, now).values())
     # Only rows older than the reporting window went, so the last 180 days of funnel counts are untouched.
     assert client.get(analytics, headers=owner, params=window).json()["funnel"] == inside_window
     assert client.get(analytics, headers=owner).json()["funnel"]["store_views"] == 2

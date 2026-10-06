@@ -22,6 +22,10 @@ Notable changes per release. This project follows [Semantic Versioning](https://
 
 ### Data retention
 
+- The hourly worker sweep now deletes expired sign-in sessions and one-time tokens a day
+  after they expire. Before, they were kept forever, and order-history links kept the
+  buyer's email. It also deletes sent and failed outbox emails, with their recipient and
+  body, once they are 90 days old. Pending emails are never purged.
 - A store's retention period is now applied automatically once a day by the background
   worker. Before, nothing was deleted until someone called the retention endpoint.
   **Upgrade note:** a store that already has a retention period saved starts losing

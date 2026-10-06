@@ -9,7 +9,8 @@ from sqlalchemy import select
 import email_worker
 import main as api_main
 from conftest import merchant, product, store, verify_email
-from models import AuditLog, Conversation, Message, Order, Store, StorefrontEvent, User
+from models import (AuditLog, Conversation, Customer, CustomerToken, EmailOutbox, EmailVerificationToken, LoginSession, Message, Order, OrderHistoryToken,
+                    PasswordResetToken, Store, StorefrontEvent, User)
 
 
 def shop_with_history(client, email, slug, retention_days=0):
@@ -225,3 +226,35 @@ def test_retention_preview_lists_what_the_next_run_deletes_and_nothing_else(clie
     assert client.get(f"/stores/{slug}/orders", headers=support).status_code == 200  # the invite works...
     assert client.get(f"/stores/{slug}/retention/preview.csv", headers=support).status_code == 404  # ...but not for this
     assert client.get(f"/stores/{slug}/retention/preview.csv", headers=owner, params={"retention_days": 0}).status_code == 422
+
+
+def test_hourly_purge_drops_expired_tokens_and_finished_old_email(client):
+    owner = merchant(client, "tokens@example.com")
+    store(client, owner, slug="token-shop")
+    now = datetime.now(timezone.utc)
+    expired, live = now - email_worker.TOKEN_GRACE - timedelta(hours=1), now + timedelta(hours=1)
+    old, recent = now - email_worker.EMAIL_RETENTION - timedelta(days=1), now - timedelta(days=1)
+    with client.test_session_factory() as db:
+        user_id = db.scalar(select(User.id).where(User.email == "tokens@example.com"))
+        store_id = db.scalar(select(Store.id).where(Store.slug == "token-shop"))
+        customer = Customer(store_id=store_id, email="buyer@example.com", password_hash="x")
+        db.add(customer)
+        db.flush()
+        for label, when in (("e", expired), ("f", live)):
+            db.add_all([LoginSession(token_hash=label * 64, user_id=user_id, expires_at=when),
+                        PasswordResetToken(token_hash=label * 64, user_id=user_id, expires_at=when, used_at=now),  # used or not, it goes
+                        EmailVerificationToken(token_hash=label * 64, user_id=user_id, expires_at=when),
+                        CustomerToken(token_hash=label * 64, customer_id=customer.id, purpose="session", expires_at=when),
+                        OrderHistoryToken(token_hash=label * 64, store_id=store_id, email="buyer@example.com", expires_at=when)])
+        for key, status, when in (("old-sent", "sent", old), ("old-failed", "failed", old), ("old-pending", "pending", old), ("new-sent", "sent", recent)):
+            db.add(EmailOutbox(event_key=f"test:{key}", recipient="buyer@example.com", subject="s", body="b", status=status, created_at=when))
+        db.commit()
+
+        purged = {table: n for table, n in email_worker.purge_stale_rows(db, now).items() if n}
+        assert purged == {"login_sessions": 1, "password_reset_tokens": 1, "email_verification_tokens": 1, "customer_tokens": 1,
+                          "order_history_tokens": 1, "email_outbox": 2}
+        for model in (LoginSession, PasswordResetToken, EmailVerificationToken, CustomerToken, OrderHistoryToken):
+            hashes = set(db.scalars(select(model.token_hash)).all())
+            assert "f" * 64 in hashes and "e" * 64 not in hashes, model.__tablename__
+        # A pending row is still owed a delivery however old it is.
+        assert sorted(db.scalars(select(EmailOutbox.event_key).where(EmailOutbox.event_key.like("test:%"))).all()) == ["test:new-sent", "test:old-pending"]
