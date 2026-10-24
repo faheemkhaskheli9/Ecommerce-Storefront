@@ -4736,3 +4736,12 @@ def test_buyer_self_cancel_rejected_for_rto_order(client):
     assert result.status_code == 409
     with client.test_session_factory() as db:
         assert db.scalar(select(Order.status).where(Order.order_number == number)) == "returned_to_origin"
+
+
+def test_request_completion_is_logged_with_route_template_and_no_query_string(client, caplog):
+    with caplog.at_level(logging.INFO, logger="marketday"):
+        response = client.get("/health?email=buyer@example.com")
+    assert response.status_code == 200
+    assert "request method=GET route=/health status=200" in caplog.text
+    assert f"request_id={response.headers['X-Request-Id']}" in caplog.text
+    assert "buyer@example.com" not in caplog.text

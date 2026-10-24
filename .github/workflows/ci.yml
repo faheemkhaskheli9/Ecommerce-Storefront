@@ -39,6 +39,24 @@ jobs:
       - run: DATABASE_URL=sqlite:///./ci.db alembic upgrade head
       - name: Audit locked Python dependencies
         run: python -m pip install pip-audit && python -m pip_audit -r requirements.lock
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r api/requirements.lock
+      - name: Boot the API and the built frontend, then smoke test them
+        env:
+          DATABASE_URL: sqlite:///./smoke.db
+          MARKETDAY_API_URL: http://127.0.0.1:8000
+        run: |
+          python scripts/build_frontend.py
+          (cd api && alembic upgrade head && uvicorn main:app --port 8000 > ../api.log 2>&1 &)
+          python -m http.server 8788 --directory dist > /dev/null 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8000/health && break; sleep 1; done
+          SMOKE_HAPPY_PATH=1 API_BASE_URL=http://127.0.0.1:8000 FRONTEND_URL=http://127.0.0.1:8788 python scripts/smoke_test.py || { cat api.log; exit 1; }
   api-postgres:
     runs-on: ubuntu-latest
     services:

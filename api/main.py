@@ -5,6 +5,7 @@ import io
 import ipaddress
 import json
 import logging
+import time
 import traceback
 import urllib.parse
 import urllib.request  # noqa: F401 - tests patch main.urllib.request
@@ -99,6 +100,7 @@ async def security_headers(request: Request, call_next):
             with SessionLocal() as session:
                 allowed_origin = bool(session.scalar(select(Store.id).where(
                     Store.custom_domain == parsed.hostname.lower(), Store.domain_verification_token.is_(None))))
+    started = time.perf_counter()
     response = Response(status_code=204) if request.method == "OPTIONS" else await call_next(request)
     if origin and allowed_origin:
         response.headers["Access-Control-Allow-Origin"] = origin
@@ -115,6 +117,10 @@ async def security_headers(request: Request, call_next):
     if request.url.path.startswith("/auth/") or (request.url.path.startswith("/stores/") and request.url.path.count("/") > 2):
         response.headers.setdefault("Cache-Control", "no-store")
     response.headers["X-Request-Id"] = request.state.request_id
+    # Route template only (never the raw path or query string, which can carry tokens and emails).
+    route = request.scope.get("route")
+    logger.info("request method=%s route=%s status=%s ms=%d request_id=%s", request.method, getattr(route, "path", "unmatched"),
+                response.status_code, (time.perf_counter() - started) * 1000, request.state.request_id)
     return response
 
 

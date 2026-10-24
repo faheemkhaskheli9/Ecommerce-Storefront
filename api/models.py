@@ -108,7 +108,10 @@ class LoginSession(Base):
 
 class Order(Base):
     __tablename__ = "orders"
-    __table_args__ = (UniqueConstraint("store_id", "order_number"), UniqueConstraint("store_id", "idempotency_key"))
+    # (store_id, buyer_email) backs history, lookup and customer pages; (store_id, buyer_phone, status) backs cod_risk_counts.
+    __table_args__ = (UniqueConstraint("store_id", "order_number"), UniqueConstraint("store_id", "idempotency_key"),
+                      Index("ix_orders_store_buyer_email", "store_id", "buyer_email"),
+                      Index("ix_orders_store_buyer_phone_status", "store_id", "buyer_phone", "status"))
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
     order_number: Mapped[str] = mapped_column(String(24))
