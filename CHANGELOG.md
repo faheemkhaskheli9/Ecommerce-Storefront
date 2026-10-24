@@ -6,6 +6,8 @@ Notable changes per release. This project follows [Semantic Versioning](https://
 
 ### Performance and operations
 
+- `POST /stores/{slug}/carts/restore` is rate limited to 30 attempts per 15 minutes per client IP (IPv6 grouped by /64);
+  over the limit it returns 429 with `Retry-After`.
 - Composite indexes on `orders` for buyer history, order lookup and the COD risk counts
   (`(store_id, buyer_email)` and `(store_id, buyer_phone, status)`), so those queries no longer
   scan every order of a store. Needs `alembic upgrade head`.
