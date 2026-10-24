@@ -6,7 +6,8 @@ const emailedTokens = new URLSearchParams(location.hash.slice(1));
 const historyToken = emailedTokens.get('history');
 const verifyToken = emailedTokens.get('customer_verify');
 const resetToken = emailedTokens.get('customer_reset');
-if (historyToken || verifyToken || resetToken) window.history.replaceState(null, '', location.pathname + location.search);
+const restoreToken = emailedTokens.get('cart_restore');
+if (historyToken || verifyToken || resetToken || restoreToken) window.history.replaceState(null, '', location.pathname + location.search);
 const productParam = Number(new URLSearchParams(location.search).get('product')) || null;
 let store = null;
 let products = [];
@@ -16,6 +17,9 @@ let catalogGen = 0;
 let focusedProduct = null;
 let searchTimer;
 let cart = [];
+let shippingQuote = null;  // null = not loaded yet or v1 flat fee; the server re-checks everything at order time
+let methodPicked = false;
+let quoteGeneration = 0;
 let toastTimer;
 let lastOrder = null;
 let customerConversation = null;
@@ -204,12 +208,48 @@ function renderCart() {
     return { ...row, product, variant, unitPrice: variant?.price ?? product?.price ?? 0 };
   }).filter(row => row.product);
   const subtotal = lines.reduce((sum, row) => sum + Number(row.unitPrice) * row.quantity, 0);
-  const shipping = Number(store?.shipping_fee || 0), tax = Math.round(Math.max(0, subtotal) * Number(store?.tax_rate || 0)) / 100;
+  const method = selectedMethod();
+  // Mirrors the server: free-over compares the item subtotal before any discount code.
+  const shipping = shippingQuote?.configured ? (method ? (method.free_over != null && subtotal >= method.free_over ? 0 : Number(method.fee)) : 0) : Number(store?.shipping_fee || 0);
+  const tax = Math.round(Math.max(0, subtotal) * Number(store?.tax_rate || 0)) / 100;
   const estimate = subtotal + shipping + tax;
   $('#cart-lines').innerHTML = lines.length ? lines.map(row => `<div class="cart-line"><span><b>${safe(row.product.name)}</b>${row.variant ? ` · ${safe(row.variant.name)}` : ''} × ${row.quantity}</span><span>${money(Number(row.unitPrice) * row.quantity)}</span><button type="button" data-remove="${row.product.id}" data-variant="${row.variant?.id || ''}">Remove</button></div>`).join('') : '<div class="empty-products">Your bag is empty.</div>';
   $('#cart-breakdown').innerHTML = `<div><span>Items</span><b>${money(subtotal)}</b></div><div><span>Delivery</span><b>${money(shipping)}</b></div>${tax ? `<div><span>Estimated tax</span><b>${money(tax)}</b></div>` : ''}<small>Discount codes are validated at checkout. Final totals are calculated by the store.</small>`;
   $('#cart-total').textContent = money(estimate);
   $('#checkout-form button[type="submit"]').disabled = !lines.length;
+}
+function selectedMethod() {
+  const id = Number(new FormData($('#checkout-form')).get('shipping_method'));
+  return shippingQuote?.methods.find(m => m.id === id) || null;
+}
+function renderShipping() {
+  const form = $('#checkout-form'), box = $('#shipping-choice'), quote = shippingQuote;
+  box.hidden = !quote?.configured;
+  if (!quote?.configured) { setAddressRequired(true); return; }
+  // Keep only a choice the buyer made; never preselect pickup, or a buyer could order it without noticing.
+  const previous = methodPicked ? selectedMethod()?.id : null, usable = quote.methods.filter(m => m.cod_allowed);
+  const chosen = usable.some(m => m.id === previous) ? previous : usable.find(m => !m.pickup)?.id;
+  // A quote lands after the buyer has tabbed on from the address, so the rebuild below would drop keyboard focus to the page.
+  const list = $('#shipping-methods'), hadFocus = list.contains(document.activeElement);
+  list.innerHTML = quote.methods.map(m => `<label class="shipping-option"><input type="radio" name="shipping_method" value="${m.id}" ${m.id === chosen ? 'checked' : ''} ${m.cod_allowed ? '' : 'disabled'} /> <span><b>${safe(m.name)}</b> · ${m.free_over != null ? `${money(m.fee)}, free from ${money(m.free_over)}` : money(m.fee)}${m.estimate ? ` · ${safe(m.estimate)}` : ''}${m.cod_allowed ? '' : ' · needs online payment (not available yet)'}${m.pickup && m.instructions ? `<br><small style="white-space:pre-line">${safe(m.instructions)}</small>` : ''}</span></label>`).join('');
+  if (hadFocus) (list.querySelector('input:checked') || list.querySelector('input:not(:disabled)'))?.focus();
+  const country = form.elements.country.value.trim();
+  $('#shipping-note').textContent = quote.zone ? '' : !country ? 'Enter your country, province and city to see delivery options.' : "This shop doesn't deliver to this address yet. Check the country, province and city.";
+  setAddressRequired(!selectedMethod()?.pickup);
+}
+function setAddressRequired(required) {
+  const address = $('#checkout-form').elements.delivery_address;
+  address.required = required; address.minLength = required ? 5 : 0;
+}
+async function refreshShipping() {
+  const parts = addressParts(new FormData($('#checkout-form')));
+  if (parts.country) parts.country = parts.country.toUpperCase();
+  const generation = ++quoteGeneration;  // each address field fires its own quote; only the latest may render
+  let quote = null;
+  try { quote = await request(`/stores/${encodeURIComponent(slug)}/shipping/quote`, { method: 'POST', body: JSON.stringify(parts) }); } catch { /* flat fee view; the server still checks */ }
+  if (generation !== quoteGeneration) return;
+  shippingQuote = quote;
+  renderShipping(); renderCart();
 }
 async function loadStore() {
   if (!slug) {
@@ -243,7 +283,16 @@ async function loadStore() {
   // The bag can hold products that are not on the first catalog page, so look them up by id.
   // ponytail: one lookup of at most 200 ids (the API cap); lines past that are dropped, batch the lookup if bags ever get that big.
   const saved = JSON.parse(localStorage.getItem(cartKey()) || '[]');
-  const ids = [...new Set(saved.map(line => line.product_id))].filter(Number.isInteger).slice(0, 200);
+  if (restoreToken) {
+    // The reminder's link refills the bag on any device. Merge, never replace: this browser may hold a newer bag.
+    try {
+      const { items } = await request(`/stores/${encodeURIComponent(slug)}/carts/restore`, { method: 'POST', body: JSON.stringify({ token: restoreToken }) });
+      items.forEach(line => { if (!saved.some(row => row.product_id === line.product_id && (row.variant_id || null) === line.variant_id)) saved.push(line); });
+      localStorage.setItem(cartKey(), JSON.stringify(saved));
+      notify(items.length ? 'Your saved bag is back. Prices and stock are confirmed at checkout.' : 'The items in your saved bag are no longer available.');
+    } catch (error) { notify(error.message); }
+  }
+  const ids =[...new Set(saved.map(line => line.product_id))].filter(Number.isInteger).slice(0, 200);
   if (ids.length) (await request(`/stores/${encodeURIComponent(slug)}/catalog?${new URLSearchParams([...ids.map(id => ['ids', id]), ['limit', '200']])}`)).items.forEach(p => known.set(p.id, p));
   await loadFocused();
   const focused = focusedProduct;
@@ -260,7 +309,10 @@ async function loadStore() {
   }
   cart = saved.filter(line => known.has(line.product_id));
   // Restore consent so unticking after a reload still withdraws the saved bag.
-  $('#checkout-form').elements.cart_reminder_consent.checked = Boolean(localStorage.getItem(cartTokenKey()) && localStorage.getItem(cartConsentKey()));
+  // A store with reminders off hides the offer; an old saved token then withdraws on the next bag sync.
+  const reminders = store.cart_reminders_enabled !== false, consentBox = $('#checkout-form').elements.cart_reminder_consent;
+  consentBox.closest('label').style.display = reminders ? 'flex' : 'none'; // inline display:flex would beat [hidden]
+  consentBox.checked = reminders && Boolean(localStorage.getItem(cartTokenKey()) && localStorage.getItem(cartConsentKey()));
   saveCart(); await loadCatalog();
   recordEvent('store_view');
 }
@@ -344,13 +396,15 @@ document.addEventListener('toggle', async event => {
     list.innerHTML = page.items.map(r => `<p>${stars(r.rating)} <b>${safe(r.display_name)}</b>${r.title ? ` <b>${safe(r.title)}</b>` : ''} ${safe(r.text)}${r.reply ? `<br><small><b>${safe(store?.name || 'Shop')} replied:</b> ${safe(r.reply)}</small>` : ''}</p>`).join('');
   } catch (error) { delete details.dataset.loaded; list.textContent = error.message; }
 }, true);
-$('#bag-open').addEventListener('click', () => { renderCart(); $('#checkout-error').textContent = ''; prefillCheckout(); $('#checkout-dialog').showModal(); if (cart.length) recordEvent('checkout_start'); });
+$('#bag-open').addEventListener('click', () => { renderCart(); $('#checkout-error').textContent = ''; prefillCheckout(); $('#checkout-dialog').showModal(); refreshShipping(); if (cart.length) recordEvent('checkout_start'); });
+for (const field of ['country', 'region', 'city']) $('#checkout-form').elements[field].addEventListener('change', refreshShipping);
+$('#shipping-methods').addEventListener('change', () => { methodPicked = true; setAddressRequired(!selectedMethod()?.pickup); renderCart(); });
 $('#checkout-close').addEventListener('click', () => $('#checkout-dialog').close());
 $('#cart-lines').addEventListener('click', event => { const button = event.target.closest('[data-remove]'); if (!button) return; cart = cart.filter(line => !(line.product_id === Number(button.dataset.remove) && String(line.variant_id || '') === button.dataset.variant)); saveCart(); renderCart(); });
 $('#checkout-form').addEventListener('submit', async event => {
   event.preventDefault(); $('#checkout-error').textContent = '';
   const form = new FormData(event.currentTarget);
-  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), discount_code: form.get('discount_code').trim() || null, idempotency_key: nextOrderKey(), cart_token: localStorage.getItem(cartTokenKey()), items: cart.map(({ product_id, variant_id, quantity }) => ({ product_id, variant_id: variant_id || null, quantity })) };
+  const payload = { buyer_name: form.get('buyer_name'), buyer_email: form.get('buyer_email'), buyer_phone: form.get('buyer_phone'), delivery_address: form.get('delivery_address'), ...addressParts(form), discount_code: form.get('discount_code').trim() || null, shipping_method_id: Number(form.get('shipping_method')) || null, idempotency_key: nextOrderKey(), cart_token: localStorage.getItem(cartTokenKey()), items: cart.map(({ product_id, variant_id, quantity }) => ({ product_id, variant_id: variant_id || null, quantity })) };
   const button = $('#checkout-form button[type="submit"]'); button.disabled = true;
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
@@ -411,7 +465,7 @@ $('#history-request').addEventListener('click', async event => {
 });
 const returnReasons = {damaged:'Arrived damaged', wrong_item:'Wrong item sent', not_as_described:'Not as described', no_longer_needed:'No longer needed', other:'Other'};
 function statusLabel(status) {
-  return ({ unconfirmed: 'awaiting confirmation', pending: 'received' })[status] || status;
+  return ({ unconfirmed: 'awaiting confirmation', pending: 'received', returned_to_origin: 'returned to the shop' })[status] || status;
 }
 async function showOrderHistory(token) {
   const node = $('#history-result');
@@ -485,10 +539,13 @@ async function loadAccountOrders() {
   try { node.innerHTML = orderListHtml((await accountApi('/orders')).orders); }
   catch (error) { node.textContent = error.message; }
 }
+const ADDRESS_PARTS = ['country', 'region', 'city', 'postal_code'];
+// Optional structured parts from a FormData; blanks go as null so the API stores nothing.
+function addressParts(data) { return Object.fromEntries(ADDRESS_PARTS.map(f => [f, String(data.get(f) || '').trim() || null])); }
 async function loadAddresses() {
   try { addresses = (await accountApi('/addresses')).addresses; } catch { addresses = []; }
   $('#account-addresses').innerHTML = addresses.length
-    ? addresses.map(a => `<div class="cart-line"><span><b>${safe(a.label || a.recipient_name)}</b>${a.is_default ? ' · default' : ''}<br><small>${safe(a.recipient_name)} · ${safe(a.phone)}<br>${safe(a.address)}</small></span><span><button type="button" class="button secondary" data-edit="${a.id}">Edit</button> <button type="button" class="button secondary" data-remove="${a.id}">Delete</button></span></div>`).join('')
+    ? addresses.map(a => `<div class="cart-line"><span><b>${safe(a.label || a.recipient_name)}</b>${a.is_default ? ' · default' : ''}<br><small>${safe(a.recipient_name)} · ${safe(a.phone)}<br>${safe(a.address)}${ADDRESS_PARTS.some(f => a[f]) ? `<br>${[a.city, a.region, a.postal_code, a.country].filter(Boolean).map(safe).join(', ')}` : ''}</small></span><span><button type="button" class="button secondary" data-edit="${a.id}">Edit</button> <button type="button" class="button secondary" data-remove="${a.id}">Delete</button></span></div>`).join('')
     : '<div class="empty-products">No saved addresses yet.</div>';
 }
 function prefillCheckout() {
@@ -497,8 +554,23 @@ function prefillCheckout() {
   if (!preferred) return;
   if (!form.elements.buyer_name.value) form.elements.buyer_name.value = preferred.recipient_name;
   if (!form.elements.buyer_phone.value) form.elements.buyer_phone.value = preferred.phone;
-  if (!form.elements.delivery_address.value) form.elements.delivery_address.value = preferred.address;
+  if (!form.elements.delivery_address.value) {
+    // Copy the saved address as one unit, never mix its parts into a typed address.
+    form.elements.delivery_address.value = preferred.address;
+    for (const field of ADDRESS_PARTS) form.elements[field].value = preferred[field] ?? '';
+    prefilledAddress = preferred;
+  }
 }
+// Rewriting the prefilled address text drops the saved parts the buyer left alone, so a stale city or country
+// cannot pick the delivery zone or reach the order. Even a typo fix clears them; the shipping note asks again.
+let prefilledAddress = null;
+$('#checkout-form').elements.delivery_address.addEventListener('change', event => {
+  const saved = prefilledAddress, form = event.target.form;
+  if (!saved || event.target.value === saved.address) return;
+  prefilledAddress = null;
+  for (const field of ADDRESS_PARTS) if (form.elements[field].value === (saved[field] ?? '')) form.elements[field].value = '';
+  refreshShipping();
+});
 $('#account-open').addEventListener('click', () => { $('#account-error').textContent = ''; $('#account-dialog').showModal(); });
 $('#account-close').addEventListener('click', () => $('#account-dialog').close());
 $('#account-toggle').addEventListener('click', () => {
@@ -558,7 +630,7 @@ $('#account-addresses').addEventListener('click', async event => {
     const address = addresses.find(a => a.id === Number(edit.dataset.edit)); if (!address) return;
     editingAddress = address.id;
     const form = $('#address-form');
-    for (const field of ['label', 'recipient_name', 'phone', 'address']) form.elements[field].value = address[field];
+    for (const field of ['label', 'recipient_name', 'phone', 'address', ...ADDRESS_PARTS]) form.elements[field].value = address[field] ?? '';
     form.elements.is_default.checked = address.is_default;
     $('#address-submit').textContent = 'Update address';
     $('#address-cancel').hidden = false;
@@ -583,7 +655,7 @@ $('#address-form').addEventListener('submit', async event => {
   $('#address-error').textContent = ''; button.disabled = true;
   try {
     const body = { label: String(data.get('label') || '').trim(), recipient_name: String(data.get('recipient_name')).trim(),
-                   phone: String(data.get('phone')).trim(), address: String(data.get('address')).trim(), is_default: data.get('is_default') === 'on' };
+                   phone: String(data.get('phone')).trim(), address: String(data.get('address')).trim(), ...addressParts(data), is_default: data.get('is_default') === 'on' };
     await accountApi(editingAddress ? `/addresses/${editingAddress}` : '/addresses', { method: editingAddress ? 'PUT' : 'POST', body: JSON.stringify(body) });
     resetAddressForm();
     await loadAddresses();

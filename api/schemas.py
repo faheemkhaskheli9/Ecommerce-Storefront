@@ -1,11 +1,32 @@
 import re
 import unicodedata
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from datetime import datetime
+from typing import Annotated
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 from decimal import Decimal
 
 
 def normalize_phone(value: str) -> str:
     return re.sub(r"[\s().-]", "", value.strip())
+
+
+# One address only: these values become To headers, where "," or ";" would add recipients.
+EMAIL_RE = r"[^\s@,;<>\"()]+@[^\s@,;<>\"()]+\.[^\s@,;<>\"()]+"
+
+
+def strip_controls(value: str, keep: str = "") -> str:
+    """Drop Unicode control (Cc) and format (Cf: bidi overrides, zero-width) characters, except those in keep."""
+    return "".join(c for c in value if c in keep or unicodedata.category(c) not in {"Cc", "Cf"})
+
+
+def one_line(value: str) -> str:
+    """Drop control/format characters and collapse all whitespace runs, newlines included, to single spaces."""
+    return " ".join(strip_controls(value, keep="\t\n\r").split())
+
+
+# Store names reach email Subject headers, where a newline makes EmailMessage raise; product names are
+# kept single-line to match. Runs before the length checks so they measure the cleaned value.
+OneLine = Annotated[str, BeforeValidator(lambda v: one_line(v) if isinstance(v, str) else v)]
 
 
 class Credentials(BaseModel):
@@ -16,13 +37,13 @@ class Credentials(BaseModel):
     @classmethod
     def normalize_email(cls, value: str) -> str:
         value = value.strip().lower()
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+        if not re.fullmatch(EMAIL_RE, value):
             raise ValueError("Enter a valid email address")
         return value
 
 
 class StoreCreate(BaseModel):
-    name: str = Field(min_length=2, max_length=80)
+    name: OneLine = Field(min_length=2, max_length=80)
     slug: str = Field(min_length=2, max_length=60, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
     description: str = Field(default="", max_length=500)
 
@@ -33,24 +54,24 @@ class StoreDesignUpdate(BaseModel):
 
 
 class StoreUpdate(BaseModel):
-    name: str = Field(min_length=2, max_length=80)
+    name: OneLine = Field(min_length=2, max_length=80)
     description: str = Field(default="", max_length=500)
 
 
 class CommerceSettingsUpdate(BaseModel):
-    name: str | None = Field(default=None, min_length=2, max_length=80)
+    name: OneLine | None = Field(default=None, min_length=2, max_length=80)
     description: str | None = Field(default=None, max_length=500)
     slug: str | None = Field(default=None, min_length=2, max_length=60, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
     currency: str = Field(pattern=r"^(USD|PKR)$")
     shipping_fee: Decimal = Field(default=Decimal("0.00"), ge=0, max_digits=10, decimal_places=2)
     tax_rate: Decimal = Field(default=Decimal("0.00"), ge=0, le=100, max_digits=5, decimal_places=2)
-    discount_code: str | None = Field(default=None, min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
-    discount_percent: Decimal = Field(default=Decimal("0.00"), ge=0, le=100, max_digits=5, decimal_places=2)
     seo_title: str = Field(default="", max_length=70)
     seo_description: str = Field(default="", max_length=160)
     low_stock_threshold: int | None = Field(default=None, ge=0, le=1000000)
     retention_days: int | None = Field(default=None, ge=0, le=3650)
     analytics_enabled: bool | None = Field(default=None)
+    cart_reminders_enabled: bool | None = Field(default=None)
+    cart_reminder_message: str | None = Field(default=None, max_length=500)
     unconfirmed_cancel_hours: int | None = Field(default=None, ge=0, le=720)
     return_window_days: int | None = Field(default=None, ge=0, le=365)
     return_policy: str | None = Field(default=None, max_length=1000)
@@ -58,6 +79,7 @@ class CommerceSettingsUpdate(BaseModel):
     advance_mode: str | None = Field(default=None, pattern=r"^(off|fixed|percent)$")
     advance_value: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
     advance_min_order_total: Decimal | None = Field(default=None, ge=0, max_digits=10, decimal_places=2)
+    cod_risk_threshold: int | None = Field(default=None, ge=0, le=100)
 
 
 class ProductVariantInput(BaseModel):
@@ -69,7 +91,7 @@ class ProductVariantInput(BaseModel):
 
 class ProductCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    name: str = Field(min_length=2, max_length=120)
+    name: OneLine = Field(min_length=2, max_length=120)
     description: str = Field(default="", max_length=1000)
     category: str = Field(default="Other", max_length=80)
     price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
@@ -87,15 +109,46 @@ class OrderLine(BaseModel):
     quantity: int = Field(gt=0, le=50)
 
 
-class OrderCreate(BaseModel):
+class AddressParts(BaseModel):
+    """Optional structured address parts shared by checkout and saved addresses; free-text address stays authoritative."""
+    country: str | None = Field(None, max_length=2, pattern=r"^[A-Z]{2}$")  # ISO 3166-1 alpha-2, format-checked only
+    region: str | None = Field(None, max_length=100)
+    city: str | None = Field(None, max_length=100)
+    postal_code: str | None = Field(None, max_length=20, pattern=r"^[A-Z0-9][A-Z0-9 -]*$")
+
+    @field_validator("country", "region", "city", "postal_code", mode="before")
+    @classmethod
+    def clean_part(cls, value, info):
+        if not isinstance(value, str):
+            return value
+        value = " ".join(strip_controls(value, keep="\t\n\r\v\f").split())  # whitespace controls become spaces
+        if info.field_name in {"country", "postal_code"} and value.isascii():  # "ß".upper() is "SS"; non-ASCII fails the pattern
+            value = value.upper()
+        return value or None
+
+
+ADDRESS_FIELDS = tuple(AddressParts.model_fields)
+
+
+class OrderCreate(AddressParts):
     buyer_name: str = Field(min_length=2, max_length=120)
     buyer_email: str = Field(min_length=5, max_length=254)
     buyer_phone: str = Field(min_length=7, max_length=40)
-    delivery_address: str = Field(min_length=5, max_length=500)
+    delivery_address: str = Field(default="", max_length=500)  # required (5+ chars) unless the method is pickup; checked in place_order
     items: list[OrderLine] = Field(min_length=1, max_length=30)
     discount_code: str | None = Field(default=None, max_length=32)
+    shipping_method_id: int | None = Field(default=None, gt=0)
     idempotency_key: str | None = Field(default=None, min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     cart_token: str | None = Field(default=None, min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+    @field_validator("buyer_email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        # It becomes the To header: a comma list would mail third parties, a newline fails every send.
+        value = value.strip().lower()
+        if not re.fullmatch(EMAIL_RE, value):
+            raise ValueError("Enter a valid email address")
+        return value
 
     @field_validator("buyer_phone")
     @classmethod
@@ -119,7 +172,7 @@ class CartSave(BaseModel):
         if value is None:
             return None
         value = value.strip().lower()
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+        if not re.fullmatch(EMAIL_RE, value):
             raise ValueError("Enter a valid email address")
         return value
 
@@ -128,9 +181,13 @@ class CartUnsubscribe(BaseModel):
     token: str = Field(min_length=32, max_length=128)
 
 
+class CartRestore(CartUnsubscribe):
+    pass
+
+
 class ProductUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    name: str = Field(min_length=2, max_length=120)
+    name: OneLine = Field(min_length=2, max_length=120)
     description: str = Field(default="", max_length=1000)
     category: str = Field(default="Other", max_length=80)
     price: Decimal = Field(gt=0, max_digits=10, decimal_places=2)
@@ -161,7 +218,7 @@ class PasswordResetRequest(BaseModel):
     @classmethod
     def normalize_email(cls, value: str) -> str:
         value = value.strip().lower()
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+        if not re.fullmatch(EMAIL_RE, value):
             raise ValueError("Enter a valid email address")
         return value
 
@@ -184,11 +241,6 @@ class ConversationStart(BaseModel):
     email: str = Field(min_length=5, max_length=254)
     phone: str = Field(min_length=3, max_length=40)
     message: str = Field(min_length=1, max_length=2000)
-
-
-def strip_controls(value: str, keep: str = "") -> str:
-    """Drop Unicode control (Cc) and format (Cf: bidi overrides, zero-width) characters, except those in keep."""
-    return "".join(c for c in value if c in keep or unicodedata.category(c) not in {"Cc", "Cf"})
 
 
 class OrderCancelRequest(BaseModel):
@@ -280,7 +332,7 @@ class FavoritesInput(BaseModel):
     merge: bool = False
 
 
-class CustomerAddressInput(BaseModel):
+class CustomerAddressInput(AddressParts):
     label: str = Field(default="", max_length=40)
     recipient_name: str = Field(min_length=2, max_length=120)
     phone: str = Field(min_length=7, max_length=40)
@@ -309,7 +361,7 @@ class StoreMemberCreate(BaseModel):
     @classmethod
     def normalize_email(cls, value: str) -> str:
         value = value.strip().lower()
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+        if not re.fullmatch(EMAIL_RE, value):
             raise ValueError("Enter a valid email address")
         return value
 
@@ -335,7 +387,7 @@ class AbuseReportCreate(BaseModel):
     @classmethod
     def normalize_email(cls, value: str) -> str:
         value = value.strip().lower()
-        if value and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+        if value and not re.fullmatch(EMAIL_RE, value):
             raise ValueError("Enter a valid email address")
         return value
 
@@ -350,6 +402,56 @@ class SuspensionUpdate(BaseModel):
     @classmethod
     def clean_reason(cls, value: str) -> str:
         return strip_controls(value).strip()
+
+
+Money = Annotated[Decimal, Field(ge=0, max_digits=10, decimal_places=2)]
+
+
+class ShippingMethodInput(BaseModel):
+    name: OneLine = Field(min_length=1, max_length=80)
+    fee: Money = Decimal("0.00")
+    free_over: Money | None = None  # the fee is waived when the bag's subtotal reaches this
+    estimate: OneLine = Field(default="", max_length=120)
+    instructions: str = Field(default="", max_length=500)  # pickup address and hours; shown at checkout
+    cod_allowed: bool = True
+
+    @field_validator("instructions")
+    @classmethod
+    def clean_instructions(cls, value: str) -> str:
+        return strip_controls(value, keep="\n").strip()
+
+
+class ShippingRuleInput(AddressParts):
+    country: str = Field(max_length=2, pattern=r"^[A-Z]{2}$")
+
+
+class ShippingZoneInput(BaseModel):
+    name: OneLine = Field(min_length=1, max_length=80)
+    rules: list[ShippingRuleInput] = Field(min_length=1, max_length=100)
+    methods: list[ShippingMethodInput] = Field(min_length=1, max_length=10)
+
+
+class ShippingQuoteRequest(AddressParts):
+    subtotal: Money | None = None
+
+
+class DiscountCodeInput(BaseModel):
+    code: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
+    kind: str = Field(pattern=r"^(percent|fixed|free_shipping)$")
+    value: Money = Decimal("0.00")
+    min_subtotal: Money = Decimal("0.00")
+    starts_at: datetime | None = None
+    ends_at: datetime | None = None
+    max_uses: int | None = Field(default=None, ge=1, le=1000000)
+    per_buyer_limit: int | None = Field(default=None, ge=1, le=1000)
+    active: bool = True
+    product_ids: list[int] = Field(default_factory=list, max_length=200)
+    categories: list[OneLine] = Field(default_factory=list, max_length=50)
+
+    @field_validator("code")
+    @classmethod
+    def upper_code(cls, value: str) -> str:
+        return value.upper()
 
 
 class AbuseReportResolution(BaseModel):

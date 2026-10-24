@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database import Base
@@ -35,8 +35,10 @@ class Store(Base):
     currency: Mapped[str] = mapped_column(String(3), default="USD")
     shipping_fee: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))
     tax_rate: Mapped[Decimal] = mapped_column(Numeric(5, 2), default=Decimal("0.00"))
+    # v1 store-wide code, copied into discount_codes by 20260928shipdisc; unread since then, dropped in the next release.
     discount_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
     discount_percent: Mapped[Decimal] = mapped_column(Numeric(5, 2), default=Decimal("0.00"))
+    cod_risk_threshold: Mapped[int] = mapped_column(Integer, default=0)  # 0 = off; else refused+cancelled orders per phone that require an advance
     seo_title: Mapped[str] = mapped_column(String(70), default="")
     seo_description: Mapped[str] = mapped_column(String(160), default="")
     custom_domain: Mapped[str | None] = mapped_column(String(253), nullable=True, unique=True)
@@ -44,6 +46,8 @@ class Store(Base):
     low_stock_threshold: Mapped[int] = mapped_column(Integer, default=0)
     retention_days: Mapped[int] = mapped_column(Integer, default=0)
     analytics_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    cart_reminders_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    cart_reminder_message: Mapped[str] = mapped_column(String(500), default="")  # opens the reminder email; "" = fixed text only
     unconfirmed_cancel_hours: Mapped[int] = mapped_column(Integer, default=0)
     return_window_days: Mapped[int] = mapped_column(Integer, default=0)  # 0 = the shop takes no returns
     return_policy: Mapped[str] = mapped_column(String(1000), default="")
@@ -75,6 +79,7 @@ class Product(Base):
     low_stock_threshold: Mapped[int | None] = mapped_column(Integer, nullable=True)  # None = store's level
     image_key: Mapped[str | None] = mapped_column(String(180), nullable=True)
     pending_image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    image_import_error: Mapped[str | None] = mapped_column(String(120), nullable=True)  # set = the worker gave up on the link
     published: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     store: Mapped[Store] = relationship(back_populates="products")
@@ -111,6 +116,10 @@ class Order(Base):
     buyer_email: Mapped[str] = mapped_column(String(254))
     buyer_phone: Mapped[str] = mapped_column(String(40), default="")
     delivery_address: Mapped[str] = mapped_column(String(500))
+    country: Mapped[str | None] = mapped_column(String(2), nullable=True)
+    region: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    city: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    postal_code: Mapped[str | None] = mapped_column(String(20), nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="pending")
     total: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     subtotal: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))
@@ -126,6 +135,11 @@ class Order(Base):
     payment_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
     courier: Mapped[str | None] = mapped_column(String(60), nullable=True)
     tracking_number: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    # Snapshot of the chosen delivery method; later zone edits never change a placed order. Null = v1 flat fee.
+    shipping_zone: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    shipping_method: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    shipping_estimate: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    discount_code_id: Mapped[int | None] = mapped_column(ForeignKey("discount_codes.id", ondelete="SET NULL"), nullable=True)
     idempotency_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     recovered_from_reminder: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
@@ -314,7 +328,7 @@ class InventoryAdjustment(Base):
     variant_id: Mapped[int | None] = mapped_column(ForeignKey("product_variants.id", ondelete="CASCADE"), nullable=True)
     actor_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     order_id: Mapped[int | None] = mapped_column(ForeignKey("orders.id", ondelete="SET NULL"), nullable=True)
-    reason: Mapped[str] = mapped_column(String(16))  # create | edit | order | cancel | return | import
+    reason: Mapped[str] = mapped_column(String(16))  # create | edit | order | cancel | rto | return | import
     change: Mapped[int] = mapped_column(Integer)
     quantity: Mapped[int] = mapped_column(Integer)  # stock after the change
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
@@ -345,6 +359,8 @@ class AbandonedCart(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
     reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     recovered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # sha256 of the emailed recovery token; the link dies with the bag (30 days) or once it is ordered.
+    recovery_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
 
 
 class CartReminderSuppression(Base):
@@ -419,6 +435,10 @@ class CustomerAddress(Base):
     recipient_name: Mapped[str] = mapped_column(String(120))
     phone: Mapped[str] = mapped_column(String(40), default="")
     address: Mapped[str] = mapped_column(String(500))
+    country: Mapped[str | None] = mapped_column(String(2), nullable=True)
+    region: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    city: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    postal_code: Mapped[str | None] = mapped_column(String(20), nullable=True)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
     customer: Mapped[Customer] = relationship(back_populates="addresses")
@@ -442,6 +462,75 @@ class ReturnRequest(Base):
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, index=True)
     order: Mapped[Order] = relationship()
+
+
+class ShippingZone(Base):
+    """Where a store delivers. Matched by its rules; the most specific rule across all zones wins."""
+    __tablename__ = "shipping_zones"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    rules: Mapped[list["ShippingZoneRule"]] = relationship(cascade="all, delete-orphan", order_by="ShippingZoneRule.id")
+    methods: Mapped[list["ShippingMethod"]] = relationship(cascade="all, delete-orphan", order_by="ShippingMethod.id")
+
+
+class ShippingZoneRule(Base):
+    """One country, optionally narrowed to a region and/or city. Region and city compare case-insensitively."""
+    __tablename__ = "shipping_zone_rules"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
+    zone_id: Mapped[int] = mapped_column(ForeignKey("shipping_zones.id", ondelete="CASCADE"), index=True)
+    country: Mapped[str] = mapped_column(String(2))
+    region: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    city: Mapped[str | None] = mapped_column(String(100), nullable=True)
+
+
+class ShippingMethod(Base):
+    """A delivery option in a zone, or the store's pickup option when zone_id is null (no address needed)."""
+    __tablename__ = "shipping_methods"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
+    zone_id: Mapped[int | None] = mapped_column(ForeignKey("shipping_zones.id", ondelete="CASCADE"), nullable=True, index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    fee: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))
+    free_over: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
+    estimate: Mapped[str] = mapped_column(String(120), default="")
+    instructions: Mapped[str] = mapped_column(String(500), default="")
+    cod_allowed: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class DiscountCode(Base):
+    """A promotion code. `code` is stored upper-case, so the unique constraint is case-insensitive."""
+    __tablename__ = "discount_codes"
+    __table_args__ = (UniqueConstraint("store_id", "code"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
+    code: Mapped[str] = mapped_column(String(32))
+    kind: Mapped[str] = mapped_column(String(16))  # percent | fixed | free_shipping
+    value: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))
+    min_subtotal: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"))
+    starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    max_uses: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    per_buyer_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    product_ids: Mapped[list] = mapped_column(JSON, default=list)  # scope; both lists empty = whole bag
+    categories: Mapped[list] = mapped_column(JSON, default=list)
+    uses: Mapped[int] = mapped_column(Integer, default=0)  # live redemptions; changed only under the code's row lock
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+
+
+class DiscountRedemption(Base):
+    """One per order that used a code. Deleted (and `uses` given back) when an unpaid order is cancelled."""
+    __tablename__ = "discount_redemptions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
+    code_id: Mapped[int] = mapped_column(ForeignKey("discount_codes.id", ondelete="CASCADE"), index=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), unique=True)
+    email_hash: Mapped[str] = mapped_column(String(64), index=True)  # canonical buyer email, for the per-buyer limit
+    amount: Mapped[Decimal] = mapped_column(Numeric(10, 2))  # discount given, or the delivery fee waived
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 
 class CustomerFavorite(Base):

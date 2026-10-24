@@ -264,7 +264,7 @@ Core persisted entities:
 - Migrations: Alembic.
 - Media: Cloudflare R2 in production; local media folder in development.
 - Email: SMTP-backed database outbox worker.
-- Deployment: Render Blueprint provisions API service, email worker, and PostgreSQL.
+- Deployment: Render Blueprint provisions API service, background worker, and PostgreSQL.
 
 ## 11. API Surface
 
@@ -343,7 +343,6 @@ Tracked in `docs/IMPLEMENTATION_PLAN.md`; the release steps are in `docs/RELEASE
 ### Near-Term Enhancements
 
 - Import images from captured URLs into R2 (today they are listed as missing images for re-upload).
-- Retention export before delete, and scheduled retention instead of a manual apply.
 - Sort the catalog by the lowest buyable price, including variant prices, rather than the base price only.
 
 ### Future Enhancements

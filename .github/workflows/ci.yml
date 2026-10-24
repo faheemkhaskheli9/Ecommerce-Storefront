@@ -13,7 +13,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - run: node --check app.js && node --check store.js && node --check admin.js && node --check sw.js
+      - run: for f in app.js store.js sw.js admin.js config.js; do node --check "$f"; done
       - run: python scripts/build_frontend.py
         env:
           MARKETDAY_API_URL: https://api.example.invalid
@@ -27,7 +27,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install -r requirements-dev.txt
+      - name: Lock matches requirements.txt (Render installs the lock)
+        run: |
+          python -m pip install uv==0.12.19
+          uv pip compile requirements.txt --universal --python-version 3.12 --no-header --no-annotate -o requirements.lock
+          git diff --exit-code requirements.lock || { echo "::error::requirements.lock is stale - in api/ run: uv pip compile requirements.txt --universal --python-version 3.12 --no-header --no-annotate -o requirements.lock"; exit 1; }
+      - run: pip install -r requirements.lock -r requirements-dev.txt
       - run: pytest -q
       - run: ruff check .
       - run: python -m compileall -q .
@@ -74,7 +79,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install -r requirements-dev.txt
+      - run: pip install -r requirements.lock -r requirements-dev.txt
       - name: Migrations round trip on PostgreSQL (leaves an empty database for the tests)
         run: alembic upgrade head && alembic downgrade base && alembic upgrade head && alembic downgrade base
       - name: Tests on PostgreSQL

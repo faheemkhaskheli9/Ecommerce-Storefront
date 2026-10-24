@@ -279,3 +279,37 @@ def test_verification_email_stays_out_of_the_merchant_outbox(client):
         for prefix in ("customer-verify", "customer-reset"):
             message = db.scalar(select(EmailOutbox).where(EmailOutbox.event_key.like(f"{prefix}:%")))
             assert message is not None and message.store_id is None
+
+
+def test_saved_address_structured_fields_round_trip(client):
+    """#59: optional parts are normalised on save, listed back, and cleared by a PUT that omits them."""
+    _, shop, _ = shop_with_product(client)
+    headers = auth(signed_up(client, shop["slug"])["token"])
+    url = f"/stores/{shop['slug']}/customers/addresses"
+    base = {"recipient_name": "Buyer Name", "phone": "+923001234567", "address": "9 Main Street"}
+    parts = {"country": " pk ", "region": "  Sindh ", "city": "Karachi", "postal_code": " 75 500 "}
+    expected = {"country": "PK", "region": "Sindh", "city": "Karachi", "postal_code": "75 500"}
+
+    created = client.post(url, headers=headers, json={**base, **parts})
+    assert created.status_code == 201, created.text
+    assert {f: created.json()[f] for f in expected} == expected
+    listed = client.get(url, headers=headers).json()["addresses"][0]
+    assert {f: listed[f] for f in expected} == expected
+
+    updated = client.put(f"{url}/{created.json()['id']}", headers=headers, json={**base, **parts, "city": "Hyderabad"})
+    assert updated.status_code == 200 and updated.json()["city"] == "Hyderabad"
+    cleared = client.put(f"{url}/{created.json()['id']}", headers=headers, json=base)
+    assert cleared.status_code == 200
+    assert {f: cleared.json()[f] for f in expected} == dict.fromkeys(expected)
+
+    assert client.post(url, headers=headers, json={**base, "country": "xx1"}).status_code == 422
+
+
+def test_saved_address_parts_reject_wrong_type(client):
+    """Parity with checkout: the shared AddressParts guard must reject a non-string value here too, not 500."""
+    _, shop, _ = shop_with_product(client)
+    headers = auth(signed_up(client, shop["slug"])["token"])
+    base = {"recipient_name": "Buyer Name", "phone": "+923001234567", "address": "9 Main Street"}
+    url = f"/stores/{shop['slug']}/customers/addresses"
+    assert client.post(url, headers=headers, json={**base, "country": 92}).status_code == 422
+    assert client.post(url, headers=headers, json={**base, "region": ["Sindh"]}).status_code == 422

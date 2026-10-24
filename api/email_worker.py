@@ -6,14 +6,17 @@ import os
 import secrets
 import smtplib
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import and_, delete, func, select, update
 from sqlalchemy.orm import Session, joinedload
 
+import media
 from database import SessionLocal
-from models import AbandonedCart, AuthAttempt, CallSignal, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, EmailOutbox, OrderLookupAttempt, Product, Store, StorefrontEvent, User
+from models import (AbandonedCart, AuthAttempt, CallSignal, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, CustomerToken, EmailOutbox,
+                    EmailVerificationToken, LoginSession, OrderHistoryToken, OrderLookupAttempt, PasswordResetToken, Product, Store, StorefrontEvent, User)
 
 MAX_ATTEMPTS = 8
 SWEEP_SECONDS = 60
@@ -26,7 +29,11 @@ CART_REMINDERS_PER_OWNER_DAY = 50
 EVENT_RETENTION = timedelta(days=180)
 THROTTLE_RETENTION = timedelta(days=1)  # the rate-limit windows are 15 minutes; a day is already generous
 CALL_SIGNAL_RETENTION = timedelta(hours=2)
+TOKEN_GRACE = timedelta(days=1)  # past expires_at; the slack only keeps a row a clock-skewed request might still look up
+EMAIL_RETENTION = timedelta(days=90)  # sent/failed outbox rows; the runbook checks failed ones weekly
 PURGE_SWEEP_SECONDS = 3600
+RETENTION_SWEEP_SECONDS = 24 * 3600  # also runs at each worker start; the delete is idempotent
+IMAGE_IMPORT_BATCH = 10  # each download is capped at media.FETCH_DEADLINE_SECONDS, so one sweep holds the loop for minutes at most
 _warned_missing_app_url = False
 logger = logging.getLogger("marketday.email")
 
@@ -39,7 +46,7 @@ def send_email(recipient: str, subject: str, body: str) -> None:
     message = EmailMessage()
     message["From"] = sender
     message["To"] = recipient
-    message["Subject"] = subject
+    message["Subject"] = " ".join(subject.split())  # a CR/LF makes EmailMessage raise; covers rows queued before names were cleaned
     message.set_content(body)
     port = int(os.getenv("SMTP_PORT", "587"))
     timeout = float(os.getenv("SMTP_TIMEOUT_SECONDS", "15"))
@@ -97,6 +104,41 @@ def sweep_unconfirmed_orders() -> int:
         return cancel_stale_unconfirmed_orders(db)
 
 
+def sweep_store_retention() -> int:
+    from main import apply_retention_policies
+    with SessionLocal() as db:
+        return apply_retention_policies(db)
+
+
+def import_pending_images(db: Session) -> int:
+    """Fetch image links captured by the CSV import into storage (PRD v2 7.18); returns links tried.
+
+    A link that fails validation keeps its reason in image_import_error and is not tried again until the merchant
+    changes it. A storage error is left for the next sweep. No transaction stays open across a download, and the
+    result is only written if the product still has the same link and no photo.
+    """
+    pending = db.execute(select(Product.id, Product.store_id, Product.pending_image_url)
+                         .where(Product.image_key.is_(None), Product.pending_image_url.is_not(None), Product.image_import_error.is_(None))
+                         .order_by(Product.id).limit(IMAGE_IMPORT_BATCH)).all()
+    db.rollback()
+    for product_id, store_id, url in pending:
+        try:
+            body, content_type = media.fetch_image(url)
+            key = f"products/{store_id}/{uuid.uuid4().hex}.{media.CONTENT_TYPES[content_type]}"
+            # ponytail: if the merchant changes the link mid-download the stored object is orphaned; rare and small
+            media.put_object(key, body, content_type)
+            values = {"image_key": key, "pending_image_url": None}
+        except media.ImageFetchError as error:
+            values = {"image_import_error": str(error)[:120]}
+            logger.warning("image import rejected product=%s reason=%s", product_id, error)  # never the link: it may carry a token
+        except Exception as error:
+            logger.error("image import failed product=%s error=%s", product_id, type(error).__name__)
+            continue
+        db.execute(update(Product).where(Product.id == product_id, Product.pending_image_url == url, Product.image_key.is_(None)).values(**values))
+        db.commit()
+    return len(pending)
+
+
 def purge_stale_rows(db: Session, now: datetime) -> dict[str, int]:
     """Drop rows nothing reads any more, oldest-growing table first.
 
@@ -105,12 +147,17 @@ def purge_stale_rows(db: Session, now: datetime) -> dict[str, int]:
     but only for the key being checked (`order_lookup_attempts`) or only while that traffic keeps
     flowing, so a quiet deployment kept them forever.
     """
-    cutoffs = ((StorefrontEvent, StorefrontEvent.created_at, EVENT_RETENTION),
-               (AuthAttempt, AuthAttempt.attempted_at, THROTTLE_RETENTION),
-               (OrderLookupAttempt, OrderLookupAttempt.attempted_at, THROTTLE_RETENTION),
-               (CallSignal, CallSignal.created_at, CALL_SIGNAL_RETENTION))
-    deleted = {model.__tablename__: db.execute(delete(model).where(column < now - lifetime)).rowcount
-               for model, column, lifetime in cutoffs}
+    cutoffs = ((StorefrontEvent, StorefrontEvent.created_at < now - EVENT_RETENTION),
+               (AuthAttempt, AuthAttempt.attempted_at < now - THROTTLE_RETENTION),
+               (OrderLookupAttempt, OrderLookupAttempt.attempted_at < now - THROTTLE_RETENTION),
+               (CallSignal, CallSignal.created_at < now - CALL_SIGNAL_RETENTION),
+               # An expired token is refused whether or not it was used, so the row only holds a hash (and for
+               # order-history links, the buyer's email) that nothing reads.
+               *((model, model.expires_at < now - TOKEN_GRACE)
+                 for model in (LoginSession, PasswordResetToken, EmailVerificationToken, CustomerToken, OrderHistoryToken)),
+               # Finished mail keeps a recipient and a body; pending rows are still owed a delivery.
+               (EmailOutbox, and_(EmailOutbox.status.in_(("sent", "failed")), EmailOutbox.created_at < now - EMAIL_RETENTION)))
+    deleted = {model.__tablename__: db.execute(delete(model).where(condition)).rowcount for model, condition in cutoffs}
     db.commit()
     return deleted
 
@@ -167,7 +214,7 @@ def sweep_abandoned_carts(db: Session, now: datetime) -> int:
         .join(User, User.id == Store.owner_id)
         # Only owners with a verified email can have reminders sent on their stores' behalf.
         .where(AbandonedCart.reminded_at.is_(None), AbandonedCart.recovered_at.is_(None), AbandonedCart.updated_at <= now - CART_REMINDER_AFTER,
-               User.email_verified_at.is_not(None), Store.owner_id.not_in(capped))
+               User.email_verified_at.is_not(None), Store.owner_id.not_in(capped), Store.cart_reminders_enabled.is_(True))
         .order_by(AbandonedCart.updated_at)
         .with_for_update(skip_locked=True, of=AbandonedCart)
         .limit(100)
@@ -220,8 +267,13 @@ def queue_cart_reminder(db: Session, cart: AbandonedCart, now: datetime, app_url
     # Same digest as main.token_digest; the row outlives the bag so the link works after it is deleted.
     db.add(CartUnsubscribeToken(token_hash=hashlib.sha256(raw_token.encode()).hexdigest(), store_id=store.id, email_canon_hash=cart.email_canon_hash))
     db.add(CartReminderLog(email_canon_hash=cart.email_canon_hash, created_at=now))
-    link = f"{app_url}/store.html?slug={store.slug}"
-    body = "\n".join(["You left these items in your bag:", *lines, "", "Prices and stock are confirmed at checkout.",
+    # The recovery token restores this bag in any browser; only its digest is stored, and it rides in the fragment like the opt-out.
+    recovery_token = secrets.token_urlsafe(32)
+    cart.recovery_token_hash = hashlib.sha256(recovery_token.encode()).hexdigest()
+    link = f"{app_url}/store.html?slug={store.slug}#cart_restore={recovery_token}"
+    # The store's own words open the email; items, price note and both links stay fixed so a template cannot drop the opt-out.
+    intro = [store.cart_reminder_message.strip(), ""] if (store.cart_reminder_message or "").strip() else []
+    body = "\n".join([*intro, "You left these items in your bag:", *lines, "", "Prices and stock are confirmed at checkout.",
                       f"Finish your order: {link}", "",
                       # Slug-free, so the opt-out still works after the store is renamed or deleted.
                       # Fragment, not query: it never reaches static-host access logs or a Referer header.
@@ -237,6 +289,7 @@ def main() -> None:
     configure_logging()
     check_public_app_url()
     last_sweep = last_cart_sweep = last_purge = 0.0
+    last_retention = float("-inf")  # not 0.0: monotonic() can be under a day on a fresh host, which would skip the first run
     while True:
         if time.monotonic() - last_sweep >= SWEEP_SECONDS:
             try:
@@ -244,6 +297,11 @@ def main() -> None:
             except Exception as error:
                 # Type only, matching the outbox errors: no order data or credentials in logs.
                 logger.error("unconfirmed order sweep failed error=%s", type(error).__name__)
+            try:
+                with SessionLocal() as db:
+                    import_pending_images(db)
+            except Exception as error:
+                logger.error("image import sweep failed error=%s", type(error).__name__)
             last_sweep = time.monotonic()
         if time.monotonic() - last_cart_sweep >= CART_SWEEP_SECONDS:
             try:
@@ -262,6 +320,13 @@ def main() -> None:
             except Exception as error:
                 logger.error("stale row purge failed error=%s", type(error).__name__)
             last_purge = time.monotonic()
+        if time.monotonic() - last_retention >= RETENTION_SWEEP_SECONDS:
+            last_retention = time.monotonic()
+            try:
+                sweep_store_retention()  # per-store failures are logged inside; this catches a dead connection
+            except Exception as error:
+                logger.error("retention sweep failed error=%s", type(error).__name__)
+                last_retention -= RETENTION_SWEEP_SECONDS - PURGE_SWEEP_SECONDS  # try again in an hour, not tomorrow
         if not deliver_one():
             time.sleep(10)
 
