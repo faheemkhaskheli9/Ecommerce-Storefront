@@ -4,6 +4,15 @@ Notable changes per release. This project follows [Semantic Versioning](https://
 
 ## Unreleased
 
+### Performance and operations
+
+- Composite indexes on `orders` for buyer history, order lookup and the COD risk counts
+  (`(store_id, buyer_email)` and `(store_id, buyer_phone, status)`), so those queries no longer
+  scan every order of a store. Needs `alembic upgrade head`.
+- The API logs one completion line per request (method, route template, status, milliseconds,
+  request id; never the query string), the frontend build limits `connect-src` to the API and
+  R2 origins and versions the service-worker cache per build, and CI gains a smoke job.
+
 ### Shipping and promotions (v2 M1)
 
 - Shipping zones by country, province or city (the most specific match wins; overlaps are
