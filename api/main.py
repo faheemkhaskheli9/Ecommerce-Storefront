@@ -63,7 +63,7 @@ RESTOCK_REASONS = {"cancelled": "cancel", "returned_to_origin": "rto"}  # status
 PAYMENT_CORRECTIONS = {"paid": {"partially_paid", "pending"}, "partially_paid": {"pending"}}
 # scope -> (max attempts, window seconds)
 # ponytail: order-ip 10/h per IP can block shoppers sharing one CGNAT address; raise it or key per (store, ip) if that shows up
-AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900), "order-ip": (10, 3600), "discount-fail-ip": (30, 3600), "event-session": (60, 600), "event-ip": (300, 600), "cart-ip": (30, 900), "cart-new-email-ip": (5, 86400), "history-ip": (10, 900), "history-email": (5, 900),
+AUTH_RATE_LIMITS = {"login-ip": (20, 900), "login-email-ip": (10, 900), "login-email": (100, 900), "register-ip": (10, 3600), "reset-ip": (10, 900), "verify-user": (5, 900), "order-ip": (10, 3600), "discount-fail-ip": (30, 3600), "event-session": (60, 600), "event-ip": (300, 600), "cart-ip": (30, 900), "cart-restore-ip": (30, 900), "cart-new-email-ip": (5, 86400), "history-ip": (10, 900), "history-email": (5, 900),
                     # Customer buckets are keyed per store so a busy storefront can never lock the merchant out of their own login.
                     "cust-register-ip": (10, 3600), "cust-login-ip": (20, 900), "cust-login-email-ip": (10, 900),
                     "cust-verify": (5, 900), "cust-reset-ip": (10, 900), "cust-reset-email": (5, 900),

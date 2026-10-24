@@ -74,10 +74,11 @@ def save_cart(slug: str, data: CartSave, request: Request, db: Session = Depends
 
 
 @router.post("/stores/{slug}/carts/restore")
-def restore_cart(slug: str, data: CartRestore, db: Session = Depends(get_db)):
+def restore_cart(slug: str, data: CartRestore, request: Request, db: Session = Depends(get_db)):
     """Return the reminded bag's lines that are still for sale, so the emailed link refills the bag in any browser."""
     # POST so mail scanners prefetching the link read nothing; only lines go back, never the email, and the server re-prices at checkout.
     store = main.public_store_or_404(slug, db)
+    record_auth_attempts(db, main.enforce_auth_limit(db, "cart-restore-ip", ip_bucket(main.client_ip(request))))
     cart = db.scalar(select(AbandonedCart).where(AbandonedCart.store_id == store.id, AbandonedCart.recovery_token_hash == token_digest(data.token),
                                                  AbandonedCart.recovered_at.is_(None)))
     if not cart:

@@ -2569,6 +2569,22 @@ def test_recovery_link_restores_bag_in_another_browser(client):
     assert client.post(path, json={"token": raw}).status_code == 404  # an ordered bag's link is dead
 
 
+def test_cart_restore_is_rate_limited_per_ip(client, monkeypatch):
+    owner = cart_owner(client)
+    shop = store(client, owner)
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    path = f"/stores/{shop['slug']}/carts/restore"
+    seen_ip = {"X-Forwarded-For": "7.7.7.7"}
+    limit, window = api_main.AUTH_RATE_LIMITS["cart-restore-ip"]
+    for _ in range(limit):
+        assert client.post(path, json={"token": "x" * 43}, headers=seen_ip).status_code == 404
+    limited = client.post(path, json={"token": "x" * 43}, headers=seen_ip)
+    assert limited.status_code == 429 and limited.headers["retry-after"] == str(window)
+    assert client.post(path, json={"token": "x" * 43}, headers={"X-Forwarded-For": "8.8.8.8"}).status_code == 404  # another IP is unaffected
+    with client.test_session_factory() as db:
+        assert {row.key_hash for row in db.query(AuthAttempt)} >= {api_main.auth_key("cart-restore-ip", api_main.ip_bucket("7.7.7.7"))}
+
+
 def test_unsubscribe_with_existing_suppression_still_cancels_and_deletes(client):
     owner, shop, other, mail = reminded_in_two_stores(client)
     with client.test_session_factory() as db:
