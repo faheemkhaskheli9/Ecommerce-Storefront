@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session, joinedload
 import media
 from database import SessionLocal
 from models import (AbandonedCart, AuthAttempt, CallSignal, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, CustomerToken, EmailOutbox,
-                    EmailVerificationToken, LoginSession, OrderHistoryToken, OrderLookupAttempt, PasswordResetToken, Product, Store, StorefrontEvent, User)
+                    EmailVerificationToken, LoginSession, MediaCleanup, OrderHistoryToken, OrderLookupAttempt, PasswordResetToken, Product, Store, StorefrontEvent, User)
 
 MAX_ATTEMPTS = 8
 SWEEP_SECONDS = 60
@@ -33,6 +33,8 @@ TOKEN_GRACE = timedelta(days=1)  # past expires_at; the slack only keeps a row a
 EMAIL_RETENTION = timedelta(days=90)  # sent/failed outbox rows; the runbook checks failed ones weekly
 PURGE_SWEEP_SECONDS = 3600
 RETENTION_SWEEP_SECONDS = 24 * 3600  # also runs at each worker start; the delete is idempotent
+IMAGE_CLEANUP_GRACE = timedelta(days=1)  # long enough for an open product form or a cached page to finish with the file
+IMAGE_CLEANUP_BATCH = 200
 IMAGE_IMPORT_BATCH = 10  # each download is capped at media.FETCH_DEADLINE_SECONDS, so one sweep holds the loop for minutes at most
 _warned_missing_app_url = False
 logger = logging.getLogger("marketday.email")
@@ -125,7 +127,8 @@ def import_pending_images(db: Session) -> int:
         try:
             body, content_type = media.fetch_image(url)
             key = f"products/{store_id}/{uuid.uuid4().hex}.{media.CONTENT_TYPES[content_type]}"
-            # ponytail: if the merchant changes the link mid-download the stored object is orphaned; rare and small
+            db.add(MediaCleanup(key=key))  # first, so a file whose link changed mid-download still gets removed
+            db.commit()
             media.put_object(key, body, content_type)
             values = {"image_key": key, "pending_image_url": None}
         except media.ImageFetchError as error:
@@ -159,6 +162,36 @@ def purge_stale_rows(db: Session, now: datetime) -> dict[str, int]:
                (EmailOutbox, and_(EmailOutbox.status.in_(("sent", "failed")), EmailOutbox.created_at < now - EMAIL_RETENTION)))
     deleted = {model.__tablename__: db.execute(delete(model).where(condition)).rowcount for model, condition in cutoffs}
     db.commit()
+    return deleted
+
+
+def sweep_unused_images(db: Session, now: datetime) -> int:
+    """Delete product images nothing has used for a day; returns files deleted.
+
+    Only keys recorded in media_cleanup are looked at, never the bucket's own listing: a bucket shared with another
+    deployment holds files this database has never heard of.
+    """
+    due = db.scalars(select(MediaCleanup.id).where(MediaCleanup.created_at < now - IMAGE_CLEANUP_GRACE)
+                     .order_by(MediaCleanup.created_at, MediaCleanup.id).limit(IMAGE_CLEANUP_BATCH)).all()
+    db.rollback()
+    deleted = 0
+    for row_id in due:
+        # Locked while the file goes, so a product cannot pick the image up at the same moment (product_image_ready).
+        row = db.scalar(select(MediaCleanup).where(MediaCleanup.id == row_id).with_for_update(skip_locked=True))
+        if row is None:
+            db.rollback()
+            continue
+        in_use = db.scalar(select(Product.id).where(Product.image_key == row.key).limit(1))
+        newer = db.scalar(select(MediaCleanup.id).where(MediaCleanup.key == row.key, MediaCleanup.id > row.id).limit(1))
+        try:
+            if not in_use and not newer:
+                media.delete_object(row.key)
+                deleted += 1
+            db.delete(row)
+        except Exception as error:
+            row.created_at = now  # back of the queue: tried again tomorrow
+            logger.warning("unused image delete failed error=%s", type(error).__name__)
+        db.commit()
     return deleted
 
 
@@ -320,6 +353,13 @@ def main() -> None:
                     logger.info("purged stale rows %s", deleted)  # counts only; these tables hold digests and anonymous events
             except Exception as error:
                 logger.error("stale row purge failed error=%s", type(error).__name__)
+            try:
+                with SessionLocal() as db:
+                    removed = sweep_unused_images(db, datetime.now(timezone.utc))
+                if removed:
+                    logger.info("unused images deleted count=%s", removed)
+            except Exception as error:
+                logger.error("unused image sweep failed error=%s", type(error).__name__)
             last_purge = time.monotonic()
         if time.monotonic() - last_retention >= RETENTION_SWEEP_SECONDS:
             last_retention = time.monotonic()

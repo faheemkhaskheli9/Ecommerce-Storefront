@@ -1,4 +1,6 @@
 """Routes for the orders area, moved verbatim from main.py (issue #57)."""
+import hashlib
+import json
 import os
 import secrets
 from datetime import date, datetime, timedelta, timezone
@@ -18,16 +20,33 @@ from main import PAGE_LIMIT_DEFAULT, PAYMENT_CORRECTIONS, PAYMENT_TRANSITIONS, R
 router = APIRouter()
 
 
+def order_fingerprint(data: OrderCreate) -> str:
+    """Digest of what the buyer asked for, so one idempotency key cannot stand for two different orders."""
+    quantities = {}
+    for line in data.items:
+        key = (line.product_id, line.variant_id or 0)
+        quantities[key] = quantities.get(key, 0) + line.quantity
+    request = data.model_dump(mode="json", exclude_none=True, exclude={"items", "idempotency_key", "cart_token"})
+    request["items"] = sorted([*key, quantity] for key, quantity in quantities.items())
+    return hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+
+
 @router.post("/stores/{slug}/orders", status_code=201)
 def place_order(slug: str, data: OrderCreate, request: Request, db: Session = Depends(get_db)):
-    store = db.scalar(select(Store).where(Store.slug == slug.lower()).with_for_update())
+    # key_share: other requests that hold a product lock must still be able to insert rows pointing at this store
+    store = db.scalar(select(Store).where(Store.slug == slug.lower()).with_for_update(key_share=True))
     if not store:
         raise HTTPException(404, "This store could not be found")
     if store.suspended_at:  # row is locked here, so this cannot use public_store_or_404
         raise HTTPException(403, suspension_message("This store is suspended", store.suspension_reason))
+    fingerprint = order_fingerprint(data) if data.idempotency_key else None
     if data.idempotency_key:
         previous = db.scalar(select(Order).where(Order.store_id == store.id, Order.idempotency_key == data.idempotency_key))
         if previous:
+            # orders placed before fingerprints were stored have none, and keep replaying
+            if previous.idempotency_fingerprint and previous.idempotency_fingerprint != fingerprint:
+                raise HTTPException(409, {"code": "order_key_reused", "order_number": previous.order_number,
+                                          "message": f"Your earlier order #{previous.order_number} was already received, and these details are different."})
             return order_receipt(previous, "This order was already received.")
     # after the replay return, so retries of a placed order are never blocked or counted
     # no store-wide ceiling: a fixed one lets a few IPs (or a flash sale) lock every shopper out of a store
@@ -41,18 +60,17 @@ def place_order(slug: str, data: OrderCreate, request: Request, db: Session = De
         quantities[key] = quantities.get(key, 0) + line.quantity
     product_ids = {product_id for product_id, _ in quantities}
     products = db.scalars(
-        select(Product).where(Product.store_id == store.id, Product.id.in_(product_ids), Product.published.is_(True)).with_for_update()
+        select(Product).where(Product.store_id == store.id, Product.id.in_(product_ids), Product.published.is_(True))
+        .order_by(Product.id).with_for_update()  # one lock order everywhere, so two bags sharing products cannot deadlock
     ).all()
     by_id = {product.id: product for product in products}
     if len(by_id) != len(product_ids):
         raise HTTPException(422, "One or more products are unavailable")
     variant_ids = {variant_id for _, variant_id in quantities if variant_id is not None}
-    variants = db.scalars(
-        select(ProductVariant).where(ProductVariant.id.in_(variant_ids)).with_for_update()
-    ).all() if variant_ids else []
-    by_variant = {variant.id: variant for variant in variants}
+    variants = db.scalars(select(ProductVariant).where(ProductVariant.product_id.in_(product_ids)).order_by(ProductVariant.id).with_for_update()).all()
+    by_variant = {variant.id: variant for variant in variants if variant.id in variant_ids}
     variants_by_product = {}
-    for variant in db.scalars(select(ProductVariant).where(ProductVariant.product_id.in_(product_ids)).with_for_update()).all():
+    for variant in variants:
         variants_by_product.setdefault(variant.product_id, []).append(variant)
     line_prices = {}
     for (product_id, variant_id), quantity in quantities.items():
@@ -110,7 +128,7 @@ def place_order(slug: str, data: OrderCreate, request: Request, db: Session = De
     flagged = bool(store.cod_risk_threshold) and sum(cod_risk_counts(db, store.id, [data.buyer_phone]).get(data.buyer_phone, {}).values()) >= store.cod_risk_threshold
     advance_due = advance_due_for(store, total, flagged)
     instructions = (store.advance_payment_instructions or "") if advance_due > 0 else ""
-    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone, delivery_address=data.delivery_address.strip(), **data.model_dump(include=set(ADDRESS_FIELDS)), **snapshot, discount_code_id=code.id if code else None, subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="unconfirmed", payment_method="cash_on_delivery", payment_status="pending", advance_due=advance_due, advance_instructions=instructions)
+    order = Order(store_id=store.id, order_number=secrets.token_hex(4).upper(), idempotency_key=data.idempotency_key, idempotency_fingerprint=fingerprint, buyer_name=data.buyer_name.strip(), buyer_email=data.buyer_email.strip().lower(), buyer_phone=data.buyer_phone, delivery_address=data.delivery_address.strip(), **data.model_dump(include=set(ADDRESS_FIELDS)), **snapshot, discount_code_id=code.id if code else None, subtotal=subtotal, shipping=shipping, tax=tax, discount=discount, currency=store.currency, total=total, status="unconfirmed", payment_method="cash_on_delivery", payment_status="pending", advance_due=advance_due, advance_instructions=instructions)
     low = []
     moved = []
     for (product_id, variant_id), quantity in quantities.items():

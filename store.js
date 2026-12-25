@@ -100,7 +100,7 @@ async function request(path, options = {}) {
   let response;
   try { response = await fetch(`${API}${path}`, {...options, headers}); } catch { throw new Error(navigator.onLine === false ? 'You are offline, so nothing was sent. Reconnect and try again.' : 'Could not reach this shop. Please try again later.'); }
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) { const d = body.detail; throw new Error(Array.isArray(d) ? (d[0]?.msg || 'Check the form and try again.') : (d || 'Could not complete your request.')); }
+  if (!response.ok) { const d = body.detail; throw Object.assign(new Error(Array.isArray(d) ? (d[0]?.msg || 'Check the form and try again.') : (d?.message || d || 'Could not complete your request.')), {code: d?.code}); }
   return body;
 }
 // Guests keep favorites in this browser; signed-in shoppers also keep them on the account, so they follow to any device.
@@ -418,7 +418,13 @@ $('#checkout-form').addEventListener('submit', async event => {
     $('#confirmation-advance').textContent = advance ? (result.advance_instructions || 'The shop will contact you with payment details.') : ''; $('#confirmation-advance').hidden = !advance; $('#confirmation-dialog').showModal();
     // Refresh stock on the focused product and the listing.
     loadFocused().then(() => loadCatalog()).catch(() => {});
-  } catch (error) { $('#checkout-error').textContent = error.message; } finally { button.disabled = false; }
+  } catch (error) {
+    $('#checkout-error').textContent = error.message;
+    if (error.code === 'order_key_reused') { // the first attempt did go through, so the next press is a new order
+      sessionStorage.removeItem(orderKey());
+      $('#checkout-error').textContent += ' Remove anything you already ordered from your bag, or press the button again to place this as another order.';
+    }
+  } finally { button.disabled = false; }
 });
 $('#checkout-form').elements.cart_reminder_consent.addEventListener('change', syncRecoveryCart);
 $('#checkout-form').elements.buyer_email.addEventListener('change', syncRecoveryCart);

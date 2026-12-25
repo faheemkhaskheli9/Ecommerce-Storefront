@@ -17,7 +17,7 @@ if OUTPUT.exists():
     shutil.rmtree(OUTPUT)
 OUTPUT.mkdir(parents=True)
 for filename in ("index.html", "store.html", "admin.html", "reset-password.html", "styles.css", "store.css", "app.js",
-                 "store.js", "admin.js", "sw.js", "offline.html", "manifest.webmanifest", "icon-192.png", "icon-512.png"):
+                 "store.js", "admin.js", "reset-password.js", "sw.js", "offline.html", "manifest.webmanifest", "icon-192.png", "icon-512.png"):
     shutil.copy2(ROOT / filename, OUTPUT / filename)
 (OUTPUT / "config.js").write_text(f"window.API_BASE_URL = {API_URL!r};\n", encoding="utf-8")
 # Allow only the configured API origin to be called from the browser. Local development origins stay

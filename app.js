@@ -64,7 +64,7 @@ async function api(path, options = {}) {
   if (!response.ok) {
     if (response.status === 401 && token) { logout(false); }
     const d = data.detail;
-    throw new Error(Array.isArray(d) ? (d[0]?.msg || 'Check the form and try again.') : (d || 'Something went wrong. Please try again.'));
+    throw Object.assign(new Error(Array.isArray(d) ? (d[0]?.msg || 'Check the form and try again.') : (d || 'Something went wrong. Please try again.')), {status: response.status});
   }
   return data;
 }
@@ -143,8 +143,10 @@ async function loadMore(button, load) {
 }
 // The confirm call needs the session of the account that asked for the link, so a link opened
 // while signed out waits here until sign-in. Returns null when there is no link to confirm.
+// The token travels in the fragment, which browsers never send to a server; links mailed earlier carry it in the query.
+const emailLinkToken = () => new URLSearchParams(location.hash.slice(1)).get('verify_email') || new URLSearchParams(location.search).get('verify_email');
 async function confirmEmailLink() {
-  const verifyToken = new URLSearchParams(location.search).get('verify_email');
+  const verifyToken = emailLinkToken();
   if (!verifyToken || !token) return null;
   try {
     await api('/auth/email-verification/confirm', {method:'POST', body:JSON.stringify({token:verifyToken})});
@@ -362,7 +364,9 @@ async function loadAnalytics() {
   if ($('#analytics-start').value) params.set('start_date', $('#analytics-start').value);
   if ($('#analytics-end').value) params.set('end_date', $('#analytics-end').value);
   const data = await api(`/stores/${encodeURIComponent(tenant.slug)}/analytics${params.size ? `?${params}` : ''}`);
-  $('#sales-value').textContent = money(data.gross_sales);
+  $('#sales-value').textContent = money(data.net_sales);
+  const salesNote = $('.stat-card:nth-child(1) .stat-note');
+  if (salesNote) salesNote.textContent = data.refunded_order_count ? `${money(data.gross_sales)} completed − ${money(data.refunded_sales)} refunded (${data.refunded_order_count} order${data.refunded_order_count === 1 ? '' : 's'})` : 'Completed orders, nothing refunded';
   $('#orders-value').textContent = String(data.order_count);
   const orderNote = $('.stat-card:nth-child(2) .stat-note');
   if (orderNote) orderNote.textContent = `${data.completed_order_count} completed · ${data.returned_to_origin_count} returned by courier${data.returned_to_origin_count ? ` (${Math.round(data.returned_to_origin_rate * 100)}%)` : ''} · ${data.top_products.length} products sold`;
@@ -373,7 +377,7 @@ async function loadAnalytics() {
     + `<p class="field-hint">Store views to orders: ${(f.store_conversion_rate * 100).toFixed(1)}% · bag to orders: ${(f.cart_conversion_rate * 100).toFixed(1)}% · ${f.searches} search${f.searches === 1 ? '' : 'es'}</p>`
     + (data.analytics_enabled ? '' : '<p class="field-hint">Analytics collection is off in store settings, so no new steps are being recorded.</p>');
   const viewed = data.top_viewed_products.length ? data.top_viewed_products.map(row => `<div class="notification-item"><b>${safe(row.name)}</b><span>${row.views} view${row.views === 1 ? '' : 's'}</span></div>`).join('') : '<p class="field-hint">No product views in this date range.</p>';
-  $('#analytics-breakdown').innerHTML = `<div class="form-row analytics-columns"><div><h3>Shopper funnel</h3>${funnel}</div><div><h3>Daily completed sales</h3>${daily}</div><div><h3>Top products</h3>${top}</div><div><h3>Most viewed products</h3>${viewed}</div></div>`;
+  $('#analytics-breakdown').innerHTML = `<div class="form-row analytics-columns"><div><h3>Shopper funnel</h3>${funnel}</div><div><h3>Daily sales after refunds</h3>${daily}</div><div><h3>Top products</h3>${top}</div><div><h3>Most viewed products</h3>${viewed}</div></div>`;
 }
 const stars = n => '★'.repeat(Math.round(n)) + '☆'.repeat(5 - Math.round(n));
 // Needs manage_messages, which some staff roles lack: a 404 simply hides the panel.
@@ -472,18 +476,54 @@ async function loadOrders(more = false) {
 }
 async function loadConversations() {
   if (!tenant) return;
-  conversations = await api(`/stores/${encodeURIComponent(tenant.slug)}/conversations`);
-  const unreadTotal = conversations.reduce((sum, item) => sum + Number(item.unread_count || 0), 0);
-  $('#unread-messages').textContent = unreadTotal ? String(unreadTotal) : '';
-  $('#conversation-list').innerHTML = conversations.length ? conversations.map(row => `<button type="button" class="conversation ${row.id === activeConversationId ? 'active' : ''}" data-conversation-id="${row.id}"><span class="conversation-avatar apricot">${safe(row.customer_name.slice(0,2).toUpperCase())}</span><span><b>${safe(row.customer_name)}</b><small>${safe(row.last_message || `Order ${row.order_id}`)}</small></span>${row.unread_count ? `<em>${row.unread_count}</em>` : ''}</button>`).join('') : '<div class="empty-convo-hint">No customer conversations yet. Customers can contact you after placing an order.</div>';
+  const slug = tenant.slug, rows = await api(`/stores/${encodeURIComponent(slug)}/conversations`);
+  if (tenant?.slug !== slug) return;
+  showConversations(rows);
   if (activeConversationId && conversations.some(row => row.id === activeConversationId)) await loadConversationMessages();
   else if (conversations.length) await selectConversation(conversations[0].id);
-  if (activeConversationId) {
-    const incoming = await api(`/stores/${encodeURIComponent(tenant.slug)}/conversations/${activeConversationId}/calls`);
-    const call = incoming.find(item => !handledCalls.has(item.call_id));
-    if (call && confirm(`Incoming ${call.media} call from your customer. Answer now?`)) answerIncomingCall(call);
-    else if (call) handledCalls.add(call.call_id); // declined, so the poll does not ask again
-  }
+}
+let conversationListHtml = '';
+function showConversations(rows) {
+  conversations = rows;
+  const unreadTotal = conversations.reduce((sum, item) => sum + Number(item.unread_count || 0), 0);
+  $('#unread-messages').textContent = unreadTotal ? String(unreadTotal) : '';
+  const html = conversations.length ? conversations.map(row => `<button type="button" class="conversation ${row.id === activeConversationId ? 'active' : ''}" data-conversation-id="${row.id}"><span class="conversation-avatar apricot">${safe(row.customer_name.slice(0,2).toUpperCase())}</span><span><b>${safe(row.customer_name)}</b><small>${safe(row.last_message || `Order ${row.order_id}`)}</small></span>${row.unread_count ? `<em>${row.unread_count}</em>` : ''}</button>`).join('') : '<div class="empty-convo-hint">No customer conversations yet. Customers can contact you after placing an order.</div>';
+  // Redrawn only on a change, so the regular check does not take focus or a half-made click away.
+  if (html !== conversationListHtml || !$('#conversation-list').children.length) $('#conversation-list').innerHTML = conversationListHtml = html;
+}
+async function ringIncomingCall() {
+  const row = conversations.find(item => item.incoming_call && !handledCalls.has(item.incoming_call.call_id));
+  if (!row) return;
+  const { call_id, media } = row.incoming_call, slug = tenant.slug;
+  if (!confirm(`Incoming ${media} call from ${row.customer_name}. Answer now?`)) { handledCalls.add(call_id); return; } // declined, so the check does not ask again
+  const call = (await api(`/stores/${encodeURIComponent(slug)}/conversations/${row.id}/calls`)).find(item => item.call_id === call_id);
+  if (tenant?.slug !== slug || $('#call-dialog').open) return;
+  if (!call) { handledCalls.add(call_id); return notify('That call has already ended.'); }
+  activeConversationId = row.id; // before the view opens, so it shows this chat
+  showView('messages');
+  await selectConversation(row.id);
+  if (activeConversationId === row.id && !$('#call-dialog').open) answerIncomingCall(call);
+}
+// Looks at every chat, whichever view is open: the unread badge, the list, and calls waiting for an answer.
+let checkingInbox = false, inboxTick = 0, inboxDenied = '';
+async function checkInbox() {
+  if (!token || !tenant || checkingInbox || inboxDenied === tenant.slug || $('#call-dialog').open) return;
+  const messagesOpen = $('#messages-view').classList.contains('active');
+  if (inboxTick++ % 2 && !messagesOpen) return; // half as often away from the chats
+  const slug = tenant.slug;
+  checkingInbox = true;
+  try {
+    const rows = await api(`/stores/${encodeURIComponent(slug)}/conversations`);
+    if (tenant?.slug !== slug || $('#call-dialog').open) return;
+    const open = rows.find(row => row.id === activeConversationId);
+    // Reading a chat marks it read, so only the one on screen is loaded.
+    if (messagesOpen && $('#messages-view').classList.contains('active') && open?.unread_count) { await loadConversationMessages(); open.unread_count = 0; }
+    if (tenant?.slug !== slug) return;
+    showConversations(rows);
+    await ringIncomingCall();
+  } catch (error) {
+    if (error.status === 404) inboxDenied = slug; // this role cannot see customer messages
+  } finally { checkingInbox = false; }
 }
 async function selectConversation(id) {
   activeConversationId = Number(id);
@@ -782,19 +822,12 @@ $('#toggle-camera').addEventListener('click', () => { const track = mediaStream?
 $('#record-call').addEventListener('click', async () => { if (!mediaStream) return notify('Join the call before starting a recording.'); if (recorder?.state === 'recording') return stopRecording(); if (!$('#record-consent').checked) return notify('Confirm your consent before recording.'); if (!remoteRecordingConsent) { if (!recordingConsentPending) { await sendCallSignal({type:'recording_request'}); recordingConsentPending=true; $('#recording-note').textContent='Waiting for the other participant to agree…'; } return; } if (!window.MediaRecorder) return notify('Call recording is not supported in this browser.'); try { const mimeType = ['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'].find(type => MediaRecorder.isTypeSupported(type)); recorder = new MediaRecorder(mediaStream, mimeType ? { mimeType } : undefined); recordingChunks = []; recorder.ondataavailable = e => { if (e.data.size) recordingChunks.push(e.data); }; recorder.start(500); sendCallSignal({type:'recording_started'}).catch(()=>{}); $('#record-call').classList.add('recording'); $('#record-call span').textContent = 'Stop recording'; $('#recording-note').textContent = 'Recording your local camera and microphone.'; } catch { notify('The browser could not start the recording.'); } });
 $('#end-call').addEventListener('click', () => { closeCall(); $('#call-dialog').close(); notify('Call ended.'); });
 
-setInterval(async () => {
-  if (!tenant || !activeConversationId || !$('#messages-view').classList.contains('active') || $('#call-dialog').open) return;
-  try {
-    const incoming = await api(`/stores/${encodeURIComponent(tenant.slug)}/conversations/${activeConversationId}/calls`);
-    const call = incoming.find(item => !handledCalls.has(item.call_id));
-    if (call && confirm(`Incoming ${call.media} call from your customer. Answer now?`)) answerIncomingCall(call);
-    else if (call) handledCalls.add(call.call_id);
-  } catch {}
-}, 2500);
+setInterval(checkInbox, 2500);
+addEventListener('hashchange', () => { if (emailLinkToken()) location.reload(); }); // a link opened in a tab already here
 
 (async function start() {
   setAuthMode('login');
-  if (!token && new URLSearchParams(location.search).has('verify_email')) notify('Sign in to finish verifying your email.');
+  if (!token && emailLinkToken()) notify('Sign in to finish verifying your email.');
   const host = location.hostname.toLowerCase();
   const localHost = host === 'localhost' || host === '127.0.0.1' || host.endsWith('.pages.dev');
   if (location.pathname === '/' && !localHost) {
@@ -808,6 +841,6 @@ setInterval(async () => {
   catch (error) {
     if (!$('#auth-dialog').open) $('#auth-dialog').showModal();
     if (!error.message.includes('Sign in')) $('#auth-error').textContent = error.message;
-    if (new URLSearchParams(location.search).has('verify_email')) notify('Sign in to finish verifying your email.');
+    if (emailLinkToken()) notify('Sign in to finish verifying your email.');
   }
 })();

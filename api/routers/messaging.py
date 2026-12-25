@@ -15,6 +15,8 @@ import main
 from main import conversation_access, current_user, find_customer_order, owner_store, record_order_lookup_attempt, token_digest, utcnow
 
 router = APIRouter()
+RING_WINDOW = timedelta(minutes=3)  # an unanswered offer older than this is a missed call
+NOT_ICE = CallSignal.payload.not_like('%"type":"ice"%')  # network candidates come in bulk and would push offers out of the row limit
 
 
 def notify_new_message(db: Session, conversation: Conversation) -> None:
@@ -52,21 +54,44 @@ def start_conversation(slug: str, data: ConversationStart, request: Request, db:
             "message": "Save this private token to continue the conversation on this device."}
 
 
+def pending_calls(rows, actor: str) -> list[dict]:
+    """Calls ringing for actor in one conversation's recent signals (newest first): offered, not answered or hung up."""
+    signals = {}
+    for row in rows:
+        signals.setdefault(row.call_id, []).append((row, json.loads(row.payload)))
+    calls = []
+    for call_id, entries in signals.items():
+        offer = next(((row, payload) for row, payload in entries if payload.get("type") == "offer" and row.sender != actor), None)
+        if offer and not any(row.id > offer[0].id and (payload.get("type") == "bye" or (payload.get("type") == "answer" and row.sender == actor))
+                             for row, payload in entries):
+            calls.append({"call_id": call_id, "sender": offer[0].sender, "media": offer[1].get("media", "video"),
+                          "description": offer[1].get("description"), "created_at": offer[0].created_at.isoformat()})
+    return calls
+
+
 @router.get("/stores/{slug}/conversations")
 def merchant_conversations(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    # The dashboard polls this, so it stays at a fixed number of queries however many chats there are.
     store = owner_store(slug, user, db, "manage_messages")
     rows = db.scalars(select(Conversation).where(Conversation.store_id == store.id)
-                      .order_by(Conversation.updated_at.desc()).limit(100)).all()
+                      .order_by(Conversation.updated_at.desc(), Conversation.id.desc()).limit(100)).all()
+    ids = [row.id for row in rows]
+    newest = select(func.max(Message.id)).where(Message.conversation_id.in_(ids)).group_by(Message.conversation_id)
+    last = dict(db.execute(select(Message.conversation_id, Message.body).where(Message.id.in_(newest))).tuples().all()) if ids else {}
+    unread = dict(db.execute(select(Message.conversation_id, func.count(Message.id))
+                             .where(Message.conversation_id.in_(ids), Message.sender == "customer", Message.is_read.is_(False))
+                             .group_by(Message.conversation_id)).tuples().all()) if ids else {}
+    signals = {}
+    if ids:
+        for signal in db.scalars(select(CallSignal).where(CallSignal.conversation_id.in_(ids), CallSignal.created_at >= utcnow() - RING_WINDOW, NOT_ICE)
+                                 .order_by(CallSignal.id.desc()).limit(1000)):
+            signals.setdefault(signal.conversation_id, []).append(signal)
     result = []
-    for conversation in rows:
-        last = db.scalar(select(Message).where(Message.conversation_id == conversation.id)
-                         .order_by(Message.created_at.desc()).limit(1))
-        unread = db.scalar(select(func.count(Message.id)).where(Message.conversation_id == conversation.id,
-                                                                 Message.sender == "customer", Message.is_read.is_(False))) or 0
-        result.append({"id": conversation.id, "customer_name": conversation.customer_name,
-                       "customer_email": conversation.customer_email, "order_id": conversation.order_id,
-                       "last_message": last.body if last else "", "updated_at": conversation.updated_at.isoformat(),
-                       "unread_count": int(unread)})
+    for row in rows:
+        call = next(iter(pending_calls(signals.get(row.id, []), "merchant")), None)
+        result.append({"id": row.id, "customer_name": row.customer_name, "customer_email": row.customer_email, "order_id": row.order_id,
+                       "last_message": last.get(row.id, ""), "updated_at": row.updated_at.isoformat(), "unread_count": int(unread.get(row.id, 0)),
+                       "incoming_call": {"call_id": call["call_id"], "media": call["media"]} if call else None})
     return result
 
 
@@ -147,6 +172,8 @@ async def post_call_signal(slug: str, conversation_id: int, call_id: str, reques
         raise HTTPException(429, "Too many call signals. Try again in one minute.", headers={"Retry-After": "60"})
     db.query(CallSignal).filter(CallSignal.created_at < utcnow() - timedelta(hours=2)).delete(synchronize_session=False)
     db.add(CallSignal(conversation_id=conversation.id, call_id=call_id, sender=actor, payload=encoded))
+    if payload["type"] == "offer":
+        conversation.updated_at = utcnow()  # a ringing chat must be in the merchant's list, which is newest first and capped
     db.commit()
     return {"accepted": True}
 
@@ -156,23 +183,9 @@ def recent_conversation_calls(slug: str, conversation_id: int,
                               authorization: str | None = Header(default=None),
                               x_conversation_token: str | None = Header(default=None), db: Session = Depends(get_db)):
     conversation, actor, _ = conversation_access(slug, conversation_id, authorization, x_conversation_token, db)
-    cutoff = utcnow() - timedelta(minutes=3)
     rows = db.scalars(select(CallSignal).where(CallSignal.conversation_id == conversation.id,
-                      CallSignal.created_at >= cutoff).order_by(CallSignal.id.desc()).limit(100)).all()
-    active = {}
-    for row in rows:
-        signal = json.loads(row.payload)
-        active.setdefault(row.call_id, []).append((row, signal))
-    calls = []
-    for call_id, signals in active.items():
-        offers = [(row, payload) for row, payload in signals if payload.get("type") == "offer" and row.sender != actor]
-        answers = [row.id for row, payload in signals if payload.get("type") == "answer" and row.sender == actor]
-        if offers and (not answers or offers[0][0].id > max(answers)):
-            row, _ = offers[0]
-            calls.append({"call_id": call_id, "sender": row.sender, "media": offers[0][1].get("media", "video"),
-                          "description": offers[0][1].get("description"),
-                          "created_at": row.created_at.isoformat()})
-    return calls
+                      CallSignal.created_at >= utcnow() - RING_WINDOW, NOT_ICE).order_by(CallSignal.id.desc()).limit(100)).all()
+    return pending_calls(rows, actor)
 
 
 @router.get("/stores/{slug}/conversations/{conversation_id}/calls/{call_id}/signals")

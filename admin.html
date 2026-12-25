@@ -30,6 +30,11 @@
     .notice{padding:10px 12px;border-radius:8px;background:#fbecea;color:var(--red);margin-bottom:12px}
     .muted{color:var(--muted)}
     [hidden]{display:none !important}
+    dialog{width:min(440px,92vw);border:1px solid var(--line);border-radius:12px;padding:20px;color:var(--ink)}
+    dialog::backdrop{background:rgba(37,44,40,.4)}
+    dialog h2{font-size:15px;margin:0 0 14px}
+    dialog .field{margin-bottom:12px}
+    dialog .actions{display:flex;justify-content:flex-end;gap:10px}
   </style>
 </head>
 <body>
@@ -89,6 +94,18 @@
       </section>
     </div>
   </main>
+  <dialog id="suspension-dialog" aria-labelledby="suspension-title"><form method="dialog">
+    <h2 id="suspension-title"></h2>
+    <div class="field" id="suspension-reason-field"><label for="suspension-reason">Reason (shown to them)</label><input id="suspension-reason" maxlength="200" autocomplete="off"></div>
+    <div class="field"><label for="suspension-password">Your own password</label><input id="suspension-password" type="password" maxlength="128" autocomplete="current-password" required></div>
+    <div class="actions"><button type="button" class="ghost" data-cancel>Cancel</button><button type="submit" value="ok" id="suspension-submit"></button></div>
+  </form></dialog>
+  <dialog id="report-dialog" aria-labelledby="report-title"><form method="dialog">
+    <h2 id="report-title">Update report</h2>
+    <div class="field"><label for="report-new-status">New status</label><select id="report-new-status"><option value="reviewing">Reviewing</option><option value="resolved">Resolved</option><option value="dismissed">Dismissed</option></select></div>
+    <div class="field"><label for="report-resolution">What did you do? (required to close a report)</label><textarea id="report-resolution" rows="3" maxlength="500" style="width:100%"></textarea></div>
+    <div class="actions"><button type="button" class="ghost" data-cancel>Cancel</button><button type="submit" value="ok">Save</button></div>
+  </form></dialog>
   <script src="config.js"></script>
   <script src="admin.js"></script>
 </body>

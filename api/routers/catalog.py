@@ -14,7 +14,7 @@ from models import InventoryAdjustment, Order, Product, ProductVariant, Review, 
 from schemas import ProductCreate, ProductUpdate, ProductVariantInput, one_line
 import media
 import main
-from main import CATALOG_OFFSET_MAX, PAGE_LIMIT_DEFAULT, PAGE_LIMIT_MAX, alert_low_stock, audit, csv_response, csv_text, current_user, keyset_page, lowest_price_column, owner_store, product_payload, public_product_payload, record_stock, stock_threshold, storefront_url, validate_variant_options
+from main import CATALOG_OFFSET_MAX, PAGE_LIMIT_DEFAULT, PAGE_LIMIT_MAX, alert_low_stock, audit, csv_response, csv_text, current_user, keyset_page, lowest_price_column, owner_store, product_image_ready, product_payload, public_product_payload, queue_media_cleanup, record_stock, stock_threshold, storefront_url, validate_variant_options
 
 router = APIRouter()
 
@@ -93,7 +93,7 @@ def public_catalog(slug: str, q: str = Query("", max_length=100), category: str 
 def create_product(slug: str, data: ProductCreate, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db, "manage_products")
     validate_variant_options(data.variants)
-    if data.image_key and (not media.valid_key_for_store(data.image_key, store.id) or not media.object_exists(data.image_key)):
+    if data.image_key and not product_image_ready(db, store, data.image_key):
         raise HTTPException(422, "Upload a valid product image for this store first")
     payload = data.model_dump(exclude={"variants"})
     product = Product(store_id=store.id, **payload)
@@ -116,8 +116,14 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
     product = db.scalar(select(Product).where(Product.id == product_id, Product.store_id == store.id))
     if not product:
         raise HTTPException(404, "Product not found")
-    if data.image_key and (not media.valid_key_for_store(data.image_key, store.id) or not media.object_exists(data.image_key)):
+    if data.image_key and not product_image_ready(db, store, data.image_key):
         raise HTTPException(422, "Upload a valid product image for this store first")
+    # Locked only now, so checkouts do not wait for the storage check above.
+    product = db.scalar(select(Product).where(Product.id == product_id).with_for_update().execution_options(populate_existing=True))
+    if not product:
+        raise HTTPException(404, "Product not found")
+    # Same lock order as checkout (product, then its options by id), so the stock log compares against settled numbers.
+    db.scalars(select(ProductVariant).where(ProductVariant.product_id == product.id).order_by(ProductVariant.id).with_for_update().execution_options(populate_existing=True)).all()
     before_product = product.inventory
     before_variants = {variant.id: variant.inventory for variant in product.variants}
     if "pending_image_url" not in data.model_fields_set:
@@ -125,6 +131,8 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
         data.pending_image_url = None if data.image_key else product.pending_image_url
     if data.pending_image_url != product.pending_image_url:
         product.image_import_error = None  # a changed link gets a fresh import attempt
+    if product.image_key != data.image_key:
+        queue_media_cleanup(db, product.image_key)
     for key, value in data.model_dump(exclude={"variants"}).items():
         setattr(product, key, value)
     if data.variants is not None:
@@ -165,9 +173,10 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
 @router.delete("/stores/{slug}/products/{product_id}", status_code=204)
 def delete_product(slug: str, product_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db, "manage_products")
-    product = db.scalar(select(Product).where(Product.id == product_id, Product.store_id == store.id))
+    product = db.scalar(select(Product).where(Product.id == product_id, Product.store_id == store.id).with_for_update())
     if not product:
         raise HTTPException(404, "Product not found")
+    queue_media_cleanup(db, product.image_key)
     audit(db, store, user, "product.deleted", "product", product.id)
     db.delete(product)
     db.commit()
