@@ -7,12 +7,12 @@ import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 from database import get_db
 from models import AbandonedCart, AuditLog, Conversation, EmailOutbox, Message, Notification, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
-from schemas import CommerceSettingsUpdate, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StoreUpdate
+from schemas import CommerceSettingsUpdate, DomainClaim, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StoreUpdate
 import main
 from main import SLUG_RESERVED, advance_payments_enabled, apply_retention, audit, csv_response, current_user, owner_store, queue_email, retention_filters, store_payload, utcnow
 
@@ -120,7 +120,7 @@ def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = 
         # waits for a running sweep, so the pending-mail delete then also sees any reminder it just queued.
         db.execute(delete(AbandonedCart).where(AbandonedCart.store_id == store.id))
         db.execute(delete(EmailOutbox).where(EmailOutbox.store_id == store.id, EmailOutbox.event_key.like("cart-reminder:%"), EmailOutbox.status == "pending"))
-    for key, value in data.model_dump().items():
+    for key, value in data.model_dump(exclude_unset=True).items():
         if value is None:
             continue
         setattr(store, key, value.strip() if isinstance(value, str) else value)
@@ -138,14 +138,20 @@ def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = 
 
 
 @router.post("/stores/{slug}/domain")
-async def claim_custom_domain(slug: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
+def claim_custom_domain(slug: str, data: DomainClaim, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db, "manage_settings")
-    body = await request.json()
-    domain = str(body.get("domain", "")).strip().lower().rstrip(".")
+    domain = data.domain.strip().lower().rstrip(".")
     if len(domain) > 253 or "." not in domain or not re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", domain):
         raise HTTPException(422, "Enter a valid custom domain, such as shop.example.com")
-    if db.scalar(select(Store.id).where(Store.custom_domain == domain, Store.id != store.id)):
+    if store.custom_domain == domain and not store.domain_verification_token:
+        return {"domain": domain, "verified": True}  # claiming it again must not take a live domain offline
+    other = db.scalar(select(Store).where(Store.custom_domain == domain, Store.id != store.id))
+    if other and not other.domain_verification_token:
         raise HTTPException(409, "That domain is already connected to another store")
+    if other:  # an unproven claim must not lock out the domain's real owner
+        other.custom_domain = other.domain_verification_token = None
+        audit(db, other, None, "store.domain_claim_released", "domain", domain)
+        db.flush()  # clears the unique value before this store takes it
     store.custom_domain = domain
     store.domain_verification_token = secrets.token_urlsafe(24)
     audit(db, store, user, "store.domain_claimed", "domain", domain)
@@ -200,6 +206,7 @@ def add_store_member(slug: str, data: StoreMemberCreate, user: User = Depends(cu
         raise HTTPException(422, "You already own this store")
     existing_user = db.scalar(select(User).where(User.email == data.email))
     member = db.scalar(select(StoreMember).where(StoreMember.store_id == store.id, StoreMember.email == data.email))
+    notify = not member or member.role != data.role
     if member:
         member.role = data.role
         member.user_id = existing_user.id if existing_user else None
@@ -207,7 +214,8 @@ def add_store_member(slug: str, data: StoreMemberCreate, user: User = Depends(cu
         member = StoreMember(store_id=store.id, email=data.email, role=data.role, user_id=existing_user.id if existing_user else None)
         db.add(member)
     audit(db, store, user, "team.member_upserted", "member", data.email)
-    queue_email(db, f"team:{store.id}:{data.email}:{data.role}", data.email, f"You were added to {store.name}", f"You were invited to help manage {store.name} on Marketday as {data.role}. Sign in or create an account with this email address and verify it to get access.", store.id)
+    if notify:
+        queue_email(db, f"team:{store.id}:{secrets.token_hex(8)}", data.email, f"You were added to {store.name}", f"You were invited to help manage {store.name} on Marketday as {data.role}. Sign in or create an account with this email address and verify it to get access.", store.id)
     db.commit()
     db.refresh(member)
     return {"id": member.id, "email": member.email, "role": member.role, "active": bool(existing_user and existing_user.email_verified_at)}

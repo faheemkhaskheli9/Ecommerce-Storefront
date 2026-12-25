@@ -82,11 +82,20 @@ class CommerceSettingsUpdate(BaseModel):
     cod_risk_threshold: int | None = Field(default=None, ge=0, le=100)
 
 
+class DomainClaim(BaseModel):
+    domain: str = Field(max_length=300)
+
+
 class ProductVariantInput(BaseModel):
-    name: str = Field(min_length=1, max_length=80)
-    sku: str | None = Field(default=None, max_length=64)
+    name: OneLine = Field(min_length=1, max_length=80)
+    sku: OneLine | None = Field(default=None, max_length=64)
     price: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=2)
     inventory: int = Field(default=0, ge=0, le=1000000)
+
+    @field_validator("sku")
+    @classmethod
+    def blank_sku_is_none(cls, value):
+        return value or None  # SKUs are unique per product, so two blank ones would clash
 
 
 class ProductCreate(BaseModel):

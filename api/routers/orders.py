@@ -117,7 +117,8 @@ def place_order(slug: str, data: OrderCreate, request: Request, db: Session = De
         product = by_id[product_id]
         threshold = stock_threshold(store, product)
         variant = by_variant.get(variant_id) if variant_id is not None else None
-        label = f"{product.name} — {variant.name}" if variant else product.name
+        # order_items.product_name holds 120 characters; shorten the product, never the option the buyer picked
+        label = f"{product.name[:117 - len(variant.name)]} — {variant.name}" if variant else product.name
         order.items.append(OrderItem(product_id=product.id, variant_id=variant.id if variant else None, product_name=label, quantity=quantity, unit_price=line_prices[(product_id, variant_id)]))
         stocked = variant or product
         before = stocked.inventory

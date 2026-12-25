@@ -72,9 +72,10 @@ function showSignedIn(email) {
 async function signIn() {
   const result = await api('/auth/login', { method: 'POST', body: JSON.stringify({ email: $('#email').value.trim(), password: $('#password').value }) });
   token = result.token;
-  sessionStorage.setItem(TOKEN_KEY, token);
   $('#password').value = '';
-  await api('/admin/diagnostics');  // 404 here means the account is not a platform operator
+  try { await api('/admin/diagnostics'); }  // 404 here means the account is not a platform operator
+  catch (error) { token = ''; throw error; }
+  sessionStorage.setItem(TOKEN_KEY, token);
   showSignedIn(result.user.email);
   await Promise.all([loadReports(), loadDiagnostics()]);
 }
@@ -116,7 +117,7 @@ async function setSuspension(path, suspended, label) {
   const password = window.prompt(`Confirm your own password to ${suspended ? 'suspend' : 'reactivate'} ${label}:`);
   if (!password) return;
   await api(path, { method: 'POST', body: JSON.stringify({ suspended, reason: reason || '', password }) });
-  await Promise.all([search(), loadDiagnostics()]);
+  await Promise.all([$('#query').value.trim().length < 2 ? null : search(), loadDiagnostics()]);
 }
 
 async function loadStore(slug) {

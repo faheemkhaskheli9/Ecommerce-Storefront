@@ -17,7 +17,7 @@ router = APIRouter()
 @router.post("/stores/{slug}/customers/register", status_code=201)
 def customer_register(slug: str, data: CustomerRegister, request: Request, response: Response, db: Session = Depends(get_db)):
     store = main.public_store_or_404(slug, db)
-    record_auth_attempts(db, main.enforce_auth_limit(db, "cust-register-ip", f"{store.id}|{main.client_ip(request)}"))
+    record_auth_attempts(db, main.enforce_auth_limit(db, "cust-register-ip", f"{store.id}|{ip_bucket(main.client_ip(request))}"))
     if db.scalar(select(Customer.id).where(Customer.store_id == store.id, Customer.email == data.email)):
         raise HTTPException(409, "An account with this email already exists at this shop")
     customer = Customer(store_id=store.id, email=data.email, password_hash=hash_password(data.password),
@@ -34,7 +34,7 @@ def customer_register(slug: str, data: CustomerRegister, request: Request, respo
 @router.post("/stores/{slug}/customers/login")
 def customer_login(slug: str, data: Credentials, request: Request, response: Response, db: Session = Depends(get_db)):
     store = main.public_store_or_404(slug, db)
-    ip = main.client_ip(request)
+    ip = ip_bucket(main.client_ip(request))
     keys = [main.enforce_auth_limit(db, "cust-login-ip", f"{store.id}|{ip}"),
             main.enforce_auth_limit(db, "cust-login-email-ip", f"{store.id}|{data.email}|{ip}")]
     customer = db.scalar(select(Customer).where(Customer.store_id == store.id, Customer.email == data.email))

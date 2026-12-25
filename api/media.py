@@ -79,7 +79,10 @@ def fetch_image(url: str) -> tuple[bytes, str]:
     """
     deadline = time.monotonic() + FETCH_DEADLINE_SECONDS
     for _ in range(FETCH_MAX_REDIRECTS + 1):
-        parts = urllib.parse.urlsplit(url)
+        try:
+            parts = urllib.parse.urlsplit(url)
+        except ValueError as exc:
+            raise ImageFetchError("The link is not a valid web address") from exc
         try:
             port = parts.port or (443 if parts.scheme == "https" else 80)
         except ValueError as exc:
@@ -91,11 +94,14 @@ def fetch_image(url: str) -> tuple[bytes, str]:
         address = _public_address(parts.hostname, port)
         connection = (_PinnedHTTPSConnection if parts.scheme == "https" else _PinnedHTTPConnection)(parts.hostname, port, address)
         try:
-            connection.request("GET", urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, "")),
+            # Pasted links often carry raw spaces or non-ASCII letters; existing %xx escapes are kept as they are.
+            target = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
+            connection.request("GET", urllib.parse.quote(target, safe="%/:=&?~#+!$,;'@()*[]"),
                                headers={"User-Agent": "MarketdayImageImport/1.0", "Accept": ", ".join(CONTENT_TYPES)})
             response = connection.getresponse()
             if response.status in (301, 302, 303, 307, 308) and response.getheader("Location"):
-                url = urllib.parse.urljoin(url, response.getheader("Location"))
+                location = response.getheader("Location").encode("latin-1")  # http.client decodes header bytes as latin-1
+                url = urllib.parse.urljoin(url, urllib.parse.quote(location, safe="%/:=&?~#+!$,;'@()*[]"))
                 continue
             if response.status != 200:
                 raise ImageFetchError(f"The server answered {response.status}")
@@ -107,7 +113,9 @@ def fetch_image(url: str) -> tuple[bytes, str]:
                 if not chunk:
                     break
                 body.extend(chunk)
-        except (OSError, http.client.HTTPException) as exc:
+        except ImageFetchError:
+            raise
+        except (OSError, http.client.HTTPException, ValueError) as exc:  # ValueError: a malformed redirect or host
             raise ImageFetchError("The image could not be downloaded") from exc
         finally:
             connection.close()

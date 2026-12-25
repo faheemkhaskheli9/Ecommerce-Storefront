@@ -214,7 +214,8 @@ def sweep_abandoned_carts(db: Session, now: datetime) -> int:
         .join(User, User.id == Store.owner_id)
         # Only owners with a verified email can have reminders sent on their stores' behalf.
         .where(AbandonedCart.reminded_at.is_(None), AbandonedCart.recovered_at.is_(None), AbandonedCart.updated_at <= now - CART_REMINDER_AFTER,
-               User.email_verified_at.is_not(None), Store.owner_id.not_in(capped), Store.cart_reminders_enabled.is_(True))
+               User.email_verified_at.is_not(None), Store.owner_id.not_in(capped), Store.cart_reminders_enabled.is_(True),
+               Store.suspended_at.is_(None), User.suspended_at.is_(None))
         .order_by(AbandonedCart.updated_at)
         .with_for_update(skip_locked=True, of=AbandonedCart)
         .limit(100)

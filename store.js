@@ -213,7 +213,7 @@ function renderCart() {
   const shipping = shippingQuote?.configured ? (method ? (method.free_over != null && subtotal >= method.free_over ? 0 : Number(method.fee)) : 0) : Number(store?.shipping_fee || 0);
   const tax = Math.round(Math.max(0, subtotal) * Number(store?.tax_rate || 0)) / 100;
   const estimate = subtotal + shipping + tax;
-  $('#cart-lines').innerHTML = lines.length ? lines.map(row => `<div class="cart-line"><span><b>${safe(row.product.name)}</b>${row.variant ? ` · ${safe(row.variant.name)}` : ''} × ${row.quantity}</span><span>${money(Number(row.unitPrice) * row.quantity)}</span><button type="button" data-remove="${row.product.id}" data-variant="${row.variant?.id || ''}">Remove</button></div>`).join('') : '<div class="empty-products">Your bag is empty.</div>';
+  $('#cart-lines').innerHTML = lines.length ? lines.map(row => `<div class="cart-line"><span><b>${safe(row.product.name)}</b>${row.variant ? ` · ${safe(row.variant.name)}` : ''} × ${row.quantity}</span><span>${money(Number(row.unitPrice) * row.quantity)}</span><button type="button" data-remove="${row.product.id}" data-variant="${row.variant_id || ''}">Remove</button></div>`).join('') : '<div class="empty-products">Your bag is empty.</div>';
   $('#cart-breakdown').innerHTML = `<div><span>Items</span><b>${money(subtotal)}</b></div><div><span>Delivery</span><b>${money(shipping)}</b></div>${tax ? `<div><span>Estimated tax</span><b>${money(tax)}</b></div>` : ''}<small>Discount codes are validated at checkout. Final totals are calculated by the store.</small>`;
   $('#cart-total').textContent = money(estimate);
   $('#checkout-form button[type="submit"]').disabled = !lines.length;
@@ -282,7 +282,9 @@ async function loadStore() {
   $('#shop-min-price').value = query.get('min_price') || ''; $('#shop-max-price').value = query.get('max_price') || '';
   // The bag can hold products that are not on the first catalog page, so look them up by id.
   // ponytail: one lookup of at most 200 ids (the API cap); lines past that are dropped, batch the lookup if bags ever get that big.
-  const saved = JSON.parse(localStorage.getItem(cartKey()) || '[]');
+  let saved = [];
+  try { saved = JSON.parse(localStorage.getItem(cartKey()) || '[]'); } catch {} // a damaged bag must not stop the shop from opening
+  saved = Array.isArray(saved) ? saved.filter(line => Number.isInteger(line?.product_id) && line.quantity > 0) : [];
   if (restoreToken) {
     // The reminder's link refills the bag on any device. Merge, never replace: this browser may hold a newer bag.
     try {
@@ -374,6 +376,7 @@ $('#shop-products').addEventListener('click', async event => {
   const row = cart.find(line => line.product_id === id && (line.variant_id || null) === variantId);
   const quantity = (row?.quantity || 0) + 1;
   if (quantity > stock) return notify('There is not enough stock for that option.');
+  if (quantity > 50) return notify('You can order up to 50 of one item.'); // the API refuses more per line
   if (row) row.quantity = quantity; else cart.push({ product_id: id, variant_id: variantId, quantity });
   saveCart(); recordEvent('cart_add', id); notify('Added to your bag.');
 });
@@ -436,7 +439,7 @@ $('#tracking-form').addEventListener('submit', async event => {
   try {
     const result = await request(`/stores/${encodeURIComponent(slug)}/orders/track?${query}`);
     const resultNode = $('#tracking-result');
-    resultNode.textContent = `Order ${result.order_number} · ${statusLabel(result.status)} ·${money(result.total, result.currency)} · ${new Date(result.created_at).toLocaleDateString()}`;
+    resultNode.textContent = `Order ${result.order_number} · ${statusLabel(result.status)} · ${money(result.total, result.currency)} · ${new Date(result.created_at).toLocaleDateString()}`;
     if (result.tracking_number || result.courier) resultNode.textContent += ` · ${[result.courier, result.tracking_number].filter(Boolean).join(' ')}`;
     trackingCreds = Object.fromEntries(query);
     // One form per product even when the order holds several variants of it.
@@ -683,20 +686,36 @@ async function startAccount() {
 function customerCallSignal(payload) {
   return request(`/stores/${encodeURIComponent(slug)}/conversations/${customerConversation.id}/calls/${customerCallId}/signals`, {method:'POST', body:JSON.stringify(payload)});
 }
+// ICE candidates can arrive before the remote description, and adding one that early throws; hold them until it is set.
+let customerPendingCandidates = [];
+async function addCustomerCandidate(candidate) {
+  if (!customerCallPeer?.remoteDescription) { customerPendingCandidates.push(candidate); return; }
+  await customerCallPeer.addIceCandidate(candidate).catch(() => {}); // one bad candidate must not drop the signals after it
+}
+async function setCustomerRemote(description) {
+  await customerCallPeer.setRemoteDescription(description);
+  for (const candidate of customerPendingCandidates.splice(0)) await addCustomerCandidate(candidate);
+}
 async function joinCustomerCall(type, incoming = null) {
   if (!customerConversation) return notify('Start a private order conversation before calling.');
-  if (customerCallPeer) return;
-  customerCallId = incoming?.call_id || (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  if (customerCallId) return;
+  const joined = customerCallId = incoming?.call_id || (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const ended = () => customerCallId !== joined;
+  customerPendingCandidates = [];
   try {
-    customerCallStream = await navigator.mediaDevices.getUserMedia({audio:true, video:type === 'video'});
+    const stream = await navigator.mediaDevices.getUserMedia({audio:true, video:type === 'video'});
+    if (ended()) { stream.getTracks().forEach(track => track.stop()); return; } // the chat was closed while the permission prompt was up
+    customerCallStream = stream;
     const localVideo=$('#customer-local-video');
     if(type==='video'){localVideo.srcObject=customerCallStream;localVideo.style.display='block';}
-    customerCallPeer = new RTCPeerConnection({iceServers: await callIceServers()});
+    const iceServers = await callIceServers();
+    if (ended()) return;
+    customerCallPeer = new RTCPeerConnection({iceServers});
     customerCallStream.getTracks().forEach(track => customerCallPeer.addTrack(track, customerCallStream));
     customerCallPeer.ontrack = event => { const video=$('#customer-remote-video'); video.srcObject=event.streams[0]; video.style.display='block'; };
     customerCallPeer.onicecandidate = event => { if(event.candidate) customerCallSignal({type:'ice',candidate:event.candidate.toJSON()}).catch(()=>{}); };
     if (incoming) {
-      await customerCallPeer.setRemoteDescription(incoming.description);
+      await setCustomerRemote(incoming.description);
       const answer = await customerCallPeer.createAnswer(); await customerCallPeer.setLocalDescription(answer);
       await customerCallSignal({type:'answer',description:customerCallPeer.localDescription.toJSON()});
     } else {
@@ -704,26 +723,29 @@ async function joinCustomerCall(type, incoming = null) {
       await customerCallSignal({type:'offer',description:customerCallPeer.localDescription.toJSON(),media:type});
       notify('Calling the shop. Keep this page open while it connects.');
     }
+    if (ended()) return;
     customerCallCursor=0;
+    let polling = false; // a slow response must not overlap the next tick and handle the same signals twice
     customerCallTimer=setInterval(async()=>{
-      if(!customerCallPeer)return;
+      if(!customerCallPeer||polling)return;
+      polling = true;
       try {
         const rows=await request(`/stores/${encodeURIComponent(slug)}/conversations/${customerConversation.id}/calls/${customerCallId}/signals?after_id=${customerCallCursor}`);
-        for(const row of rows){customerCallCursor=Math.max(customerCallCursor,row.id);const p=row.payload;
-          if(p.type==='answer'&&customerCallPeer.signalingState==='have-local-offer')await customerCallPeer.setRemoteDescription(p.description);
-          if(p.type==='ice'&&p.candidate)await customerCallPeer.addIceCandidate(p.candidate);
+        for(const row of rows){if(ended())return;customerCallCursor=Math.max(customerCallCursor,row.id);const p=row.payload;
+          if(p.type==='answer'&&customerCallPeer.signalingState==='have-local-offer')await setCustomerRemote(p.description);
+          if(p.type==='ice'&&p.candidate)await addCustomerCandidate(p.candidate);
           if(p.type==='recording_request'){const agreed=confirm('The shop owner requests permission to record their local camera and microphone. Allow recording?');await customerCallSignal({type:agreed?'recording_accept':'recording_decline'});}
           if(p.type==='recording_started')$('#customer-chat-status').textContent='The shop owner is recording their local camera and microphone with your consent.';
           if(p.type==='recording_stopped')$('#customer-chat-status').textContent='The shop owner stopped recording.';
           if(p.type==='bye')endCustomerCall(false);
         }
-      }catch{}
+      }catch{}finally{polling = false;}
     },1500);
-  } catch(error) { endCustomerCall(false); notify(error.name==='NotAllowedError'?'Allow microphone or camera access to call.':error.message||'Could not start the call.'); }
+  } catch(error) { if (ended()) return; endCustomerCall(false); notify(error.name==='NotAllowedError'?'Allow microphone or camera access to call.':error.message||'Could not start the call.'); }
 }
 function endCustomerCall(notifyPeer = true) {
   if(notifyPeer&&customerCallPeer&&customerCallId)customerCallSignal({type:'bye'}).catch(()=>{});
-  clearInterval(customerCallTimer); customerCallTimer=null; customerCallPeer?.close(); customerCallPeer=null;
+  clearInterval(customerCallTimer); customerCallTimer=null; customerCallId=null; customerCallPeer?.close(); customerCallPeer=null;
   customerCallStream?.getTracks().forEach(track=>track.stop()); customerCallStream=null;
   const video=$('#customer-remote-video'); video.srcObject=null; video.style.display='none';
   const local=$('#customer-local-video'); local.srcObject=null; local.style.display='none';

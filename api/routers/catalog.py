@@ -129,7 +129,15 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
         setattr(product, key, value)
     if data.variants is not None:
         validate_variant_options(data.variants)
-        existing = {variant.name.casefold(): variant for variant in product.variants}
+        existing = {variant.name.strip().casefold(): variant for variant in product.variants}
+        incoming = {variant_data.name.casefold(): variant_data for variant_data in data.variants}
+        kept_skus = {variant.sku.casefold() for key, variant in existing.items() if variant.sku and key not in incoming}
+        if any(variant_data.sku and variant_data.sku.casefold() in kept_skus for variant_data in data.variants):
+            raise HTTPException(422, "Each product option must have a unique SKU")
+        for key, variant in existing.items():
+            if key in incoming and variant.sku != incoming[key].sku:
+                variant.sku = None  # freed first so two options can swap SKUs without tripping the unique constraint
+        db.flush()
         for variant_data in data.variants:
             key = variant_data.name.casefold()
             variant = existing.get(key)
@@ -245,7 +253,7 @@ async def import_products(slug: str, request: Request, user: User = Depends(curr
             name = one_line(row.get("name", ""))
             price = Decimal(row.get("price", ""))
             inventory = int(row.get("inventory", ""))
-            if len(name) < 2 or len(name) > 120 or price <= 0 or price > Decimal("99999999.99") or inventory < 0 or inventory > 1000000:
+            if len(name) < 2 or len(name) > 120 or price <= 0 or price > Decimal("99999999.99") or price != round(price, 2) or inventory < 0 or inventory > 1000000:
                 raise ValueError
             published = row.get("published", "true").lower() not in {"false", "0", "no"}
             image_url = (row.get("image_url") or "")[:500]

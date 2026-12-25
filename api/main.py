@@ -143,7 +143,7 @@ def utcnow():
 
 def audit(db: Session, store: Store, actor: User | None, action: str, resource_type: str, resource_id) -> None:
     db.add(AuditLog(store_id=store.id, actor_user_id=actor.id if actor else None,
-                    action=action, resource_type=resource_type, resource_id=str(resource_id)))
+                    action=action, resource_type=resource_type, resource_id=str(resource_id)[:80]))
 
 
 def record_stock(db: Session, store_id: int, stocked: Product | ProductVariant, reason: str, change: int,
@@ -607,7 +607,7 @@ def record_auth_attempts(db: Session, *keys: str) -> None:
 
 
 def record_order_lookup_attempt(store_id: int, request: Request, db: Session) -> None:
-    client_hash = throttle_digest(f"{store_id}:{client_ip(request)}")
+    client_hash = throttle_digest(f"{store_id}:{ip_bucket(client_ip(request))}")
     now = utcnow()
     window_start = now - timedelta(minutes=15)
     day_ago = now - timedelta(days=1)
@@ -653,14 +653,17 @@ def conversation_access(slug: str, conversation_id: int, authorization: str | No
     store = db.scalar(select(Store).where(Store.slug == slug.lower()))
     if not store or not conversation or conversation.store_id != store.id:
         raise HTTPException(404, "Conversation not found")
+    if store.suspended_at:
+        raise HTTPException(403, suspension_message("This store is suspended", store.suspension_reason))
+    # The conversation token comes first: a signed-in shopper also sends a customer session, which is not a merchant one.
+    if customer_token and hmac.compare_digest(conversation.customer_token_hash, token_digest(customer_token)):
+        return conversation, "customer", None
     if authorization:
         user = current_user(authorization, db)
         role = store_role(store, user, db)
         if not role or "manage_messages" not in ROLE_PERMISSIONS[role]:
             raise HTTPException(404, "Conversation not found")
         return conversation, "merchant", user
-    if customer_token and hmac.compare_digest(conversation.customer_token_hash, token_digest(customer_token)):
-        return conversation, "customer", None
     raise HTTPException(401, "Sign in or provide the conversation access token")
 
 

@@ -9,14 +9,14 @@ from database import get_db
 from models import AuthAttempt, EmailOutbox, EmailVerificationToken, LoginSession, PasswordResetToken, StoreMember, User
 from schemas import Credentials, EmailVerificationConfirm, PasswordResetConfirm, PasswordResetRequest
 import main
-from main import SESSION_DAYS, auth_key, current_user, hash_password, queue_email, queue_email_verification, record_auth_attempts, suspension_message, token_digest, utcnow, verify_password
+from main import SESSION_DAYS, auth_key, current_user, hash_password, ip_bucket, queue_email, queue_email_verification, record_auth_attempts, suspension_message, token_digest, utcnow, verify_password
 
 router = APIRouter()
 
 
 @router.post("/auth/register", status_code=201)
 def register(data: Credentials, request: Request, response: Response, db: Session = Depends(get_db)):
-    record_auth_attempts(db, main.enforce_auth_limit(db, "register-ip", main.client_ip(request)))
+    record_auth_attempts(db, main.enforce_auth_limit(db, "register-ip", ip_bucket(main.client_ip(request))))
     if db.scalar(select(User.id).where(User.email == data.email)):
         raise HTTPException(409, "An account with this email already exists")
     user = User(email=data.email, password_hash=hash_password(data.password))
@@ -35,7 +35,7 @@ def login(data: Credentials, request: Request, response: Response, db: Session =
     # All buckets are checked before PBKDF2 so a locked-out request never reveals whether the password was right.
     # The strict bucket is per account per source, so an attacker elsewhere cannot lock the owner out; the loose
     # per-email ceiling (cleared by a password reset) caps distributed spraying.
-    ip = main.client_ip(request)
+    ip = ip_bucket(main.client_ip(request))
     keys = [main.enforce_auth_limit(db, "login-ip", ip), main.enforce_auth_limit(db, "login-email-ip", f"{data.email}|{ip}"), main.enforce_auth_limit(db, "login-email", data.email)]
     user = db.scalar(select(User).where(User.email == data.email))
     if not user or not verify_password(data.password, user.password_hash):
@@ -86,7 +86,7 @@ def confirm_email_verification(data: EmailVerificationConfirm, user: User = Depe
 @router.post("/auth/password-reset/request")
 def request_password_reset(data: PasswordResetRequest, request: Request, db: Session = Depends(get_db)):
     """Queue a one-time reset link without revealing whether the email is registered."""
-    record_auth_attempts(db, main.enforce_auth_limit(db, "reset-ip", main.client_ip(request)))
+    record_auth_attempts(db, main.enforce_auth_limit(db, "reset-ip", ip_bucket(main.client_ip(request))))
     generic = {"message": "If an account exists for that email, a reset link will be sent."}
     user = db.scalar(select(User).where(User.email == data.email))
     if not user:
