@@ -1,4 +1,5 @@
 """Per-product low-stock alert level; NULL falls back to the store-wide level."""
+
 from alembic import op
 import sqlalchemy as sa
 

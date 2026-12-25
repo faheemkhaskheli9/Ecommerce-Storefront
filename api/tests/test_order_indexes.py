@@ -40,8 +40,11 @@ def test_buyer_lookups_use_the_new_indexes_on_sqlite(client):
         return
     with get_engine().connect() as connection:
         by_email = connection.execute(text("EXPLAIN QUERY PLAN SELECT id FROM orders WHERE store_id = 1 AND buyer_email = 'a@example.com'")).all()
-        by_phone = connection.execute(text(
-            "EXPLAIN QUERY PLAN SELECT buyer_phone, status, count(id) FROM orders WHERE store_id = 1 AND buyer_phone IN ('1') "
-            "AND status IN ('cancelled') GROUP BY buyer_phone, status")).all()
+        by_phone = connection.execute(
+            text(
+                "EXPLAIN QUERY PLAN SELECT buyer_phone, status, count(id) FROM orders WHERE store_id = 1 AND buyer_phone IN ('1') "
+                "AND status IN ('cancelled') GROUP BY buyer_phone, status"
+            )
+        ).all()
     assert "ix_orders_store_buyer_email" in str(by_email)
     assert "ix_orders_store_buyer_phone_status" in str(by_phone)

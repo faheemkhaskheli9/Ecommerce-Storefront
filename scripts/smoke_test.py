@@ -1,4 +1,5 @@
 """Smoke-check a deployed API and Cloudflare Pages frontend."""
+
 import os
 import sys
 import json
@@ -45,14 +46,19 @@ def happy_path(api: str) -> None:
     slug = f"smoke-{suffix}"
     request_json(f"{api}/stores", "POST", {"name": f"Smoke {suffix}", "slug": slug, "description": "Automated smoke test store."}, token, 201)
     product = request_json(f"{api}/stores/{slug}/products", "POST", {"name": "Smoke product", "price": "9.99", "inventory": 2, "category": "Smoke"}, token, 201)
-    order = request_json(f"{api}/stores/{slug}/orders", "POST", {
-        "buyer_name": "Smoke Buyer",
-        "buyer_email": f"buyer-{suffix}@example.com",
-        "buyer_phone": "555-0100",
-        "delivery_address": "1 Smoke Test Way",
-        "idempotency_key": f"smoke-{suffix}-order",
-        "items": [{"product_id": product["id"], "quantity": 1}],
-    }, expected_status=201)
+    order = request_json(
+        f"{api}/stores/{slug}/orders",
+        "POST",
+        {
+            "buyer_name": "Smoke Buyer",
+            "buyer_email": f"buyer-{suffix}@example.com",
+            "buyer_phone": "555-0100",
+            "delivery_address": "1 Smoke Test Way",
+            "idempotency_key": f"smoke-{suffix}-order",
+            "items": [{"product_id": product["id"], "quantity": 1}],
+        },
+        expected_status=201,
+    )
     query = f"order_number={order['order_number']}&email=buyer-{suffix}%40example.com&phone=555-0100"
     request_json(f"{api}/stores/{slug}/orders/track?{query}")
 

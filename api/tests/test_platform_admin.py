@@ -25,14 +25,18 @@ def shop(client):
 
 
 def suspend(client, admin, slug, reason="Counterfeit listings", password=PASSWORD, suspended=True):
-    return client.post(f"/admin/stores/{slug}/suspension", headers=admin,
-                       json={"suspended": suspended, "reason": reason, "password": password})
+    return client.post(f"/admin/stores/{slug}/suspension", headers=admin, json={"suspended": suspended, "reason": reason, "password": password})
 
 
 def test_tenant_users_cannot_reach_the_admin_console(client, admin, shop):
     merchant_headers, created = shop
-    for method, path in [("get", "/admin/search?q=sunday"), ("get", "/admin/diagnostics"), ("get", "/admin/reports"),
-                         ("get", "/admin/audit-logs"), ("get", f"/admin/stores/{created['slug']}")]:
+    for method, path in [
+        ("get", "/admin/search?q=sunday"),
+        ("get", "/admin/diagnostics"),
+        ("get", "/admin/reports"),
+        ("get", "/admin/audit-logs"),
+        ("get", f"/admin/stores/{created['slug']}"),
+    ]:
         assert getattr(client, method)(path, headers=merchant_headers).status_code == 404, path
     assert suspend(client, merchant_headers, created["slug"]).status_code == 404
     assert client.get("/admin/search?q=sunday").status_code == 401
@@ -46,9 +50,16 @@ def test_admin_role_needs_a_verified_email(client, monkeypatch):
 
 def test_search_finds_tenants_and_masks_buyer_contact(client, admin, shop):
     merchant_headers, created = shop
-    order = client.post(f"/stores/{created['slug']}/orders", json={
-        "buyer_name": "Ada Lovelace", "buyer_email": "ada@example.com", "buyer_phone": "+12025550101",
-        "delivery_address": "12 Analytical Way", "items": [{"product_id": 1, "quantity": 1}]})
+    order = client.post(
+        f"/stores/{created['slug']}/orders",
+        json={
+            "buyer_name": "Ada Lovelace",
+            "buyer_email": "ada@example.com",
+            "buyer_phone": "+12025550101",
+            "delivery_address": "12 Analytical Way",
+            "items": [{"product_id": 1, "quantity": 1}],
+        },
+    )
     assert order.status_code == 201, order.text
 
     found = client.get("/admin/search?q=sunday", headers=admin)
@@ -70,14 +81,23 @@ def test_suspending_a_store_freezes_the_storefront_but_not_the_appeal(client, ad
     assert blocked.status_code == 403
     assert "Counterfeit listings" in blocked.json()["detail"]
     assert client.get(f"/stores/{slug}/catalog").status_code == 403
-    assert client.post(f"/stores/{slug}/orders", json={
-        "buyer_name": "Ada Lovelace", "buyer_email": "ada@example.com", "buyer_phone": "+12025550101",
-        "delivery_address": "12 Analytical Way", "items": [{"product_id": 1, "quantity": 1}]}).status_code == 403
+    assert (
+        client.post(
+            f"/stores/{slug}/orders",
+            json={
+                "buyer_name": "Ada Lovelace",
+                "buyer_email": "ada@example.com",
+                "buyer_phone": "+12025550101",
+                "delivery_address": "12 Analytical Way",
+                "items": [{"product_id": 1, "quantity": 1}],
+            },
+        ).status_code
+        == 403
+    )
 
     # The merchant is frozen out of the store itself but still sees it listed, with the reason, so they can appeal.
     assert client.get(f"/stores/{slug}/orders", headers=merchant_headers).status_code == 403
-    assert client.post(f"/stores/{slug}/products", headers=merchant_headers,
-                       json={"name": "New tote", "price": "10.00", "inventory": 1}).status_code == 403
+    assert client.post(f"/stores/{slug}/products", headers=merchant_headers, json={"name": "New tote", "price": "10.00", "inventory": 1}).status_code == 403
     listed = client.get("/stores", headers=merchant_headers).json()[0]
     assert listed["suspended"] is True and listed["suspension_reason"] == "Counterfeit listings"
 
@@ -89,8 +109,7 @@ def test_suspending_an_account_kills_its_sessions_and_logins(client, admin, shop
     merchant_headers, _ = shop
     user_id = client.get("/auth/me", headers=merchant_headers).json()["id"]
 
-    suspended = client.post(f"/admin/accounts/{user_id}/suspension", headers=admin,
-                            json={"suspended": True, "reason": "Payment fraud", "password": PASSWORD})
+    suspended = client.post(f"/admin/accounts/{user_id}/suspension", headers=admin, json={"suspended": True, "reason": "Payment fraud", "password": PASSWORD})
     assert suspended.status_code == 200, suspended.text
     assert client.get("/stores", headers=merchant_headers).status_code == 401  # session row was deleted
 
@@ -106,16 +125,16 @@ def test_high_risk_actions_need_the_admin_password_and_a_reason(client, admin, s
     assert client.get(f"/stores/{created['slug']}").status_code == 200  # neither attempt took effect
 
     admin_id = client.get("/auth/me", headers=admin).json()["id"]
-    self_suspend = client.post(f"/admin/accounts/{admin_id}/suspension", headers=admin,
-                               json={"suspended": True, "reason": "oops", "password": PASSWORD})
+    self_suspend = client.post(f"/admin/accounts/{admin_id}/suspension", headers=admin, json={"suspended": True, "reason": "oops", "password": PASSWORD})
     assert self_suspend.status_code == 422
 
 
 def test_abuse_reports_are_reviewed_and_resolved(client, admin, shop):
     merchant_headers, created = shop
     slug = created["slug"]
-    filed = client.post(f"/stores/{slug}/reports", json={
-        "reason": "counterfeit", "details": "Listing copies a brand", "reporter_email": "shopper@example.com", "product_id": 1})
+    filed = client.post(
+        f"/stores/{slug}/reports", json={"reason": "counterfeit", "details": "Listing copies a brand", "reporter_email": "shopper@example.com", "product_id": 1}
+    )
     assert filed.status_code == 202, filed.text
 
     # The report is platform-only: the merchant has no route to it, and the reporter is masked even for admins.
@@ -126,8 +145,7 @@ def test_abuse_reports_are_reviewed_and_resolved(client, admin, shop):
 
     report_id = open_reports[0]["id"]
     assert client.patch(f"/admin/reports/{report_id}", headers=admin, json={"status": "resolved"}).status_code == 422
-    closed = client.patch(f"/admin/reports/{report_id}", headers=admin,
-                          json={"status": "resolved", "resolution": "Listing removed, merchant warned"})
+    closed = client.patch(f"/admin/reports/{report_id}", headers=admin, json={"status": "resolved", "resolution": "Listing removed, merchant warned"})
     assert closed.status_code == 200, closed.text
     assert client.get("/admin/reports", headers=admin).json() == []
     assert client.get("/admin/reports?status=resolved", headers=admin).json()[0]["resolution"] == "Listing removed, merchant warned"
@@ -138,8 +156,7 @@ def test_abuse_reports_are_reviewed_and_resolved(client, admin, shop):
 
 def test_diagnostics_surface_delivery_and_domain_problems(client, admin, shop):
     merchant_headers, created = shop
-    claimed = client.post(f"/stores/{created['slug']}/domain", headers=merchant_headers,
-                          json={"domain": "shop.example.com"})
+    claimed = client.post(f"/stores/{created['slug']}/domain", headers=merchant_headers, json={"domain": "shop.example.com"})
     assert claimed.status_code == 200, claimed.text
 
     diagnostics = client.get("/admin/diagnostics", headers=admin)
@@ -163,16 +180,22 @@ def test_every_admin_access_and_change_is_logged_away_from_the_tenant(client, ad
 
     # The suspended tenant's own audit view must not reveal that the platform looked at them.
     with client.test_session_factory() as db:
-        assert db.scalars(select(AuditLog.action).where(AuditLog.store_id.is_not(None),
-                                                        AuditLog.action.like("admin.%"))).all() == []
+        assert db.scalars(select(AuditLog.action).where(AuditLog.store_id.is_not(None), AuditLog.action.like("admin.%"))).all() == []
 
 
 def test_the_access_log_does_not_store_what_the_admin_searched_for(client, admin, shop):
     """Search responses mask buyer emails, so the access log must not hand the same address back in full."""
     merchant_headers, created = shop
-    placed = client.post(f"/stores/{created['slug']}/orders", json={
-        "buyer_name": "Ada Lovelace", "buyer_email": "ada@example.com", "buyer_phone": "+12025550101",
-        "delivery_address": "12 Analytical Way", "items": [{"product_id": 1, "quantity": 1}]})
+    placed = client.post(
+        f"/stores/{created['slug']}/orders",
+        json={
+            "buyer_name": "Ada Lovelace",
+            "buyer_email": "ada@example.com",
+            "buyer_phone": "+12025550101",
+            "delivery_address": "12 Analytical Way",
+            "items": [{"product_id": 1, "quantity": 1}],
+        },
+    )
     assert placed.status_code == 201, placed.text
     assert client.get("/admin/search?q=ada@example.com", headers=admin).status_code == 200
 

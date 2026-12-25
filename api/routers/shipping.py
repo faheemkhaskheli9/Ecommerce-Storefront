@@ -1,4 +1,5 @@
 """Shipping zones and methods (PRD v2 §7.14). A store with no methods keeps the v1 flat shipping_fee."""
+
 from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
@@ -25,8 +26,9 @@ def match_zone(db: Session, store_id: int, country: str | None, region: str | No
     if not country:
         return None
     best = None
-    for rule in db.scalars(select(ShippingZoneRule).where(ShippingZoneRule.store_id == store_id, ShippingZoneRule.country == country)
-                           .order_by(ShippingZoneRule.id)):
+    for rule in db.scalars(
+        select(ShippingZoneRule).where(ShippingZoneRule.store_id == store_id, ShippingZoneRule.country == country).order_by(ShippingZoneRule.id)
+    ):
         if (rule.region and fold(rule.region) != fold(region)) or (rule.city and fold(rule.city) != fold(city)):
             continue
         score = (rule.city is not None, rule.region is not None)
@@ -42,18 +44,28 @@ def method_fee(method: ShippingMethod, subtotal: Decimal) -> Decimal:
 
 
 def method_payload(method: ShippingMethod, subtotal: Decimal | None = None) -> dict:
-    result = {"id": method.id, "name": method.name, "fee": float(method.fee), "estimate": method.estimate,
-              "free_over": float(method.free_over) if method.free_over is not None else None,
-              "instructions": method.instructions, "cod_allowed": method.cod_allowed, "pickup": method.zone_id is None}
+    result = {
+        "id": method.id,
+        "name": method.name,
+        "fee": float(method.fee),
+        "estimate": method.estimate,
+        "free_over": float(method.free_over) if method.free_over is not None else None,
+        "instructions": method.instructions,
+        "cod_allowed": method.cod_allowed,
+        "pickup": method.zone_id is None,
+    }
     if subtotal is not None:
         result["fee_for_bag"] = float(method_fee(method, subtotal))
     return result
 
 
 def zone_payload(zone: ShippingZone) -> dict:
-    return {"id": zone.id, "name": zone.name,
-            "rules": [{"country": r.country, "region": r.region, "city": r.city} for r in zone.rules],
-            "methods": [method_payload(m) for m in zone.methods]}
+    return {
+        "id": zone.id,
+        "name": zone.name,
+        "rules": [{"country": r.country, "region": r.region, "city": r.city} for r in zone.rules],
+        "methods": [method_payload(m) for m in zone.methods],
+    }
 
 
 def store_has_shipping(db: Session, store_id: int) -> bool:
@@ -64,12 +76,15 @@ def replace_zone(db: Session, store: Store, zone: ShippingZone, data: ShippingZo
     keys = {}
     for rule in data.rules:
         keys.setdefault(rule_key(rule), rule)  # duplicates inside one zone are harmless; keep the first
-    clash = db.execute(select(ShippingZoneRule, ShippingZone.name).join(ShippingZone, ShippingZone.id == ShippingZoneRule.zone_id)
-                       .where(ShippingZoneRule.store_id == store.id, ShippingZoneRule.zone_id != (zone.id or 0))).all()
+    clash = db.execute(
+        select(ShippingZoneRule, ShippingZone.name)
+        .join(ShippingZone, ShippingZone.id == ShippingZoneRule.zone_id)
+        .where(ShippingZoneRule.store_id == store.id, ShippingZoneRule.zone_id != (zone.id or 0))
+    ).all()
     for other, zone_name in clash:
         if rule_key(other) in keys:
             where = ", ".join(part for part in (other.city, other.region, other.country) if part)
-            raise HTTPException(409, f"The zone \"{zone_name}\" already covers {where}. An address must match exactly one zone.")
+            raise HTTPException(409, f'The zone "{zone_name}" already covers {where}. An address must match exactly one zone.')
     zone.name = data.name
     zone.rules = [ShippingZoneRule(store_id=store.id, country=r.country, region=r.region, city=r.city) for r in keys.values()]
     zone.methods = [ShippingMethod(store_id=store.id, **m.model_dump()) for m in data.methods]

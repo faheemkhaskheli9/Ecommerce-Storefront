@@ -120,6 +120,7 @@ class OrderLine(BaseModel):
 
 class AddressParts(BaseModel):
     """Optional structured address parts shared by checkout and saved addresses; free-text address stays authoritative."""
+
     country: str | None = Field(None, max_length=2, pattern=r"^[A-Z]{2}$")  # ISO 3166-1 alpha-2, format-checked only
     region: str | None = Field(None, max_length=100)
     city: str | None = Field(None, max_length=100)
@@ -273,6 +274,7 @@ class ReturnRequestCreate(BaseModel):
 class ReturnResolution(BaseModel):
     """A merchant's decision on a return. `refund_status` moves the money side on its own, so a refund can be
     marked pending on approval and settled later without touching the order or the fulfillment status."""
+
     status: str | None = Field(default=None, pattern=r"^(approved|rejected)$")
     resolution: str = Field(default="", max_length=500)
     restock: bool = False
@@ -312,6 +314,7 @@ class ReviewCreate(BaseModel):
 
 class ReviewReply(BaseModel):
     """The merchant's public answer to a review. Empty text removes an existing reply."""
+
     text: str = Field(default="", max_length=1000)
 
     @field_validator("text")
@@ -337,6 +340,7 @@ class CustomerRegister(Credentials):
 
 class FavoritesInput(BaseModel):
     """The browser owns the list; it sends the whole set. `merge` unions it with the account's at sign-in."""
+
     product_ids: list[int] = Field(default_factory=list, max_length=200)
     merge: bool = False
 
@@ -403,6 +407,7 @@ class AbuseReportCreate(BaseModel):
 
 class SuspensionUpdate(BaseModel):
     """Suspending or reactivating is high risk, so the admin re-enters their own password every time."""
+
     suspended: bool
     reason: str = Field(default="", max_length=200)
     password: str = Field(min_length=10, max_length=128)

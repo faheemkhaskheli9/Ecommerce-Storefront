@@ -1,4 +1,5 @@
 """Scheduled retention (PRD v2 7.18): the worker's daily run and the CSV preview of what it deletes."""
+
 import csv
 import io
 from datetime import datetime, timedelta, timezone
@@ -9,8 +10,22 @@ from sqlalchemy import select
 import email_worker
 import main as api_main
 from conftest import merchant, product, store, verify_email
-from models import (AuditLog, Conversation, Customer, CustomerToken, EmailOutbox, EmailVerificationToken, LoginSession, Message, Order, OrderHistoryToken,
-                    PasswordResetToken, Store, StorefrontEvent, User)
+from models import (
+    AuditLog,
+    Conversation,
+    Customer,
+    CustomerToken,
+    EmailOutbox,
+    EmailVerificationToken,
+    LoginSession,
+    Message,
+    Order,
+    OrderHistoryToken,
+    PasswordResetToken,
+    Store,
+    StorefrontEvent,
+    User,
+)
 
 
 def shop_with_history(client, email, slug, retention_days=0):
@@ -18,8 +33,16 @@ def shop_with_history(client, email, slug, retention_days=0):
     owner = merchant(client, email)
     shop = store(client, owner, slug=slug)
     item = product(client, owner, slug)
-    placed = client.post(f"/stores/{slug}/orders", json={"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001",
-                                                        "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]})
+    placed = client.post(
+        f"/stores/{slug}/orders",
+        json={
+            "buyer_name": "Buyer Name",
+            "buyer_email": "buyer@example.com",
+            "buyer_phone": "+923000000001",
+            "delivery_address": "9 Main Street",
+            "items": [{"product_id": item["id"], "quantity": 1}],
+        },
+    )
     assert placed.status_code == 201, placed.text
     if retention_days:
         changed = client.patch(f"/stores/{slug}/settings", headers=owner, json={"currency": "USD", "retention_days": retention_days})
@@ -28,8 +51,9 @@ def shop_with_history(client, email, slug, retention_days=0):
     old, recent = now - timedelta(days=31), now - timedelta(days=28)
     with client.test_session_factory() as db:
         order = db.scalar(select(Order).where(Order.order_number == placed.json()["order_number"]))
-        chat = Conversation(store_id=order.store_id, order_id=order.id, customer_name="Buyer Name", customer_email="buyer@example.com",
-                            customer_token_hash=(slug * 64)[:64])
+        chat = Conversation(
+            store_id=order.store_id, order_id=order.id, customer_name="Buyer Name", customer_email="buyer@example.com", customer_token_hash=(slug * 64)[:64]
+        )
         db.add(chat)
         db.flush()
         for when, label in ((old, "old"), (recent, "recent")):
@@ -44,9 +68,11 @@ def kept(client, slug):
     """(message bodies, hand-made audit actions, event sessions) still stored for one store."""
     with client.test_session_factory() as db:
         store_id = db.scalar(select(Store.id).where(Store.slug == slug))
-        return (sorted(db.scalars(select(Message.body).join(Conversation).where(Conversation.store_id == store_id))),
-                sorted(db.scalars(select(AuditLog.action).where(AuditLog.store_id == store_id, AuditLog.action.like("test.%")))),
-                sorted(set(db.scalars(select(StorefrontEvent.session_id).where(StorefrontEvent.store_id == store_id)))))
+        return (
+            sorted(db.scalars(select(Message.body).join(Conversation).where(Conversation.store_id == store_id))),
+            sorted(db.scalars(select(AuditLog.action).where(AuditLog.store_id == store_id, AuditLog.action.like("test.%")))),
+            sorted(set(db.scalars(select(StorefrontEvent.session_id).where(StorefrontEvent.store_id == store_id)))),
+        )
 
 
 def preview(client, headers, slug, **params):
@@ -109,7 +135,17 @@ def test_retention_deletes_an_expired_messages_attachment_but_not_one_still_in_u
         # a: expired, its own file. b: expired, but the buyer sent the same upload again recently. c: recent only.
         # d: expired, and its file is already gone from storage.
         for key, when in ((keys["a"], old), (keys["b"], old), (keys["b"], recent), (keys["c"], recent), (keys["d"], old)):
-            db.add(Message(conversation_id=chat.id, sender="customer", body="photo", attachment_key=key, attachment_name="p.png", attachment_type="image/png", created_at=when))
+            db.add(
+                Message(
+                    conversation_id=chat.id,
+                    sender="customer",
+                    body="photo",
+                    attachment_key=key,
+                    attachment_name="p.png",
+                    attachment_type="image/png",
+                    created_at=when,
+                )
+            )
         db.commit()
     (tmp_path / keys["d"]).unlink()
     with client.test_session_factory() as db:
@@ -124,8 +160,14 @@ def test_retention_deletes_a_conversation_it_emptied_with_the_buyers_name_and_em
     with client.test_session_factory() as db:
         live = db.scalar(select(Conversation).join(Store).where(Store.slug == "threads"))
         live.created_at = old  # old thread, but its recent message keeps it
-        stale = Conversation(store_id=live.store_id, order_id=live.order_id, customer_name="Gone Buyer", customer_email="gone@example.com",
-                             customer_token_hash="s" * 64, created_at=old)
+        stale = Conversation(
+            store_id=live.store_id,
+            order_id=live.order_id,
+            customer_name="Gone Buyer",
+            customer_email="gone@example.com",
+            customer_token_hash="s" * 64,
+            created_at=old,
+        )
         db.add(stale)
         db.flush()
         db.add(Message(conversation_id=stale.id, sender="customer", body="only old", created_at=old))
@@ -145,8 +187,15 @@ def test_a_storage_failure_does_not_stop_the_retention_run(client, monkeypatch):
     shop_with_history(client, "a@example.com", "storage-down", retention_days=30)
     with client.test_session_factory() as db:
         chat = db.scalar(select(Conversation).join(Store).where(Store.slug == "storage-down"))
-        db.add(Message(conversation_id=chat.id, sender="customer", body="photo", attachment_key=f"messages/{chat.store_id}/{'e' * 32}.png",
-                       created_at=datetime.now(timezone.utc) - timedelta(days=40)))
+        db.add(
+            Message(
+                conversation_id=chat.id,
+                sender="customer",
+                body="photo",
+                attachment_key=f"messages/{chat.store_id}/{'e' * 32}.png",
+                created_at=datetime.now(timezone.utc) - timedelta(days=40),
+            )
+        )
         db.commit()
 
     def down(key):
@@ -241,18 +290,28 @@ def test_hourly_purge_drops_expired_tokens_and_finished_old_email(client):
         db.add(customer)
         db.flush()
         for label, when in (("e", expired), ("f", live)):
-            db.add_all([LoginSession(token_hash=label * 64, user_id=user_id, expires_at=when),
-                        PasswordResetToken(token_hash=label * 64, user_id=user_id, expires_at=when, used_at=now),  # used or not, it goes
-                        EmailVerificationToken(token_hash=label * 64, user_id=user_id, expires_at=when),
-                        CustomerToken(token_hash=label * 64, customer_id=customer.id, purpose="session", expires_at=when),
-                        OrderHistoryToken(token_hash=label * 64, store_id=store_id, email="buyer@example.com", expires_at=when)])
+            db.add_all(
+                [
+                    LoginSession(token_hash=label * 64, user_id=user_id, expires_at=when),
+                    PasswordResetToken(token_hash=label * 64, user_id=user_id, expires_at=when, used_at=now),  # used or not, it goes
+                    EmailVerificationToken(token_hash=label * 64, user_id=user_id, expires_at=when),
+                    CustomerToken(token_hash=label * 64, customer_id=customer.id, purpose="session", expires_at=when),
+                    OrderHistoryToken(token_hash=label * 64, store_id=store_id, email="buyer@example.com", expires_at=when),
+                ]
+            )
         for key, status, when in (("old-sent", "sent", old), ("old-failed", "failed", old), ("old-pending", "pending", old), ("new-sent", "sent", recent)):
             db.add(EmailOutbox(event_key=f"test:{key}", recipient="buyer@example.com", subject="s", body="b", status=status, created_at=when))
         db.commit()
 
         purged = {table: n for table, n in email_worker.purge_stale_rows(db, now).items() if n}
-        assert purged == {"login_sessions": 1, "password_reset_tokens": 1, "email_verification_tokens": 1, "customer_tokens": 1,
-                          "order_history_tokens": 1, "email_outbox": 2}
+        assert purged == {
+            "login_sessions": 1,
+            "password_reset_tokens": 1,
+            "email_verification_tokens": 1,
+            "customer_tokens": 1,
+            "order_history_tokens": 1,
+            "email_outbox": 2,
+        }
         for model in (LoginSession, PasswordResetToken, EmailVerificationToken, CustomerToken, OrderHistoryToken):
             hashes = set(db.scalars(select(model.token_hash)).all())
             assert "f" * 64 in hashes and "e" * 64 not in hashes, model.__tablename__

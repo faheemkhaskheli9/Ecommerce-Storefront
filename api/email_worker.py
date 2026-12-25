@@ -1,4 +1,5 @@
 """Delivery worker for transactional emails stored in the database outbox."""
+
 import hashlib
 import json
 import logging
@@ -15,8 +16,26 @@ from sqlalchemy.orm import Session, joinedload
 
 import media
 from database import SessionLocal
-from models import (AbandonedCart, AuthAttempt, CallSignal, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, CustomerToken, EmailOutbox,
-                    EmailVerificationToken, LoginSession, MediaCleanup, OrderHistoryToken, OrderLookupAttempt, PasswordResetToken, Product, Store, StorefrontEvent, User)
+from models import (
+    AbandonedCart,
+    AuthAttempt,
+    CallSignal,
+    CartReminderLog,
+    CartReminderSuppression,
+    CartUnsubscribeToken,
+    CustomerToken,
+    EmailOutbox,
+    EmailVerificationToken,
+    LoginSession,
+    MediaCleanup,
+    OrderHistoryToken,
+    OrderLookupAttempt,
+    PasswordResetToken,
+    Product,
+    Store,
+    StorefrontEvent,
+    User,
+)
 
 MAX_ATTEMPTS = 8
 SWEEP_SECONDS = 60
@@ -93,8 +112,14 @@ def deliver_one() -> bool:
             # The team-invite key embeds the invited address, so any segment holding one is dropped.
             safe_key = ":".join("<email>" if "@" in part else part for part in row.event_key.split(":"))
             log = logger.error if row.status == "failed" else logger.warning
-            log("email delivery %s outbox=%s event=%s attempt=%s error=%s",
-                "gave up" if row.status == "failed" else "retrying", row.id, safe_key, row.attempts, type(error).__name__)
+            log(
+                "email delivery %s outbox=%s event=%s attempt=%s error=%s",
+                "gave up" if row.status == "failed" else "retrying",
+                row.id,
+                safe_key,
+                row.attempts,
+                type(error).__name__,
+            )
         db.commit()
         return True
 
@@ -102,12 +127,14 @@ def deliver_one() -> bool:
 def sweep_unconfirmed_orders() -> int:
     # Imported lazily: main imports this module. main's production config checks run at server startup, not import.
     from main import cancel_stale_unconfirmed_orders
+
     with SessionLocal() as db:
         return cancel_stale_unconfirmed_orders(db)
 
 
 def sweep_store_retention() -> int:
     from main import apply_retention_policies
+
     with SessionLocal() as db:
         return apply_retention_policies(db)
 
@@ -119,9 +146,12 @@ def import_pending_images(db: Session) -> int:
     changes it. A storage error is left for the next sweep. No transaction stays open across a download, and the
     result is only written if the product still has the same link and no photo.
     """
-    pending = db.execute(select(Product.id, Product.store_id, Product.pending_image_url)
-                         .where(Product.image_key.is_(None), Product.pending_image_url.is_not(None), Product.image_import_error.is_(None))
-                         .order_by(Product.id).limit(IMAGE_IMPORT_BATCH)).all()
+    pending = db.execute(
+        select(Product.id, Product.store_id, Product.pending_image_url)
+        .where(Product.image_key.is_(None), Product.pending_image_url.is_not(None), Product.image_import_error.is_(None))
+        .order_by(Product.id)
+        .limit(IMAGE_IMPORT_BATCH)
+    ).all()
     db.rollback()
     for product_id, store_id, url in pending:
         try:
@@ -150,16 +180,20 @@ def purge_stale_rows(db: Session, now: datetime) -> dict[str, int]:
     but only for the key being checked (`order_lookup_attempts`) or only while that traffic keeps
     flowing, so a quiet deployment kept them forever.
     """
-    cutoffs = ((StorefrontEvent, StorefrontEvent.created_at < now - EVENT_RETENTION),
-               (AuthAttempt, AuthAttempt.attempted_at < now - THROTTLE_RETENTION),
-               (OrderLookupAttempt, OrderLookupAttempt.attempted_at < now - THROTTLE_RETENTION),
-               (CallSignal, CallSignal.created_at < now - CALL_SIGNAL_RETENTION),
-               # An expired token is refused whether or not it was used, so the row only holds a hash (and for
-               # order-history links, the buyer's email) that nothing reads.
-               *((model, model.expires_at < now - TOKEN_GRACE)
-                 for model in (LoginSession, PasswordResetToken, EmailVerificationToken, CustomerToken, OrderHistoryToken)),
-               # Finished mail keeps a recipient and a body; pending rows are still owed a delivery.
-               (EmailOutbox, and_(EmailOutbox.status.in_(("sent", "failed")), EmailOutbox.created_at < now - EMAIL_RETENTION)))
+    cutoffs = (
+        (StorefrontEvent, StorefrontEvent.created_at < now - EVENT_RETENTION),
+        (AuthAttempt, AuthAttempt.attempted_at < now - THROTTLE_RETENTION),
+        (OrderLookupAttempt, OrderLookupAttempt.attempted_at < now - THROTTLE_RETENTION),
+        (CallSignal, CallSignal.created_at < now - CALL_SIGNAL_RETENTION),
+        # An expired token is refused whether or not it was used, so the row only holds a hash (and for
+        # order-history links, the buyer's email) that nothing reads.
+        *(
+            (model, model.expires_at < now - TOKEN_GRACE)
+            for model in (LoginSession, PasswordResetToken, EmailVerificationToken, CustomerToken, OrderHistoryToken)
+        ),
+        # Finished mail keeps a recipient and a body; pending rows are still owed a delivery.
+        (EmailOutbox, and_(EmailOutbox.status.in_(("sent", "failed")), EmailOutbox.created_at < now - EMAIL_RETENTION)),
+    )
     deleted = {model.__tablename__: db.execute(delete(model).where(condition)).rowcount for model, condition in cutoffs}
     db.commit()
     return deleted
@@ -171,8 +205,12 @@ def sweep_unused_images(db: Session, now: datetime) -> int:
     Only keys recorded in media_cleanup are looked at, never the bucket's own listing: a bucket shared with another
     deployment holds files this database has never heard of.
     """
-    due = db.scalars(select(MediaCleanup.id).where(MediaCleanup.created_at < now - IMAGE_CLEANUP_GRACE)
-                     .order_by(MediaCleanup.created_at, MediaCleanup.id).limit(IMAGE_CLEANUP_BATCH)).all()
+    due = db.scalars(
+        select(MediaCleanup.id)
+        .where(MediaCleanup.created_at < now - IMAGE_CLEANUP_GRACE)
+        .order_by(MediaCleanup.created_at, MediaCleanup.id)
+        .limit(IMAGE_CLEANUP_BATCH)
+    ).all()
     db.rollback()
     deleted = 0
     for row_id in due:
@@ -223,7 +261,11 @@ def sweep_abandoned_carts(db: Session, now: datetime) -> int:
     global _warned_missing_app_url
     db.execute(delete(AbandonedCart).where(AbandonedCart.updated_at < now - CART_RETENTION))
     # Reminder bodies hold the shopper email and a raw unsubscribe token, so finished ones do not outlive the bag.
-    db.execute(delete(EmailOutbox).where(EmailOutbox.event_key.like("cart-reminder:%"), EmailOutbox.status.in_(("sent", "failed")), EmailOutbox.created_at < now - CART_RETENTION))
+    db.execute(
+        delete(EmailOutbox).where(
+            EmailOutbox.event_key.like("cart-reminder:%"), EmailOutbox.status.in_(("sent", "failed")), EmailOutbox.created_at < now - CART_RETENTION
+        )
+    )
     db.execute(delete(CartReminderLog).where(CartReminderLog.created_at < now - timedelta(days=7)))
     # A year-old link is dead; the suppression it may have created is kept forever.
     db.execute(delete(CartUnsubscribeToken).where(CartUnsubscribeToken.created_at < now - CART_UNSUBSCRIBE_LINK_LIFETIME))
@@ -238,17 +280,30 @@ def sweep_abandoned_carts(db: Session, now: datetime) -> int:
     app_url = (app_url or "http://localhost:8788").rstrip("/")
     reminder = EmailOutbox.event_key.like("cart-reminder:%")
     # The daily cap is per owner across all their stores, so opening more shops does not raise relay volume.
-    sent_today = dict(db.execute(select(Store.owner_id, func.count(EmailOutbox.id)).join(Store, Store.id == EmailOutbox.store_id)
-                                 .where(reminder, EmailOutbox.created_at >= now - timedelta(days=1)).group_by(Store.owner_id)).all())
+    sent_today = dict(
+        db.execute(
+            select(Store.owner_id, func.count(EmailOutbox.id))
+            .join(Store, Store.id == EmailOutbox.store_id)
+            .where(reminder, EmailOutbox.created_at >= now - timedelta(days=1))
+            .group_by(Store.owner_id)
+        ).all()
+    )
     capped = [owner_id for owner_id, count in sent_today.items() if count >= CART_REMINDERS_PER_OWNER_DAY]
     carts = db.execute(
         select(AbandonedCart, Store.owner_id)
         .join(Store, Store.id == AbandonedCart.store_id)
         .join(User, User.id == Store.owner_id)
         # Only owners with a verified email can have reminders sent on their stores' behalf.
-        .where(AbandonedCart.reminded_at.is_(None), AbandonedCart.recovered_at.is_(None), AbandonedCart.updated_at <= now - CART_REMINDER_AFTER,
-               User.email_verified_at.is_not(None), Store.owner_id.not_in(capped), Store.cart_reminders_enabled.is_(True),
-               Store.suspended_at.is_(None), User.suspended_at.is_(None))
+        .where(
+            AbandonedCart.reminded_at.is_(None),
+            AbandonedCart.recovered_at.is_(None),
+            AbandonedCart.updated_at <= now - CART_REMINDER_AFTER,
+            User.email_verified_at.is_not(None),
+            Store.owner_id.not_in(capped),
+            Store.cart_reminders_enabled.is_(True),
+            Store.suspended_at.is_(None),
+            User.suspended_at.is_(None),
+        )
         .order_by(AbandonedCart.updated_at)
         .with_for_update(skip_locked=True, of=AbandonedCart)
         .limit(100)
@@ -281,12 +336,24 @@ def queue_cart_reminder(db: Session, cart: AbandonedCart, now: datetime, app_url
     if db.get(CartReminderSuppression, cart.email_canon_hash):
         return False
     # One cart reminder per canonical inbox per week across all stores, so fresh tokens or aliases cannot relay mail to it.
-    if db.scalar(select(CartReminderLog.id).where(CartReminderLog.email_canon_hash == cart.email_canon_hash, CartReminderLog.created_at >= now - timedelta(days=7)).limit(1)):
+    if db.scalar(
+        select(CartReminderLog.id)
+        .where(CartReminderLog.email_canon_hash == cart.email_canon_hash, CartReminderLog.created_at >= now - timedelta(days=7))
+        .limit(1)
+    ):
         return False
     store = db.get(Store, cart.store_id)
     items = json.loads(cart.items)
-    products = {product.id: product for product in db.scalars(select(Product).options(joinedload(Product.variants)).where(
-        Product.store_id == cart.store_id, Product.id.in_({item["product_id"] for item in items}), Product.published.is_(True))).unique().all()}
+    products = {
+        product.id: product
+        for product in db.scalars(
+            select(Product)
+            .options(joinedload(Product.variants))
+            .where(Product.store_id == cart.store_id, Product.id.in_({item["product_id"] for item in items}), Product.published.is_(True))
+        )
+        .unique()
+        .all()
+    }
     lines = []
     for item in items:
         product = products.get(item["product_id"])
@@ -307,19 +374,32 @@ def queue_cart_reminder(db: Session, cart: AbandonedCart, now: datetime, app_url
     link = f"{app_url}/store.html?slug={store.slug}#cart_restore={recovery_token}"
     # The store's own words open the email; items, price note and both links stay fixed so a template cannot drop the opt-out.
     intro = [store.cart_reminder_message.strip(), ""] if (store.cart_reminder_message or "").strip() else []
-    body = "\n".join([*intro, "You left these items in your bag:", *lines, "", "Prices and stock are confirmed at checkout.",
-                      f"Finish your order: {link}", "",
-                      # Slug-free, so the opt-out still works after the store is renamed or deleted.
-                      # Fragment, not query: it never reaches static-host access logs or a Referer header.
-                      f"Stop bag reminders for this email at all Marketday shops and delete this saved bag: {app_url}/store.html#cart_unsubscribe={raw_token}"])
-    db.add(EmailOutbox(store_id=store.id, event_key=cart_reminder_key(cart), recipient=cart.email,
-                       subject=f"You left items in your bag at {store.name}"[:200], body=body))
+    body = "\n".join(
+        [
+            *intro,
+            "You left these items in your bag:",
+            *lines,
+            "",
+            "Prices and stock are confirmed at checkout.",
+            f"Finish your order: {link}",
+            "",
+            # Slug-free, so the opt-out still works after the store is renamed or deleted.
+            # Fragment, not query: it never reaches static-host access logs or a Referer header.
+            f"Stop bag reminders for this email at all Marketday shops and delete this saved bag: {app_url}/store.html#cart_unsubscribe={raw_token}",
+        ]
+    )
+    db.add(
+        EmailOutbox(
+            store_id=store.id, event_key=cart_reminder_key(cart), recipient=cart.email, subject=f"You left items in your bag at {store.name}"[:200], body=body
+        )
+    )
     return True
 
 
 def main() -> None:
     # Imported here, not at module scope, so the worker only builds the web app's module graph when it actually starts.
     from main import check_public_app_url, configure_logging
+
     configure_logging()
     check_public_app_url()
     last_sweep = last_cart_sweep = last_purge = 0.0

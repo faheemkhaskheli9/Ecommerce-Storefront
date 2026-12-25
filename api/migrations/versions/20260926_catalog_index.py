@@ -1,4 +1,5 @@
 """Index published products per store for the public catalog."""
+
 from alembic import op
 
 revision = "20260926catalog"

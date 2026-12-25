@@ -1,4 +1,5 @@
 """Add per-variant stock and price overrides."""
+
 from alembic import op
 import sqlalchemy as sa
 

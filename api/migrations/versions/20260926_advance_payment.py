@@ -1,4 +1,5 @@
 """Advance (partial) prepayment by bank transfer or Raast, verified manually by the merchant."""
+
 from alembic import op
 import sqlalchemy as sa
 

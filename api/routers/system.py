@@ -1,4 +1,5 @@
 """Routes for the system area, moved verbatim from main.py (issue #57)."""
+
 import os
 from fastapi import APIRouter, Depends
 from sqlalchemy import text

@@ -1,4 +1,5 @@
 """Add buyer return requests with a merchant resolution and its own refund state."""
+
 from alembic import op
 import sqlalchemy as sa
 

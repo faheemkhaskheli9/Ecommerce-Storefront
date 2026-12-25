@@ -66,9 +66,11 @@ class Store(Base):
 
 class Product(Base):
     __tablename__ = "products"
-    __table_args__ = (Index("ix_products_store_published_id", "store_id", "published", "id"),
-                      Index("ix_products_store_published_price", "store_id", "published", "price"),
-                      Index("ix_products_store_published_category", "store_id", "published", "category"))
+    __table_args__ = (
+        Index("ix_products_store_published_id", "store_id", "published", "id"),
+        Index("ix_products_store_published_price", "store_id", "published", "price"),
+        Index("ix_products_store_published_category", "store_id", "published", "category"),
+    )
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(120))
@@ -109,9 +111,12 @@ class LoginSession(Base):
 class Order(Base):
     __tablename__ = "orders"
     # (store_id, buyer_email) backs history, lookup and customer pages; (store_id, buyer_phone, status) backs cod_risk_counts.
-    __table_args__ = (UniqueConstraint("store_id", "order_number"), UniqueConstraint("store_id", "idempotency_key"),
-                      Index("ix_orders_store_buyer_email", "store_id", "buyer_email"),
-                      Index("ix_orders_store_buyer_phone_status", "store_id", "buyer_phone", "status"))
+    __table_args__ = (
+        UniqueConstraint("store_id", "order_number"),
+        UniqueConstraint("store_id", "idempotency_key"),
+        Index("ix_orders_store_buyer_email", "store_id", "buyer_email"),
+        Index("ix_orders_store_buyer_phone_status", "store_id", "buyer_phone", "status"),
+    )
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
     order_number: Mapped[str] = mapped_column(String(24))
@@ -309,6 +314,7 @@ class AuditLog(Base):
 
 class AbuseReport(Base):
     """A shopper's report about a store or one of its products, worked by platform admins."""
+
     __tablename__ = "abuse_reports"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
@@ -325,6 +331,7 @@ class AbuseReport(Base):
 
 class InventoryAdjustment(Base):
     """Append-only stock ledger: one row per product/variant inventory change."""
+
     __tablename__ = "inventory_adjustments"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
@@ -350,6 +357,7 @@ class CallSignal(Base):
 
 class AbandonedCart(Base):
     """Consented bag snapshot for one reminder email; the raw cart and unsubscribe tokens are never stored."""
+
     __tablename__ = "abandoned_carts"
     # One row per canonical shopper email per store, so fresh cart tokens or +tag aliases cannot queue repeat reminders to one inbox.
     __table_args__ = (UniqueConstraint("store_id", "cart_token_hash"), UniqueConstraint("store_id", "email_canon_hash"))
@@ -369,6 +377,7 @@ class AbandonedCart(Base):
 
 class CartReminderSuppression(Base):
     """sha256 of a canonical email that unsubscribed from cart reminders; honoured in every store."""
+
     __tablename__ = "cart_reminder_suppressions"
     email_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
@@ -376,6 +385,7 @@ class CartReminderSuppression(Base):
 
 class CartReminderLog(Base):
     """One row per queued cart reminder, keyed by canonical email hash, for the cross-store weekly dedupe."""
+
     __tablename__ = "cart_reminder_logs"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     email_canon_hash: Mapped[str] = mapped_column(String(64), index=True)
@@ -384,6 +394,7 @@ class CartReminderLog(Base):
 
 class CartUnsubscribeToken(Base):
     """Hash of an emailed unsubscribe token; kept after the bag and even the store are deleted so old links keep working."""
+
     __tablename__ = "cart_unsubscribe_tokens"
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     store_id: Mapped[int | None] = mapped_column(ForeignKey("stores.id", ondelete="SET NULL"), nullable=True)
@@ -394,6 +405,7 @@ class CartUnsubscribeToken(Base):
 class StorefrontEvent(Base):
     """One anonymous storefront step. `session_id` is a per-tab UUID the browser mints, never a shopper identity,
     and nothing from the checkout form or a message is stored here. Deleted by the store's retention policy."""
+
     __tablename__ = "storefront_events"
     __table_args__ = (Index("ix_storefront_events_store_type_created", "store_id", "event_type", "created_at"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -406,6 +418,7 @@ class StorefrontEvent(Base):
 
 class Customer(Base):
     """A shopper's optional account. Scoped to one store, so the same email can shop at many shops."""
+
     __tablename__ = "customers"
     __table_args__ = (UniqueConstraint("store_id", "email"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -421,6 +434,7 @@ class Customer(Base):
 
 class CustomerToken(Base):
     """Sessions, email-verification and password-reset tokens for customers, split by purpose."""
+
     __tablename__ = "customer_tokens"
     __table_args__ = (Index("ix_customer_tokens_customer_purpose", "customer_id", "purpose"),)
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -451,6 +465,7 @@ class CustomerAddress(Base):
 class ReturnRequest(Base):
     """A buyer's request to return a completed order. One per order; the refund state is tracked apart from
     the order's own status and payment_status, because a refund can lag or fail after the return is approved."""
+
     __tablename__ = "return_requests"
     __table_args__ = (UniqueConstraint("order_id", name="uq_return_requests_order"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -470,6 +485,7 @@ class ReturnRequest(Base):
 
 class ShippingZone(Base):
     """Where a store delivers. Matched by its rules; the most specific rule across all zones wins."""
+
     __tablename__ = "shipping_zones"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
@@ -481,6 +497,7 @@ class ShippingZone(Base):
 
 class ShippingZoneRule(Base):
     """One country, optionally narrowed to a region and/or city. Region and city compare case-insensitively."""
+
     __tablename__ = "shipping_zone_rules"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
@@ -492,6 +509,7 @@ class ShippingZoneRule(Base):
 
 class ShippingMethod(Base):
     """A delivery option in a zone, or the store's pickup option when zone_id is null (no address needed)."""
+
     __tablename__ = "shipping_methods"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
@@ -506,6 +524,7 @@ class ShippingMethod(Base):
 
 class DiscountCode(Base):
     """A promotion code. `code` is stored upper-case, so the unique constraint is case-insensitive."""
+
     __tablename__ = "discount_codes"
     __table_args__ = (UniqueConstraint("store_id", "code"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -527,6 +546,7 @@ class DiscountCode(Base):
 
 class DiscountRedemption(Base):
     """One per order that used a code. Deleted (and `uses` given back) when an unpaid order is cancelled."""
+
     __tablename__ = "discount_redemptions"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     store_id: Mapped[int] = mapped_column(ForeignKey("stores.id", ondelete="CASCADE"), index=True)
@@ -539,6 +559,7 @@ class DiscountRedemption(Base):
 
 class CustomerFavorite(Base):
     """A saved product. Tenant isolation is inherited: a customer belongs to exactly one store."""
+
     __tablename__ = "customer_favorites"
     __table_args__ = (UniqueConstraint("customer_id", "product_id"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -550,6 +571,7 @@ class CustomerFavorite(Base):
 class MediaCleanup(Base):
     """A product image key that may be unused: written when an upload link is issued and when a product lets go of an
     image. The worker checks each one a day later and deletes the file if no product points at it."""
+
     __tablename__ = "media_cleanup"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     key: Mapped[str] = mapped_column(String(180), index=True)

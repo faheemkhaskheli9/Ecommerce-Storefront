@@ -1,4 +1,5 @@
 """Optional structured address parts (country, region, city, postal code) on orders and saved addresses."""
+
 from alembic import op
 import sqlalchemy as sa
 

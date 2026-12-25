@@ -1,4 +1,5 @@
 """Store hashed auth attempts for login/register/reset rate limiting."""
+
 from alembic import op
 import sqlalchemy as sa
 

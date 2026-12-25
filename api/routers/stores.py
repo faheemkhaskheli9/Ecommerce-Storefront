@@ -1,4 +1,5 @@
 """Routes for the stores area, moved verbatim from main.py (issue #57)."""
+
 import hmac
 import json
 import urllib.parse
@@ -14,7 +15,19 @@ from database import get_db
 from models import AbandonedCart, AuditLog, Conversation, EmailOutbox, Message, Notification, Product, ProductVariant, Store, StoreMember, StorefrontEvent, User
 from schemas import CommerceSettingsUpdate, DomainClaim, StoreCreate, StoreDesignUpdate, StoreMemberCreate, StoreUpdate
 import main
-from main import SLUG_RESERVED, advance_payments_enabled, apply_retention, audit, csv_response, current_user, owner_store, queue_email, retention_filters, store_payload, utcnow
+from main import (
+    SLUG_RESERVED,
+    advance_payments_enabled,
+    apply_retention,
+    audit,
+    csv_response,
+    current_user,
+    owner_store,
+    queue_email,
+    retention_filters,
+    store_payload,
+    utcnow,
+)
 
 router = APIRouter()
 
@@ -61,12 +74,18 @@ def public_store(slug: str, db: Session = Depends(get_db)):
         result.pop(key, None)
     # Products are paged through /stores/{slug}/catalog; only the filter options ride along here.
     # Sorted here, not in SQL: ORDER BY follows the database collation, so SQLite and PostgreSQL disagree on case.
-    result["categories"] = sorted(db.scalars(select(Product.category).distinct().where(
-        Product.store_id == store.id, Product.published.is_(True), Product.category != "")), key=str.casefold)
-    result["options"] = sorted(db.scalars(select(ProductVariant.name).distinct().join(Product).where(
-        Product.store_id == store.id, Product.published.is_(True))), key=str.casefold)
-    result["price_range"] = [str(value) for value in db.execute(select(func.min(Product.price), func.max(Product.price)).where(
-        Product.store_id == store.id, Product.published.is_(True))).one() if value is not None]
+    result["categories"] = sorted(
+        db.scalars(select(Product.category).distinct().where(Product.store_id == store.id, Product.published.is_(True), Product.category != "")),
+        key=str.casefold,
+    )
+    result["options"] = sorted(
+        db.scalars(select(ProductVariant.name).distinct().join(Product).where(Product.store_id == store.id, Product.published.is_(True))), key=str.casefold
+    )
+    result["price_range"] = [
+        str(value)
+        for value in db.execute(select(func.min(Product.price), func.max(Product.price)).where(Product.store_id == store.id, Product.published.is_(True))).one()
+        if value is not None
+    ]
     return result
 
 
@@ -114,7 +133,9 @@ def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = 
     # ponytail: the "require online payment" half of PRD 7.19 lands with payments in M2.
     if (data.cod_risk_threshold if data.cod_risk_threshold is not None else store.cod_risk_threshold or 0) > 0 and mode == "off":
         raise HTTPException(422, "Turn on advance payment before asking flagged numbers for one")
-    instructions_changed = data.advance_payment_instructions is not None and data.advance_payment_instructions.strip() != (store.advance_payment_instructions or "")
+    instructions_changed = data.advance_payment_instructions is not None and data.advance_payment_instructions.strip() != (
+        store.advance_payment_instructions or ""
+    )
     if data.cart_reminders_enabled is False and store.cart_reminders_enabled:
         # The saved bags hold emails collected only for the reminder, so they go with it. Bags first: on PostgreSQL that
         # waits for a running sweep, so the pending-mail delete then also sees any reminder it just queued.
@@ -129,9 +150,14 @@ def update_store_settings(slug: str, data: CommerceSettingsUpdate, user: User = 
         # A hijacked session could redirect buyers' advances to another account; tell the owner out of band.
         audit(db, store, user, "store.payment_instructions_changed", "store", store.id)
         owner_email = db.scalar(select(User.email).where(User.id == store.owner_id))
-        queue_email(db, f"store:{store.id}:payment-instructions:{secrets.token_hex(8)}", owner_email or "",
-                    f"Payment instructions changed at {store.name}",
-                    f"Your shop's payment instructions were changed by {user.email} at {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC. If this wasn't you, reset your password.", store.id)
+        queue_email(
+            db,
+            f"store:{store.id}:payment-instructions:{secrets.token_hex(8)}",
+            owner_email or "",
+            f"Payment instructions changed at {store.name}",
+            f"Your shop's payment instructions were changed by {user.email} at {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC. If this wasn't you, reset your password.",
+            store.id,
+        )
     db.commit()
     db.refresh(store)
     return store_payload(store)
@@ -156,8 +182,12 @@ def claim_custom_domain(slug: str, data: DomainClaim, user: User = Depends(curre
     store.domain_verification_token = secrets.token_urlsafe(24)
     audit(db, store, user, "store.domain_claimed", "domain", domain)
     db.commit()
-    return {"domain": domain, "txt_record": "_marketday-challenge", "verification_token": store.domain_verification_token,
-            "instructions": f"Add a TXT record named _marketday-challenge.{domain} with the supplied token, then verify it here."}
+    return {
+        "domain": domain,
+        "txt_record": "_marketday-challenge",
+        "verification_token": store.domain_verification_token,
+        "instructions": f"Add a TXT record named _marketday-challenge.{domain} with the supplied token, then verify it here.",
+    }
 
 
 @router.post("/stores/{slug}/domain/verify")
@@ -215,7 +245,14 @@ def add_store_member(slug: str, data: StoreMemberCreate, user: User = Depends(cu
         db.add(member)
     audit(db, store, user, "team.member_upserted", "member", data.email)
     if notify:
-        queue_email(db, f"team:{store.id}:{secrets.token_hex(8)}", data.email, f"You were added to {store.name}", f"You were invited to help manage {store.name} on Marketday as {data.role}. Sign in or create an account with this email address and verify it to get access.", store.id)
+        queue_email(
+            db,
+            f"team:{store.id}:{secrets.token_hex(8)}",
+            data.email,
+            f"You were added to {store.name}",
+            f"You were invited to help manage {store.name} on Marketday as {data.role}. Sign in or create an account with this email address and verify it to get access.",
+            store.id,
+        )
     db.commit()
     db.refresh(member)
     return {"id": member.id, "email": member.email, "role": member.role, "active": bool(existing_user and existing_user.email_verified_at)}
@@ -246,8 +283,9 @@ def resolve_custom_domain(host: str, db: Session = Depends(get_db)):
 def merchant_notifications(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db)
     rows = db.scalars(select(Notification).where(Notification.store_id == store.id).order_by(Notification.created_at.desc()).limit(50)).all()
-    return [{"id": row.id, "kind": row.kind, "title": row.title, "body": row.body,
-             "is_read": row.is_read, "created_at": row.created_at.isoformat()} for row in rows]
+    return [
+        {"id": row.id, "kind": row.kind, "title": row.title, "body": row.body, "is_read": row.is_read, "created_at": row.created_at.isoformat()} for row in rows
+    ]
 
 
 @router.patch("/stores/{slug}/notifications/read")
@@ -261,10 +299,10 @@ def mark_notifications_read(slug: str, user: User = Depends(current_user), db: S
 @router.get("/stores/{slug}/audit-logs")
 def merchant_audit_logs(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db, "view_operations")
-    rows = db.scalars(select(AuditLog).where(AuditLog.store_id == store.id)
-                      .order_by(AuditLog.created_at.desc()).limit(200)).all()
-    return [{"action": row.action, "resource_type": row.resource_type,
-             "resource_id": row.resource_id, "created_at": row.created_at.isoformat()} for row in rows]
+    rows = db.scalars(select(AuditLog).where(AuditLog.store_id == store.id).order_by(AuditLog.created_at.desc()).limit(200)).all()
+    return [
+        {"action": row.action, "resource_type": row.resource_type, "resource_id": row.resource_id, "created_at": row.created_at.isoformat()} for row in rows
+    ]
 
 
 @router.post("/stores/{slug}/retention/apply")
@@ -274,13 +312,19 @@ def apply_retention_policy(slug: str, user: User = Depends(current_user), db: Se
     if store.retention_days:
         audit(db, store, user, "retention.applied", "store", store.id)
     db.commit()
-    return {"deleted_messages": deleted["messages"], "deleted_conversations": deleted["conversations"], "deleted_audit_logs": deleted["audit_logs"], "deleted_events": deleted["storefront_events"],
-            "retention_days": store.retention_days or 0}
+    return {
+        "deleted_messages": deleted["messages"],
+        "deleted_conversations": deleted["conversations"],
+        "deleted_audit_logs": deleted["audit_logs"],
+        "deleted_events": deleted["storefront_events"],
+        "retention_days": store.retention_days or 0,
+    }
 
 
 @router.get("/stores/{slug}/retention/preview.csv")
-def retention_preview(slug: str, retention_days: int | None = Query(default=None, ge=1, le=3650),
-                      user: User = Depends(current_user), db: Session = Depends(get_db)):
+def retention_preview(
+    slug: str, retention_days: int | None = Query(default=None, ge=1, le=3650), user: User = Depends(current_user), db: Session = Depends(get_db)
+):
     """What the retention policy deletes over the next day. `retention_days` previews a period that is not saved yet."""
     store = owner_store(slug, user, db, "view_operations")
     days = retention_days or store.retention_days
@@ -291,17 +335,35 @@ def retention_preview(slug: str, retention_days: int | None = Query(default=None
         (_, messages), (_, conversations), (_, audits), (_, events) = retention_filters(store, utcnow() + timedelta(days=1) - timedelta(days=days))
         # ponytail: built in memory like the other exports; stream it if a store's message history outgrows that.
         for message, customer in db.execute(select(Message, Conversation.customer_name).join(Conversation).where(*messages).order_by(Message.created_at)):
-            rows.append(["message", message.created_at.isoformat(), f"conversation {message.conversation_id} ({customer})",
-                         f"{message.sender}: {message.body}" + (f" [attachment: {message.attachment_name}]" if message.attachment_name else ""), 1])
+            rows.append(
+                [
+                    "message",
+                    message.created_at.isoformat(),
+                    f"conversation {message.conversation_id} ({customer})",
+                    f"{message.sender}: {message.body}" + (f" [attachment: {message.attachment_name}]" if message.attachment_name else ""),
+                    1,
+                ]
+            )
         for chat in db.scalars(select(Conversation).where(*conversations).order_by(Conversation.created_at)):
-            rows.append(["conversation", chat.created_at.isoformat(), f"conversation {chat.id} (order {chat.order_id})",
-                         f"{chat.customer_name} <{chat.customer_email}>", 1])
+            rows.append(
+                [
+                    "conversation",
+                    chat.created_at.isoformat(),
+                    f"conversation {chat.id} (order {chat.order_id})",
+                    f"{chat.customer_name} <{chat.customer_email}>",
+                    1,
+                ]
+            )
         for row in db.scalars(select(AuditLog).where(*audits).order_by(AuditLog.created_at)):
             rows.append(["audit_log", row.created_at.isoformat(), f"{row.resource_type} {row.resource_id}", row.action, 1])
         # Anonymous steps are counted per day, not listed: a busy shop has tens of thousands and no row says anything alone.
         day = func.date(StorefrontEvent.created_at)
-        for date, event_type, count in db.execute(select(day, StorefrontEvent.event_type, func.count()).where(*events)
-                                                  .group_by(day, StorefrontEvent.event_type).order_by(day, StorefrontEvent.event_type)):
+        for date, event_type, count in db.execute(
+            select(day, StorefrontEvent.event_type, func.count())
+            .where(*events)
+            .group_by(day, StorefrontEvent.event_type)
+            .order_by(day, StorefrontEvent.event_type)
+        ):
             rows.append(["storefront_events", str(date), "", event_type, count])
     audit(db, store, user, "data.exported", "retention_preview_csv", len(rows) - 1)
     db.commit()
@@ -317,9 +379,20 @@ def store_email_outbox(slug: str, status: str = "failed", user: User = Depends(c
     if status != "all":
         filters.append(EmailOutbox.status == status)
     rows = db.scalars(select(EmailOutbox).where(*filters).order_by(EmailOutbox.created_at.desc()).limit(100)).all()
-    return [{"id": row.id, "event_key": row.event_key, "recipient": row.recipient, "subject": row.subject,
-             "status": row.status, "attempts": row.attempts, "last_error": row.last_error,
-             "next_attempt_at": row.next_attempt_at.isoformat(), "created_at": row.created_at.isoformat()} for row in rows]
+    return [
+        {
+            "id": row.id,
+            "event_key": row.event_key,
+            "recipient": row.recipient,
+            "subject": row.subject,
+            "status": row.status,
+            "attempts": row.attempts,
+            "last_error": row.last_error,
+            "next_attempt_at": row.next_attempt_at.isoformat(),
+            "created_at": row.created_at.isoformat(),
+        }
+        for row in rows
+    ]
 
 
 @router.post("/stores/{slug}/email-outbox/{email_id}/retry")

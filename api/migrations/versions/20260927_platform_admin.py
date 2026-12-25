@@ -1,4 +1,5 @@
 """Add store/account suspension, abuse reports, and platform-scoped audit rows."""
+
 from alembic import op
 import sqlalchemy as sa
 

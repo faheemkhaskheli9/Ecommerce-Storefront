@@ -1,4 +1,5 @@
 """Why the worker gave up importing a product's captured image link (PRD v2 7.18, plan item 25)."""
+
 from alembic import op
 import sqlalchemy as sa
 

@@ -1,4 +1,5 @@
 """Image links captured by the CSV import are fetched by the worker (PRD v2 7.18, plan item 25)."""
+
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,10 +16,15 @@ PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 64
 
 
 class Handler(BaseHTTPRequestHandler):
-    routes = {"/ok.png": (200, {}, PNG), "/page": (200, {"Content-Type": "image/png"}, b"<html>not an image</html>"),
-              "/big.png": (200, {}, PNG + b"\0" * media.MAX_IMAGE_BYTES), "/missing": (404, {}, b""),
-              "/to-metadata": (302, {"Location": "http://169.254.169.254/latest/meta-data/"}, b""),
-              "/to-ok": (302, {"Location": "/ok.png"}, b""), "/loop": (302, {"Location": "/loop"}, b"")}
+    routes = {
+        "/ok.png": (200, {}, PNG),
+        "/page": (200, {"Content-Type": "image/png"}, b"<html>not an image</html>"),
+        "/big.png": (200, {}, PNG + b"\0" * media.MAX_IMAGE_BYTES),
+        "/missing": (404, {}, b""),
+        "/to-metadata": (302, {"Location": "http://169.254.169.254/latest/meta-data/"}, b""),
+        "/to-ok": (302, {"Location": "/ok.png"}, b""),
+        "/loop": (302, {"Location": "/loop"}, b""),
+    }
 
     def do_GET(self):
         status, headers, body = self.routes[self.path]
@@ -39,20 +45,29 @@ def image_host(monkeypatch):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     real_check = media._public_address
     monkeypatch.setattr(media, "_public_address", lambda host, port: "127.0.0.1" if host == "img.test" else real_check(host, port))
-    monkeypatch.setattr(media._PinnedHTTPConnection, "connect",
-                        lambda self: setattr(self, "sock", socket.create_connection((self.address, server.server_port), 5)))
+    monkeypatch.setattr(
+        media._PinnedHTTPConnection, "connect", lambda self: setattr(self, "sock", socket.create_connection((self.address, server.server_port), 5))
+    )
     yield "http://img.test"
     server.shutdown()
     server.server_close()
 
 
-@pytest.mark.parametrize("url, reason", [
-    ("http://127.0.0.1/a.png", "private or reserved"), ("http://localhost/a.png", "private or reserved"),
-    ("http://169.254.169.254/latest/meta-data/", "private or reserved"), ("http://10.0.0.5/a.png", "private or reserved"),
-    ("http://[::1]/a.png", "private or reserved"), ("http://0.0.0.0/a.png", "private or reserved"),
-    ("ftp://example.com/a.png", "http:// or https://"), ("file:///etc/passwd", "http:// or https://"),
-    ("http://example.com:8080/a.png", "standard web ports"), ("http://example.com:99999/a.png", "invalid port"),
-])
+@pytest.mark.parametrize(
+    "url, reason",
+    [
+        ("http://127.0.0.1/a.png", "private or reserved"),
+        ("http://localhost/a.png", "private or reserved"),
+        ("http://169.254.169.254/latest/meta-data/", "private or reserved"),
+        ("http://10.0.0.5/a.png", "private or reserved"),
+        ("http://[::1]/a.png", "private or reserved"),
+        ("http://0.0.0.0/a.png", "private or reserved"),
+        ("ftp://example.com/a.png", "http:// or https://"),
+        ("file:///etc/passwd", "http:// or https://"),
+        ("http://example.com:8080/a.png", "standard web ports"),
+        ("http://example.com:99999/a.png", "invalid port"),
+    ],
+)
 def test_links_to_private_networks_or_other_schemes_are_refused_before_connecting(url, reason):
     with pytest.raises(media.ImageFetchError, match=reason):
         media.fetch_image(url)
@@ -61,8 +76,13 @@ def test_links_to_private_networks_or_other_schemes_are_refused_before_connectin
 def test_fetch_checks_redirects_size_and_the_file_signature(image_host):
     assert media.fetch_image(f"{image_host}/ok.png") == (PNG, "image/png")
     assert media.fetch_image(f"{image_host}/to-ok") == (PNG, "image/png")
-    for path, reason in (("/to-metadata", "private or reserved"), ("/page", "not a JPEG, PNG or WebP"), ("/big.png", "larger than 2 MB"),
-                         ("/missing", "answered 404"), ("/loop", "redirects too many times")):
+    for path, reason in (
+        ("/to-metadata", "private or reserved"),
+        ("/page", "not a JPEG, PNG or WebP"),
+        ("/big.png", "larger than 2 MB"),
+        ("/missing", "answered 404"),
+        ("/loop", "redirects too many times"),
+    ):
         with pytest.raises(media.ImageFetchError, match=reason):
             media.fetch_image(f"{image_host}{path}")
 
