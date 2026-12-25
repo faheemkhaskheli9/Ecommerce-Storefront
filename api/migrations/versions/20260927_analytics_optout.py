@@ -1,4 +1,5 @@
 """Let a store turn off storefront analytics, and index the funnel queries."""
+
 from alembic import op
 import sqlalchemy as sa
 

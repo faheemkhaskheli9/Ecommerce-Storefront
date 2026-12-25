@@ -1,4 +1,5 @@
 """Add retryable transactional email outbox."""
+
 from alembic import op
 import sqlalchemy as sa
 

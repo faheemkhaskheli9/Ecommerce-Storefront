@@ -1,9 +1,11 @@
 """Routes for the system area, moved verbatim from main.py (issue #57)."""
+
 import os
 from fastapi import APIRouter, Depends
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from database import get_db
+from email_worker import worker_status
 from main import app
 
 router = APIRouter()
@@ -12,7 +14,8 @@ router = APIRouter()
 @router.get("/health")
 def health(db: Session = Depends(get_db)):
     db.execute(text("SELECT 1"))
-    return {"status": "ok", "database": "ready", "version": app.version}
+    # A stopped worker is reported, not failed: restarting a healthy API would not bring the worker back.
+    return {"status": "ok", "database": "ready", "version": app.version, "worker": worker_status(db)[0]}
 
 
 @router.get("/config/calls")

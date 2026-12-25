@@ -1,4 +1,5 @@
 """Buyer accounts (#37): sign-in, order claiming, saved addresses and cross-tenant denial."""
+
 from datetime import timedelta
 
 from models import Customer, CustomerAddress, CustomerToken, EmailOutbox
@@ -21,7 +22,9 @@ def auth(token):
 
 def emailed_token(client, email, prefix, marker):
     with client.test_session_factory() as db:
-        message = db.scalar(select(EmailOutbox).where(EmailOutbox.recipient == email, EmailOutbox.event_key.like(f"{prefix}:%")).order_by(EmailOutbox.id.desc()))
+        message = db.scalar(
+            select(EmailOutbox).where(EmailOutbox.recipient == email, EmailOutbox.event_key.like(f"{prefix}:%")).order_by(EmailOutbox.id.desc())
+        )
         assert message is not None, f"no {prefix} email for {email}"
         return message.body.split(f"{marker}=", 1)[1].split()[0]
 
@@ -34,8 +37,16 @@ def confirm_email(client, slug, email="buyer@example.com"):
 
 
 def order_as(client, slug, product_id, email, quantity=1):
-    result = client.post(f"/stores/{slug}/orders", json={"buyer_name": "Buyer Name", "buyer_email": email, "buyer_phone": "+923000000001",
-                                                         "delivery_address": "9 Main Street", "items": [{"product_id": product_id, "quantity": quantity}]})
+    result = client.post(
+        f"/stores/{slug}/orders",
+        json={
+            "buyer_name": "Buyer Name",
+            "buyer_email": email,
+            "buyer_phone": "+923000000001",
+            "delivery_address": "9 Main Street",
+            "items": [{"product_id": product_id, "quantity": quantity}],
+        },
+    )
     assert result.status_code == 201, result.text
     return result.json()["order_number"]
 
@@ -172,13 +183,18 @@ def test_saved_addresses_keep_exactly_one_default(client):
     second = client.post(f"/stores/{shop['slug']}/customers/addresses", headers=headers, json={**base, "label": "Work", "address": "12 Market Road"})
     assert second.status_code == 201 and second.json()["is_default"] is False
 
-    third = client.post(f"/stores/{shop['slug']}/customers/addresses", headers=headers, json={**base, "label": "Mum", "address": "3 Garden Lane", "is_default": True})
+    third = client.post(
+        f"/stores/{shop['slug']}/customers/addresses", headers=headers, json={**base, "label": "Mum", "address": "3 Garden Lane", "is_default": True}
+    )
     assert third.status_code == 201 and third.json()["is_default"] is True
     listed = client.get(f"/stores/{shop['slug']}/customers/addresses", headers=headers).json()["addresses"]
     assert [a["is_default"] for a in listed] == [False, False, True]
 
-    updated = client.put(f"/stores/{shop['slug']}/customers/addresses/{second.json()['id']}", headers=headers,
-                         json={**base, "label": "Work", "address": "12 Market Road, unit 4", "is_default": True})
+    updated = client.put(
+        f"/stores/{shop['slug']}/customers/addresses/{second.json()['id']}",
+        headers=headers,
+        json={**base, "label": "Work", "address": "12 Market Road, unit 4", "is_default": True},
+    )
     assert updated.status_code == 200 and updated.json()["address"] == "12 Market Road, unit 4"
     assert [a["is_default"] for a in client.get(f"/stores/{shop['slug']}/customers/addresses", headers=headers).json()["addresses"]] == [False, True, False]
 
@@ -207,10 +223,14 @@ def test_deleting_a_store_removes_its_customers(client):
     """Tenant data must not outlive the tenant."""
     owner, shop, _ = shop_with_product(client)
     headers = auth(signed_up(client, shop["slug"])["token"])
-    client.post(f"/stores/{shop['slug']}/customers/addresses", headers=headers,
-                json={"recipient_name": "Buyer Name", "phone": "+923001234567", "address": "9 Main Street"})
+    client.post(
+        f"/stores/{shop['slug']}/customers/addresses",
+        headers=headers,
+        json={"recipient_name": "Buyer Name", "phone": "+923001234567", "address": "9 Main Street"},
+    )
     with client.test_session_factory() as db:
         from models import Store as StoreModel
+
         db.delete(db.scalar(select(StoreModel).where(StoreModel.slug == shop["slug"])))
         db.commit()
         assert db.scalars(select(Customer)).all() == []
@@ -255,8 +275,11 @@ def test_saved_products_drop_when_unpublished_or_from_another_shop(client):
     kept = client.put(favorites_url(shop), headers=headers, json={"product_ids": [saved["id"], rival_product["id"], 999999]})
     assert kept.json()["product_ids"] == [saved["id"]], "another shop's products must never enter this account's list"
 
-    unpublish = client.put(f"/stores/{shop['slug']}/products/{saved['id']}", headers=owner,
-                           json={"name": saved["name"], "price": saved["price"], "inventory": saved["inventory"], "published": False})
+    unpublish = client.put(
+        f"/stores/{shop['slug']}/products/{saved['id']}",
+        headers=owner,
+        json={"name": saved["name"], "price": saved["price"], "inventory": saved["inventory"], "published": False},
+    )
     assert unpublish.status_code == 200, unpublish.text
     assert client.get(favorites_url(shop), headers=headers).json()["product_ids"] == []
     assert client.get(favorites_url(rival), headers=headers).status_code == 401

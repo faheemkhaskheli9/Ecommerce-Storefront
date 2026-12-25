@@ -1,4 +1,5 @@
 """Add an optional review headline and a merchant reply to product reviews."""
+
 from alembic import op
 import sqlalchemy as sa
 

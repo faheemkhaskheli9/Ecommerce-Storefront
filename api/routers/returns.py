@@ -1,4 +1,5 @@
 """Routes for the returns area, moved verbatim from main.py (issue #57)."""
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -7,7 +8,22 @@ from database import get_db
 from models import Notification, Order, ReturnRequest, User
 from schemas import ReturnRequestCreate, ReturnResolution
 import main
-from main import PAGE_LIMIT_DEFAULT, REFUND_TRANSITIONS, RETURN_REASONS, audit, current_user, find_customer_order, keyset_page, owner_store, queue_email, record_order_lookup_attempt, restock_order_items, return_payload, return_window_close, utcnow
+from main import (
+    PAGE_LIMIT_DEFAULT,
+    REFUND_TRANSITIONS,
+    RETURN_REASONS,
+    audit,
+    current_user,
+    find_customer_order,
+    keyset_page,
+    owner_store,
+    queue_email,
+    record_order_lookup_attempt,
+    restock_order_items,
+    return_payload,
+    return_window_close,
+    utcnow,
+)
 
 router = APIRouter()
 
@@ -33,24 +49,43 @@ def request_order_return(slug: str, order_number: str, data: ReturnRequestCreate
     row = ReturnRequest(store_id=store.id, order_id=order.id, reason=data.reason, notes=data.notes)
     db.add(row)
     audit(db, store, None, "return.requested", "order", order.order_number)
-    db.add(Notification(store_id=store.id, order_id=order.id, kind="order_return",
-                        title=f"Return requested for order #{order.order_number}",
-                        body=f"Reason: {RETURN_REASONS[data.reason]}" + (f"\n{data.notes}" if data.notes else ""), is_read=False))
+    db.add(
+        Notification(
+            store_id=store.id,
+            order_id=order.id,
+            kind="order_return",
+            title=f"Return requested for order #{order.order_number}",
+            body=f"Reason: {RETURN_REASONS[data.reason]}" + (f"\n{data.notes}" if data.notes else ""),
+            is_read=False,
+        )
+    )
     try:
         db.flush()
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, "A return request for this order is already on file.")
-    queue_email(db, f"return:{row.id}:requested", order.buyer_email, f"Return request for order {order.order_number}",
-                f"Hello {order.buyer_name},\n\n{store.name} has your return request for order {order.order_number} "
-                f"({RETURN_REASONS[data.reason]}). The shop will review it and email you its decision.", store.id)
+    queue_email(
+        db,
+        f"return:{row.id}:requested",
+        order.buyer_email,
+        f"Return request for order {order.order_number}",
+        f"Hello {order.buyer_name},\n\n{store.name} has your return request for order {order.order_number} "
+        f"({RETURN_REASONS[data.reason]}). The shop will review it and email you its decision.",
+        store.id,
+    )
     db.commit()
     return return_payload(row, order)
 
 
 @router.get("/stores/{slug}/returns")
-def merchant_returns(slug: str, status: str = "requested", limit: int = PAGE_LIMIT_DEFAULT, before_id: int | None = None,
-                     user: User = Depends(current_user), db: Session = Depends(get_db)):
+def merchant_returns(
+    slug: str,
+    status: str = "requested",
+    limit: int = PAGE_LIMIT_DEFAULT,
+    before_id: int | None = None,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
     store = owner_store(slug, user, db, "manage_orders")
     if status not in {"requested", "approved", "rejected", "all"}:
         raise HTTPException(422, "Unsupported return status")
@@ -97,12 +132,24 @@ def resolve_return(slug: str, return_id: int, data: ReturnResolution, user: User
         audit(db, store, user, f"return.refund_{data.refund_status}", "order", order.order_number)
     if decided or refunding:
         state = f"{row.status}, refund {row.refund_status}" if row.refund_status != "none" else row.status
-        db.add(Notification(store_id=store.id, order_id=order.id, kind="order_return",
-                            title=f"Return for order #{order.order_number} is {row.status}",
-                            body=f"{state}." + (f"\n{row.resolution}" if row.resolution else ""), is_read=False))
-        queue_email(db, f"return:{row.id}:{row.status}:{row.refund_status}", order.buyer_email,
-                    f"Return update for order {order.order_number}",
-                    f"Hello {order.buyer_name},\n\nYour return request for order {order.order_number} at {store.name} is now {state}."
-                    + (f"\n\n{row.resolution}" if row.resolution else ""), store.id)
+        db.add(
+            Notification(
+                store_id=store.id,
+                order_id=order.id,
+                kind="order_return",
+                title=f"Return for order #{order.order_number} is {row.status}",
+                body=f"{state}." + (f"\n{row.resolution}" if row.resolution else ""),
+                is_read=False,
+            )
+        )
+        queue_email(
+            db,
+            f"return:{row.id}:{row.status}:{row.refund_status}",
+            order.buyer_email,
+            f"Return update for order {order.order_number}",
+            f"Hello {order.buyer_name},\n\nYour return request for order {order.order_number} at {store.name} is now {state}."
+            + (f"\n\n{row.resolution}" if row.resolution else ""),
+            store.id,
+        )
     db.commit()
     return return_payload(row, order)

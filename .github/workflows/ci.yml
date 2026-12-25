@@ -14,6 +14,7 @@ jobs:
         with:
           node-version: 22
       - run: for f in app.js store.js sw.js admin.js reset-password.js config.js; do node --check "$f"; done
+      - run: python scripts/check_button_names.py
       - run: python scripts/build_frontend.py
         env:
           MARKETDAY_API_URL: https://api.example.invalid
@@ -33,8 +34,9 @@ jobs:
           uv pip compile requirements.txt --universal --python-version 3.12 --no-header --no-annotate -o requirements.lock
           git diff --exit-code requirements.lock || { echo "::error::requirements.lock is stale - in api/ run: uv pip compile requirements.txt --universal --python-version 3.12 --no-header --no-annotate -o requirements.lock"; exit 1; }
       - run: pip install -r requirements.lock -r requirements-dev.txt
-      - run: pytest -q
-      - run: ruff check .
+      - run: ruff check . ../scripts
+      - run: ruff format --check . ../scripts
+      - run: pytest -q --cov=. --cov-report=term --cov-fail-under=93
       - run: python -m compileall -q .
       - run: DATABASE_URL=sqlite:///./ci.db alembic upgrade head
       - name: Audit locked Python dependencies
@@ -57,6 +59,32 @@ jobs:
           python -m http.server 8788 --directory dist > /dev/null 2>&1 &
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:8000/health && break; sleep 1; done
           SMOKE_HAPPY_PATH=1 API_BASE_URL=http://127.0.0.1:8000 FRONTEND_URL=http://127.0.0.1:8788 python scripts/smoke_test.py || { cat api.log; exit 1; }
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - run: pip install -r api/requirements.lock
+      - run: npm ci && npx playwright install --with-deps chromium
+        working-directory: e2e
+      - name: Browser tests against a local API and the built frontend
+        run: npm test
+        working-directory: e2e
+      - name: Keep the traces and screenshots of failed tests
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-test-report
+          path: |
+            e2e/playwright-report
+            e2e/test-results
+          retention-days: 7
   api-postgres:
     runs-on: ubuntu-latest
     services:

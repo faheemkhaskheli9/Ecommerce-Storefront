@@ -1,4 +1,5 @@
 """Composite indexes on orders for buyer history/lookup and COD risk counts."""
+
 from alembic import op
 
 
@@ -7,8 +8,7 @@ down_revision = "20261006cartrecovery"
 branch_labels = None
 depends_on = None
 
-INDEXES = (("ix_orders_store_buyer_email", ["store_id", "buyer_email"]),
-           ("ix_orders_store_buyer_phone_status", ["store_id", "buyer_phone", "status"]))
+INDEXES = (("ix_orders_store_buyer_email", ["store_id", "buyer_email"]), ("ix_orders_store_buyer_phone_status", ["store_id", "buyer_phone", "status"]))
 
 
 def upgrade() -> None:

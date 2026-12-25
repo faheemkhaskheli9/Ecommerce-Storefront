@@ -1,4 +1,5 @@
 """Add currency to each store."""
+
 from typing import Sequence, Union
 
 from alembic import op

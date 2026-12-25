@@ -1,4 +1,5 @@
 """Stock lock order, reused order keys, refunds in analytics, the merchant's chat list, link tokens and unused images."""
+
 import itertools
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -22,9 +23,17 @@ postgres_only = pytest.mark.skipif(not TEST_DATABASE_URL, reason="needs PostgreS
 
 
 def place(client, slug, items, **extra):
-    return client.post(f"/stores/{slug}/orders", json={
-        "buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
-        "items": [{"product_id": pid, "quantity": quantity} for pid, quantity in items], **extra})
+    return client.post(
+        f"/stores/{slug}/orders",
+        json={
+            "buyer_name": "Buyer Name",
+            "buyer_email": "buyer@example.com",
+            "buyer_phone": "+923000000001",
+            "delivery_address": "9 Main Street",
+            "items": [{"product_id": pid, "quantity": quantity} for pid, quantity in items],
+            **extra,
+        },
+    )
 
 
 def test_order_key_replays_the_same_request_and_refuses_a_different_one(client, shop):
@@ -33,8 +42,10 @@ def test_order_key_replays_the_same_request_and_refuses_a_different_one(client, 
     assert first.status_code == 201, first.text
     number = first.json()["order_number"]
     assert place(client, slug, [(item["id"], 1)], idempotency_key=KEY).json()["order_number"] == number
-    for changed in (place(client, slug, [(item["id"], 2)], idempotency_key=KEY),
-                    place(client, slug, [(item["id"], 1)], idempotency_key=KEY, delivery_address="10 Other Street")):
+    for changed in (
+        place(client, slug, [(item["id"], 2)], idempotency_key=KEY),
+        place(client, slug, [(item["id"], 1)], idempotency_key=KEY, delivery_address="10 Other Street"),
+    ):
         assert changed.status_code == 409
         assert (changed.json()["detail"]["code"], changed.json()["detail"]["order_number"]) == ("order_key_reused", number)
     with client.test_session_factory() as db:
@@ -74,6 +85,7 @@ def test_chat_list_shows_calls_and_unread_counts_with_a_fixed_number_of_queries(
 
         def count(conn, cursor, statement, *_):
             statements.append(statement)
+
         event.listen(engine, "before_cursor_execute", count)
         try:
             rows = client.get(listing, headers=owner).json()
@@ -91,9 +103,21 @@ def test_chat_list_shows_calls_and_unread_counts_with_a_fixed_number_of_queries(
 
     def signal(chat, headers, call, **payload):
         assert client.post(f"{chat}/calls/{call}/signals", headers=headers, json=payload).status_code == 201
+
     signal(path, token, "call-0001", type="offer", media="video", sdp="x")
     with client.test_session_factory() as db:  # another chat's network candidates must not hide the ring
-        db.add_all([CallSignal(conversation_id=second, call_id="call-9999", sender="customer", created_at=datetime.now(timezone.utc) - timedelta(seconds=65), payload='{"type":"ice","candidate":"c"}') for _ in range(1100)])
+        db.add_all(
+            [
+                CallSignal(
+                    conversation_id=second,
+                    call_id="call-9999",
+                    sender="customer",
+                    created_at=datetime.now(timezone.utc) - timedelta(seconds=65),
+                    payload='{"type":"ice","candidate":"c"}',
+                )
+                for _ in range(1100)
+            ]
+        )
         db.commit()
     rows, _ = listed()
     assert rows[first]["incoming_call"] == {"call_id": "call-0001", "media": "video"} and rows[second]["incoming_call"] is None
@@ -132,6 +156,7 @@ def test_unused_product_images_are_deleted_after_a_day(client, shop, monkeypatch
         answer = client.post(f"/stores/{slug}/media/upload-url", headers=owner, json={"content_type": "image/png", "size": 10})
         assert answer.status_code == 200, answer.text
         return answer.json()["key"]
+
     abandoned, first, second = upload(), upload(), upload()
     form = {"name": "Mug", "price": "5.00", "inventory": 1, "category": "Home"}
     created = client.post(f"/stores/{slug}/products", headers=owner, json={**form, "image_key": first})
@@ -146,6 +171,7 @@ def test_unused_product_images_are_deleted_after_a_day(client, shop, monkeypatch
 
     def down(key):
         raise OSError("storage is down")
+
     monkeypatch.setattr(media, "delete_object", down)
     assert clean(client, hours=25) == 0
     monkeypatch.setattr(media, "delete_object", deleted.append)
@@ -169,6 +195,7 @@ def together(*jobs):
     def run(job):
         gate.wait()
         return job()
+
     with ThreadPoolExecutor(len(jobs)) as pool:
         return list(pool.map(run, jobs))
 
@@ -193,7 +220,10 @@ def test_checkout_cancelling_and_editing_stock_at_once_do_not_deadlock(client, s
         answers = together(
             lambda: place(client, slug, [(one, 1), (two, 1)]),
             lambda: client.patch(f"/stores/{slug}/orders/{number}?status=cancelled", headers=owner),
-            lambda: client.put(f"/stores/{slug}/products/{one}", headers=owner, json={"name": "One again", "price": "25.00", "category": "Accessories", "inventory": 100}))
+            lambda: client.put(
+                f"/stores/{slug}/products/{one}", headers=owner, json={"name": "One again", "price": "25.00", "category": "Accessories", "inventory": 100}
+            ),
+        )
         assert [answer.status_code for answer in answers] == [201, 200, 200], [answer.text for answer in answers]
     with client.test_session_factory() as db:
         assert db.get(Product, two).inventory == 90

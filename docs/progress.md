@@ -103,3 +103,8 @@ One line per autonomous run: date, item, branch, result.
   - Docs: README ops note on the hourly sweep, and a CHANGELOG line under Data retention.
   - Not done: the outbox admin list (`GET /stores/{slug}/email-outbox`) now loses rows past 90 days. That list is an operator view, not an archive, so this is fine. No new config knob for either lifetime; add an env var if an operator needs a different window.
 - 2026-10-24 · [P2] Composite indexes on `orders` (improvement plan 2026-10-06) · `ccr-b9b5d9ad-9zum55` · done. `ix_orders_store_buyer_email (store_id, buyer_email)` backs the buyer history, order lookup, history-link and customer pages; `ix_orders_store_buyer_phone_status (store_id, buyer_phone, status)` backs `cod_risk_counts`. Migration `20261024orderindexes` (single head; up/down/up clean on SQLite). New `tests/test_order_indexes.py` checks the model has both indexes, that the migration lists the same ones, and on SQLite that the query plans use them. Same branch also carries the Phase 1 quick fixes (CSP `connect-src` built from the API origin, per-build service-worker cache, request access log, CI smoke job, smoke-test non-JSON fix) merged with `main`. Not run: the PostgreSQL job.
+- 2026-12-25 · release hardening #74 to #81 and dependencies #64, #67 to #70 · `ai/epic-fermi-rimx2t` · done (SQLite and PostgreSQL suites pass; 3 browser flows pass; ruff clean).
+  - Coverage of the app was 94.45% when the CI floor of 93% was set.
+  - Load test results and budgets: `docs/PERFORMANCE.md`. No `lowest_price` column needed.
+  - Restore and rollback steps were rehearsed on a local database; the rehearsal on the real one is still the operator's.
+  - Not done: #82 (refactor, deferred) and #83 (column drop, needs two releases).

@@ -1,4 +1,5 @@
 """Append-only inventory adjustment ledger for product and variant stock changes."""
+
 from alembic import op
 import sqlalchemy as sa
 

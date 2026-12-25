@@ -1,4 +1,5 @@
 """Add emailed buyer order-history link tokens."""
+
 from alembic import op
 import sqlalchemy as sa
 

@@ -1,4 +1,5 @@
 """Add optional per-store buyer accounts, their tokens and saved addresses."""
+
 from alembic import op
 import sqlalchemy as sa
 

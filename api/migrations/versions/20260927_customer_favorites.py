@@ -1,4 +1,5 @@
 """Add saved products (wishlist) synced to a customer account."""
+
 from alembic import op
 import sqlalchemy as sa
 

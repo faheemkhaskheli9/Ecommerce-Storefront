@@ -1,4 +1,5 @@
 """Store hashed order lookup attempts for abuse throttling."""
+
 from alembic import op
 import sqlalchemy as sa
 

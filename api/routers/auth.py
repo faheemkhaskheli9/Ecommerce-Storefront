@@ -1,4 +1,5 @@
 """Routes for the auth area, moved verbatim from main.py (issue #57)."""
+
 import os
 import secrets
 from datetime import timedelta, timezone
@@ -9,7 +10,20 @@ from database import get_db
 from models import AuthAttempt, EmailOutbox, EmailVerificationToken, LoginSession, PasswordResetToken, StoreMember, User
 from schemas import Credentials, EmailVerificationConfirm, PasswordResetConfirm, PasswordResetRequest
 import main
-from main import SESSION_DAYS, auth_key, current_user, hash_password, ip_bucket, queue_email, queue_email_verification, record_auth_attempts, suspension_message, token_digest, utcnow, verify_password
+from main import (
+    SESSION_DAYS,
+    auth_key,
+    current_user,
+    hash_password,
+    ip_bucket,
+    queue_email,
+    queue_email_verification,
+    record_auth_attempts,
+    suspension_message,
+    token_digest,
+    utcnow,
+    verify_password,
+)
 
 router = APIRouter()
 
@@ -36,7 +50,11 @@ def login(data: Credentials, request: Request, response: Response, db: Session =
     # The strict bucket is per account per source, so an attacker elsewhere cannot lock the owner out; the loose
     # per-email ceiling (cleared by a password reset) caps distributed spraying.
     ip = ip_bucket(main.client_ip(request))
-    keys = [main.enforce_auth_limit(db, "login-ip", ip), main.enforce_auth_limit(db, "login-email-ip", f"{data.email}|{ip}"), main.enforce_auth_limit(db, "login-email", data.email)]
+    keys = [
+        main.enforce_auth_limit(db, "login-ip", ip),
+        main.enforce_auth_limit(db, "login-email-ip", f"{data.email}|{ip}"),
+        main.enforce_auth_limit(db, "login-email", data.email),
+    ]
     user = db.scalar(select(User).where(User.email == data.email))
     if not user or not verify_password(data.password, user.password_hash):
         record_auth_attempts(db, *keys)
@@ -57,10 +75,14 @@ def request_email_verification(user: User = Depends(current_user), db: Session =
         return {"email_verified": True}
     record_auth_attempts(db, main.enforce_auth_limit(db, "verify-user", str(user.id)))
     now = utcnow()
-    recent = db.scalar(select(EmailOutbox.id).where(
-        EmailOutbox.event_key.like(f"email-verification:{user.id}:%"),
-        EmailOutbox.created_at >= now - timedelta(minutes=1),
-    ).limit(1))
+    recent = db.scalar(
+        select(EmailOutbox.id)
+        .where(
+            EmailOutbox.event_key.like(f"email-verification:{user.id}:%"),
+            EmailOutbox.created_at >= now - timedelta(minutes=1),
+        )
+        .limit(1)
+    )
     if not recent:
         queue_email_verification(db, user)
         db.commit()
@@ -94,10 +116,12 @@ def request_password_reset(data: PasswordResetRequest, request: Request, db: Ses
     now = utcnow()
     cutoff = now - timedelta(minutes=1)
     recent = db.scalar(
-        select(EmailOutbox.id).where(
+        select(EmailOutbox.id)
+        .where(
             EmailOutbox.event_key.like(f"password-reset:{user.id}:%"),
             EmailOutbox.created_at >= cutoff,
-        ).limit(1)
+        )
+        .limit(1)
     )
     if recent:
         return generic
@@ -106,11 +130,13 @@ def request_password_reset(data: PasswordResetRequest, request: Request, db: Ses
         PasswordResetToken.user_id == user.id,
         PasswordResetToken.used_at.is_(None),
     ).update({PasswordResetToken.used_at: now})
-    db.add(PasswordResetToken(
-        token_hash=token_digest(raw_token),
-        user_id=user.id,
-        expires_at=now + timedelta(minutes=30),
-    ))
+    db.add(
+        PasswordResetToken(
+            token_hash=token_digest(raw_token),
+            user_id=user.id,
+            expires_at=now + timedelta(minutes=30),
+        )
+    )
     app_url = os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/")
     queue_email(
         db,

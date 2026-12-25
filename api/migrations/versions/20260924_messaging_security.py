@@ -1,4 +1,5 @@
 """Add customer conversations, WebRTC signaling, and merchant audit events."""
+
 from alembic import op
 import sqlalchemy as sa
 
@@ -20,9 +21,13 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
     )
-    for name, columns in [("store_id", ["store_id"]), ("order_id", ["order_id"]),
-                          ("customer_email", ["customer_email"]), ("customer_token_hash", ["customer_token_hash"]),
-                          ("updated_at", ["updated_at"])]:
+    for name, columns in [
+        ("store_id", ["store_id"]),
+        ("order_id", ["order_id"]),
+        ("customer_email", ["customer_email"]),
+        ("customer_token_hash", ["customer_token_hash"]),
+        ("updated_at", ["updated_at"]),
+    ]:
         op.create_index(f"ix_conversations_{name}", "conversations", columns, unique=name == "customer_token_hash")
     op.create_table(
         "messages",

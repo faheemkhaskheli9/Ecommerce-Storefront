@@ -228,3 +228,8 @@ api/.local-media/
 .ruff_cache/
 dist/
 .env
+
+# Browser tests
+node_modules/
+test-results/
+playwright-report/

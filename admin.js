@@ -178,10 +178,12 @@ async function resolveReport(report) {
 
 async function loadDiagnostics() {
   const data = await api('/admin/diagnostics');
-  const totals = [['Failed emails', data.email_failed], ['Stuck pending emails', data.email_stuck_pending],
+  const age = data.email_oldest_pending_minutes;
+  const totals = [['Background worker', data.worker], ['Worker last seen (UTC)', data.worker_seen_at ? data.worker_seen_at.slice(0, 19).replace('T', ' ') : 'never'],
+    ['Pending emails', data.email_pending], ['Oldest pending email', age === null ? '—' : `${age} min`], ['Failed emails', data.email_failed], ['Stuck pending emails', data.email_stuck_pending],
     ['Open reports', data.open_reports], ['Suspended stores', data.suspended_stores], ['Suspended accounts', data.suspended_accounts]];
   fill('#diagnostics',
-    table(['Signal', 'Count'], totals, row => row),
+    table(['Signal', 'Value'], totals, row => row),
     element('h4', 'Domains awaiting verification'),
     table(['Store', 'Domain'], data.unverified_domains, row => [row.slug, row.custom_domain]),
     element('h4', 'Recent delivery failures'),

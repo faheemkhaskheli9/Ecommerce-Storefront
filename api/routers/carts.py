@@ -1,4 +1,5 @@
 """Routes for the carts area, moved verbatim from main.py (issue #57)."""
+
 import json
 from fastapi import APIRouter, Depends, HTTPException, Response, Request
 from sqlalchemy import select
@@ -35,8 +36,14 @@ def save_cart(slug: str, data: CartSave, request: Request, db: Session = Depends
     if not data.email or not data.items:
         raise HTTPException(422, "Enter your email and add an item to save this bag")
     product_ids = {line.product_id for line in data.items}
-    products = {product.id: product for product in db.scalars(select(Product).options(joinedload(Product.variants)).where(
-        Product.store_id == store.id, Product.id.in_(product_ids), Product.published.is_(True))).unique().all()}
+    products = {
+        product.id: product
+        for product in db.scalars(
+            select(Product).options(joinedload(Product.variants)).where(Product.store_id == store.id, Product.id.in_(product_ids), Product.published.is_(True))
+        )
+        .unique()
+        .all()
+    }
     if len(products) != len(product_ids):
         raise HTTPException(422, "One or more products are unavailable")
     for line in data.items:
@@ -79,15 +86,31 @@ def restore_cart(slug: str, data: CartRestore, request: Request, db: Session = D
     # POST so mail scanners prefetching the link read nothing; only lines go back, never the email, and the server re-prices at checkout.
     store = main.public_store_or_404(slug, db)
     record_auth_attempts(db, main.enforce_auth_limit(db, "cart-restore-ip", ip_bucket(main.client_ip(request))))
-    cart = db.scalar(select(AbandonedCart).where(AbandonedCart.store_id == store.id, AbandonedCart.recovery_token_hash == token_digest(data.token),
-                                                 AbandonedCart.recovered_at.is_(None)))
+    cart = db.scalar(
+        select(AbandonedCart).where(
+            AbandonedCart.store_id == store.id, AbandonedCart.recovery_token_hash == token_digest(data.token), AbandonedCart.recovered_at.is_(None)
+        )
+    )
     if not cart:
         raise HTTPException(404, "This bag link has expired")
     items = json.loads(cart.items)
-    products = {product.id: product for product in db.scalars(select(Product).options(joinedload(Product.variants)).where(
-        Product.store_id == store.id, Product.id.in_({item["product_id"] for item in items}), Product.published.is_(True))).unique().all()}
-    return {"items": [item for item in items if item["product_id"] in products
-                      and (item["variant_id"] is None or any(v.id == item["variant_id"] for v in products[item["product_id"]].variants))]}
+    products = {
+        product.id: product
+        for product in db.scalars(
+            select(Product)
+            .options(joinedload(Product.variants))
+            .where(Product.store_id == store.id, Product.id.in_({item["product_id"] for item in items}), Product.published.is_(True))
+        )
+        .unique()
+        .all()
+    }
+    return {
+        "items": [
+            item
+            for item in items
+            if item["product_id"] in products and (item["variant_id"] is None or any(v.id == item["variant_id"] for v in products[item["product_id"]].variants))
+        ]
+    }
 
 
 @router.post("/carts/unsubscribe", status_code=204)

@@ -1,4 +1,5 @@
 """Index the catalog's price sort and category filter."""
+
 from alembic import op
 
 revision = "20260927catalogidx"
@@ -6,8 +7,10 @@ down_revision = "20260927favorites"
 branch_labels = None
 depends_on = None
 
-INDEXES = (("ix_products_store_published_price", ["store_id", "published", "price"]),
-           ("ix_products_store_published_category", ["store_id", "published", "category"]))
+INDEXES = (
+    ("ix_products_store_published_price", ["store_id", "published", "price"]),
+    ("ix_products_store_published_category", ["store_id", "published", "category"]),
+)
 
 
 def upgrade() -> None:

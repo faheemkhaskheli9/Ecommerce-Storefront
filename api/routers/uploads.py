@@ -1,4 +1,5 @@
 """Routes for the uploads area, moved verbatim from main.py (issue #57)."""
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
@@ -24,7 +25,14 @@ def media_upload_url(slug: str, data: MediaUploadRequest, user: User = Depends(c
 
 @router.put("/media/local/{key:path}")
 async def local_media_upload(key: str, request: Request, content_type: str, size: int, expires: int, token: str):
-    if media.r2_configured() or not media.valid_media_key(key) or size < 1 or size > media.MAX_IMAGE_BYTES or media.local_content_type(key) != content_type or not media.verify_local_upload(key, content_type, size, expires, token):
+    if (
+        media.r2_configured()
+        or not media.valid_media_key(key)
+        or size < 1
+        or size > media.MAX_IMAGE_BYTES
+        or media.local_content_type(key) != content_type
+        or not media.verify_local_upload(key, content_type, size, expires, token)
+    ):
         raise HTTPException(403, "Upload link is invalid or expired")
     chunks = bytearray()
     async for chunk in request.stream():

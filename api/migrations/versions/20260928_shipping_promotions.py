@@ -1,5 +1,6 @@
 """Shipping zones/methods, discount codes and COD risk threshold (v2 M1). Copies each v1 store code into discount_codes;
 the old stores.discount_code/discount_percent columns stay one more release so a rollback still reads them."""
+
 from datetime import datetime, timezone
 
 from alembic import op
@@ -81,15 +82,37 @@ def upgrade() -> None:
 
     # v1 codes: a code with a 0% discount did nothing at checkout, so it carries over switched off.
     stores = sa.table("stores", sa.column("id", sa.Integer), sa.column("discount_code", sa.String), sa.column("discount_percent", sa.Numeric))
-    rows = op.get_bind().execute(sa.select(stores.c.id, stores.c.discount_code, stores.c.discount_percent)
-                                 .where(stores.c.discount_code.is_not(None), stores.c.discount_code != "")).all()
+    rows = (
+        op.get_bind()
+        .execute(
+            sa.select(stores.c.id, stores.c.discount_code, stores.c.discount_percent).where(stores.c.discount_code.is_not(None), stores.c.discount_code != "")
+        )
+        .all()
+    )
     if rows:
         now = datetime.now(timezone.utc)
-        op.get_bind().execute(codes.insert(), [
-            {"store_id": store_id, "code": code.upper(), "kind": "percent", "value": percent or 0, "min_subtotal": 0,
-             "starts_at": None, "ends_at": None, "max_uses": None, "per_buyer_limit": None, "active": bool(percent and percent > 0),
-             "product_ids": [], "categories": [], "uses": 0, "created_at": now}
-            for store_id, code, percent in rows])
+        op.get_bind().execute(
+            codes.insert(),
+            [
+                {
+                    "store_id": store_id,
+                    "code": code.upper(),
+                    "kind": "percent",
+                    "value": percent or 0,
+                    "min_subtotal": 0,
+                    "starts_at": None,
+                    "ends_at": None,
+                    "max_uses": None,
+                    "per_buyer_limit": None,
+                    "active": bool(percent and percent > 0),
+                    "product_ids": [],
+                    "categories": [],
+                    "uses": 0,
+                    "created_at": now,
+                }
+                for store_id, code, percent in rows
+            ],
+        )
 
 
 def downgrade() -> None:

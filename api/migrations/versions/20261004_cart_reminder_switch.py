@@ -1,4 +1,5 @@
 """Let a store turn off abandoned-cart reminder emails (issue #46)."""
+
 from alembic import op
 import sqlalchemy as sa
 

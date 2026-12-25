@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import email_worker
+import observability
 import main as api_main
 from datetime import datetime, timedelta, timezone
 import threading
@@ -14,7 +15,28 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 import pytest
 from fastapi.testclient import TestClient
-from models import AbandonedCart, AuditLog, AuthAttempt, CallSignal, CartReminderLog, CartReminderSuppression, CartUnsubscribeToken, EmailOutbox, InventoryAdjustment, Notification, Order, OrderHistoryToken, OrderItem, OrderLookupAttempt, Product, ProductVariant, Review, Store, StorefrontEvent
+from models import (
+    AbandonedCart,
+    AuditLog,
+    AuthAttempt,
+    CallSignal,
+    CartReminderLog,
+    CartReminderSuppression,
+    CartUnsubscribeToken,
+    EmailOutbox,
+    InventoryAdjustment,
+    Notification,
+    Order,
+    OrderHistoryToken,
+    OrderItem,
+    OrderLookupAttempt,
+    Product,
+    ProductVariant,
+    Review,
+    Store,
+    StorefrontEvent,
+    WorkerHeartbeat,
+)
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from conftest import TEST_DATABASE_URL, merchant, product, store, verification_token, verify_email
@@ -64,7 +86,13 @@ def test_customer_order_uses_database_price_and_updates_stock(client):
     owner = merchant(client)
     shop = store(client, owner)
     item = product(client, owner, shop["slug"], price="19.95", inventory=3)
-    payload = {"buyer_name": "Ayesha Malik", "buyer_email": "ayesha@example.com", "buyer_phone": "0300 0000001", "delivery_address": "12 Garden Road, Karachi", "items": [{"product_id": item["id"], "quantity": 2}]}
+    payload = {
+        "buyer_name": "Ayesha Malik",
+        "buyer_email": "ayesha@example.com",
+        "buyer_phone": "0300 0000001",
+        "delivery_address": "12 Garden Road, Karachi",
+        "items": [{"product_id": item["id"], "quantity": 2}],
+    }
     result = client.post(f"/stores/{shop['slug']}/orders", json=payload)
     assert result.status_code == 201, result.text
     assert result.json()["total"] == 39.9
@@ -80,7 +108,13 @@ def test_order_rejects_out_of_stock_and_products_cannot_cross_stores(client):
     first = store(client, owner, "First Shop", "first-shop")
     second = store(client, owner, "Second Shop", "second-shop")
     item = product(client, owner, first["slug"], inventory=1)
-    payload = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 2}]}
+    payload = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 2}],
+    }
     assert client.post(f"/stores/{first['slug']}/orders", json=payload).status_code == 409
     payload["items"][0]["quantity"] = 1
     assert client.post(f"/stores/{second['slug']}/orders", json=payload).status_code == 422
@@ -94,7 +128,9 @@ def test_slug_and_price_validation(client):
     assert bad.status_code == 422
     too_many_decimals = client.post(f"/stores/{shop['slug']}/products", headers=headers, json={"name": "Invalid price", "price": "3.999"})
     assert too_many_decimals.status_code == 422
-    bad_image = client.post(f"/stores/{shop['slug']}/products", headers=headers, json={"name": "Unsafe image", "price": "3.99", "image_key": "products/1/unsafe.svg"})
+    bad_image = client.post(
+        f"/stores/{shop['slug']}/products", headers=headers, json={"name": "Unsafe image", "price": "3.99", "image_key": "products/1/unsafe.svg"}
+    )
     assert bad_image.status_code == 422
 
 
@@ -119,14 +155,25 @@ def test_photo_upload_is_store_scoped_and_kept_out_of_database(client, tmp_path,
     oversized = client.put(data["upload_url"], content=b"x" * (media.MAX_IMAGE_BYTES + 1), headers=data["upload_headers"])
     assert oversized.status_code == 413
     other_shop = store(client, owner, "Other Shop", "other-shop")
-    assert client.post(f"/stores/{other_shop['slug']}/products", headers=owner, json={"name": "Wrong store", "price": "2.00", "image_key": data["key"]}).status_code == 422
+    assert (
+        client.post(
+            f"/stores/{other_shop['slug']}/products", headers=owner, json={"name": "Wrong store", "price": "2.00", "image_key": data["key"]}
+        ).status_code
+        == 422
+    )
 
 
 def test_owner_can_advance_order_status_but_another_tenant_cannot(client):
     headers = merchant(client)
     shop = store(client, headers)
     item = product(client, headers, shop["slug"])
-    payload = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    payload = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     order = client.post(f"/stores/{shop['slug']}/orders", json=payload).json()
     assert client.patch(f"/stores/{shop['slug']}/orders/{order['order_number']}?status=confirmed", headers=headers).json()["status"] == "confirmed"
     assert client.patch(f"/stores/{shop['slug']}/orders/{order['order_number']}?status=cancelled", headers=headers).json()["status"] == "cancelled"
@@ -163,8 +210,7 @@ def test_names_that_reach_email_subjects_are_single_line(client, monkeypatch):
     settings = {"currency": "USD", "name": "Market\tDay"}
     assert client.patch(f"{path}/settings", headers=owner, json=settings).json()["name"] == "Market Day"
     assert product(client, owner, shop["slug"], name="Linen\ntote")["name"] == "Linen tote"
-    imported = client.post(f"{path}/products/import.csv", headers={**owner, "Content-Type": "text/csv"},
-                           content='name,price,inventory\n"Cotton\nbag",10,1\n')
+    imported = client.post(f"{path}/products/import.csv", headers={**owner, "Content-Type": "text/csv"}, content='name,price,inventory\n"Cotton\nbag",10,1\n')
     assert imported.json()["imported"] == 1
     assert "Cotton bag" in client.get(f"{path}/exports/products.csv", headers=owner).text
     # buyer_email becomes the To header, so a comma list (third-party relay) or a newline is refused.
@@ -187,7 +233,15 @@ def test_checkout_calculates_discount_tax_shipping_and_notifications(client):
     settings = {"currency": "PKR", "shipping_fee": "100.00", "tax_rate": "10.00", "seo_title": "", "seo_description": ""}
     client.patch(f"/stores/{shop['slug']}/settings", headers=owner, json=settings)
     assert client.post(f"/stores/{shop['slug']}/discounts", headers=owner, json={"code": "save10", "kind": "percent", "value": "10"}).status_code == 201
-    payload = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street", "discount_code": "save10", "idempotency_key": "checkout-once-key-123", "items": [{"product_id": item["id"], "quantity": 1}]}
+    payload = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "discount_code": "save10",
+        "idempotency_key": "checkout-once-key-123",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     result = client.post(f"/stores/{shop['slug']}/orders", json=payload)
     assert result.status_code == 201, result.text
     assert result.json()["subtotal"] == 100 and result.json()["discount"] == 10
@@ -215,13 +269,21 @@ def test_product_update_is_tenant_scoped_and_notifies_order_status(client):
     path = f"/stores/{shop['slug']}/products/{item['id']}"
     assert client.put(path, headers=stranger, json=body).status_code == 404
     assert client.put(path, headers=owner, json=body).json()["category"] == "New category"
-    order = client.post(f"/stores/{shop['slug']}/orders", json={"buyer_name":"Buyer Name","buyer_email":"b@example.com","buyer_phone":"+923000000001","delivery_address":"9 Main Street","items":[{"product_id":item['id'],"quantity":1}]}).json()
+    order = client.post(
+        f"/stores/{shop['slug']}/orders",
+        json={
+            "buyer_name": "Buyer Name",
+            "buyer_email": "b@example.com",
+            "buyer_phone": "+923000000001",
+            "delivery_address": "9 Main Street",
+            "items": [{"product_id": item["id"], "quantity": 1}],
+        },
+    ).json()
     client.patch(f"/stores/{shop['slug']}/orders/{order['order_number']}?status=confirmed", headers=owner)
     kinds = [n["kind"] for n in client.get(f"/stores/{shop['slug']}/notifications", headers=owner).json()]
     assert kinds == ["order_status", "new_order"]
     with client.test_session_factory() as db:
         assert db.scalar(select(EmailOutbox).where(EmailOutbox.event_key == f"order:{order['order_number']}:status:confirmed")) is not None
-
 
 
 def test_customer_can_track_order_with_matching_email_and_phone_only(client):
@@ -276,9 +338,15 @@ def test_merchant_analytics_are_tenant_scoped_and_include_order_totals(client):
     other = merchant(client, "other@example.com")
     shop = store(client, owner)
     item = product(client, owner, shop["slug"], price="20.00", inventory=10)
-    payload = {"buyer_name":"Buyer Name","buyer_email":"buyer@example.com","buyer_phone":"555-0100","delivery_address":"9 Main Street","items":[{"product_id":item["id"],"quantity":2}]}
+    payload = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "555-0100",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 2}],
+    }
     first = client.post(f"/stores/{shop['slug']}/orders", json=payload).json()
-    second_payload = {**payload,"buyer_email":"buyer2@example.com","buyer_phone":"555-0101","idempotency_key":"analytics-order-key-0002"}
+    second_payload = {**payload, "buyer_email": "buyer2@example.com", "buyer_phone": "555-0101", "idempotency_key": "analytics-order-key-0002"}
     client.post(f"/stores/{shop['slug']}/orders", json=second_payload)
     for status in ("confirmed", "packed", "shipped", "completed"):
         client.patch(f"/stores/{shop['slug']}/orders/{first['order_number']}?status={status}", headers=owner)
@@ -287,10 +355,10 @@ def test_merchant_analytics_are_tenant_scoped_and_include_order_totals(client):
     assert analytics.json()["order_count"] == 2
     assert analytics.json()["gross_sales"] == 40
     assert analytics.json()["top_products"][0]["units_sold"] == 2
-    assert client.get(f"/stores/{shop['slug']}/analytics", headers=owner,
-                      params={"start_date":"2099-01-01","end_date":"2099-01-02"}).json()["order_count"] == 0
-    assert client.get(f"/stores/{shop['slug']}/analytics", headers=owner,
-                      params={"start_date":"2099-01-02","end_date":"2099-01-01"}).status_code == 422
+    assert (
+        client.get(f"/stores/{shop['slug']}/analytics", headers=owner, params={"start_date": "2099-01-01", "end_date": "2099-01-02"}).json()["order_count"] == 0
+    )
+    assert client.get(f"/stores/{shop['slug']}/analytics", headers=owner, params={"start_date": "2099-01-02", "end_date": "2099-01-01"}).status_code == 422
     assert client.get(f"/stores/{shop['slug']}/analytics", headers=other).status_code == 404
 
 
@@ -299,18 +367,36 @@ def test_analytics_funnel_is_tenant_scoped_and_counts_orders_not_events(client):
     shop = store(client, owner)
     other_shop = store(client, merchant(client, "other@example.com"), "Other Shop", "other-shop")
     item = product(client, owner, shop["slug"], inventory=10)
+
     def event(slug, event_type, **extra):
         assert client.post(f"/stores/{slug}/events", json={"session_id": "session-0001", "event_type": event_type, **extra}).status_code == 204
+
     for event_type in ("store_view", "store_view", "cart_add", "checkout_start", "checkout_complete", "checkout_complete", "checkout_complete"):
         event(shop["slug"], event_type)
     event(shop["slug"], "product_view", product_id=item["id"])
     for event_type in ("store_view",) * 5 + ("checkout_complete",):
         event(other_shop["slug"], event_type)
-    payload = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "555-0100", "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    payload = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "555-0100",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     assert client.post(f"/stores/{shop['slug']}/orders", json=payload).status_code == 201
     funnel = client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()["funnel"]
-    assert funnel == {"store_views": 2, "product_views": 1, "searches": 0, "cart_adds": 1, "checkout_starts": 1, "checkout_completes": 1,
-                      "cart_conversion_rate": 1.0, "checkout_completion_rate": 1.0, "store_conversion_rate": 0.5, "recovered_orders": 0}
+    assert funnel == {
+        "store_views": 2,
+        "product_views": 1,
+        "searches": 0,
+        "cart_adds": 1,
+        "checkout_starts": 1,
+        "checkout_completes": 1,
+        "cart_conversion_rate": 1.0,
+        "checkout_completion_rate": 1.0,
+        "store_conversion_rate": 0.5,
+        "recovered_orders": 0,
+    }
     future = client.get(f"/stores/{shop['slug']}/analytics", headers=owner, params={"start_date": "2099-01-01", "end_date": "2099-01-02"}).json()["funnel"]
     assert future["store_views"] == 0 and future["checkout_completes"] == 0
 
@@ -339,10 +425,11 @@ def test_top_viewed_products_and_searches_are_tenant_scoped(client):
     assert analytics["funnel"]["searches"] == 2 and analytics["funnel"]["product_views"] == 4
     assert analytics["analytics_enabled"] is True
     # A product from another shop is rejected at ingestion, so it can never reach this list.
-    assert client.post(f"/stores/{shop['slug']}/events",
-                       json={"session_id": "session-0003", "event_type": "product_view", "product_id": theirs["id"]}).status_code == 422
-    dated = client.get(f"/stores/{shop['slug']}/analytics", headers=owner,
-                       params={"start_date": "2099-01-01", "end_date": "2099-01-02"}).json()
+    assert (
+        client.post(f"/stores/{shop['slug']}/events", json={"session_id": "session-0003", "event_type": "product_view", "product_id": theirs["id"]}).status_code
+        == 422
+    )
+    dated = client.get(f"/stores/{shop['slug']}/analytics", headers=owner, params={"start_date": "2099-01-01", "end_date": "2099-01-02"}).json()
     assert dated["top_viewed_products"] == []
 
 
@@ -387,9 +474,9 @@ def test_customer_order_lookup_is_rate_limited(client):
     shop = store(client, owner)
     path = f"/stores/{shop['slug']}/orders/track"
     for _ in range(10):
-        response = client.get(path, params={"order_number":"MISSING1","email":"buyer@example.com","phone":"555"})
+        response = client.get(path, params={"order_number": "MISSING1", "email": "buyer@example.com", "phone": "555"})
         assert response.status_code == 404
-    limited = client.get(path, params={"order_number":"MISSING1","email":"buyer@example.com","phone":"555"})
+    limited = client.get(path, params={"order_number": "MISSING1", "email": "buyer@example.com", "phone": "555"})
     assert limited.status_code == 429
     assert limited.headers["retry-after"] == "900"
 
@@ -530,13 +617,23 @@ def test_private_order_conversation_and_call_signaling_are_tenant_scoped(client)
     stranger = merchant(client, "stranger@example.com")
     shop = store(client, owner)
     item = product(client, owner, shop["slug"])
-    buyer = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "555-0100",
-             "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    buyer = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "555-0100",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     order = client.post(f"/stores/{shop['slug']}/orders", json=buyer).json()
-    started = client.post(f"/stores/{shop['slug']}/conversations", json={
-        "order_number": order["order_number"], "email": buyer["buyer_email"], "phone": buyer["buyer_phone"],
-        "message": "Can you share the delivery estimate?",
-    })
+    started = client.post(
+        f"/stores/{shop['slug']}/conversations",
+        json={
+            "order_number": order["order_number"],
+            "email": buyer["buyer_email"],
+            "phone": buyer["buyer_phone"],
+            "message": "Can you share the delivery estimate?",
+        },
+    )
     assert started.status_code == 201, started.text
     data = started.json()
     customer_headers = {"X-Conversation-Token": data["access_token"]}
@@ -553,8 +650,12 @@ def test_private_order_conversation_and_call_signaling_are_tenant_scoped(client)
     assert sent.status_code == 201
     incoming = client.get(f"{path}/calls", headers=customer_headers).json()
     assert incoming[0]["call_id"] == call_id and incoming[0]["media"] == "audio"
-    assert client.post(f"{path}/calls/{call_id}/signals", headers=customer_headers,
-                       json={"type": "answer", "description": {"type": "answer", "sdp": "v=0"}}).status_code == 201
+    assert (
+        client.post(
+            f"{path}/calls/{call_id}/signals", headers=customer_headers, json={"type": "answer", "description": {"type": "answer", "sdp": "v=0"}}
+        ).status_code
+        == 201
+    )
 
 
 def test_csv_import_export_and_security_headers(client):
@@ -569,14 +670,25 @@ def test_csv_import_export_and_security_headers(client):
     assert products.status_code == 200 and "Linen Tote" in products.text
     assert client.get(f"{path}/exports/products.csv", headers=stranger).status_code == 404
     assert "x-content-type-options" in products.headers
-    assert client.post(f"{path}/products/import.csv", headers={**owner, "Content-Type": "text/csv"},
-                       content="name,price,inventory\n=HYPERLINK(\"https://bad\"),10,1\n").status_code == 201
+    assert (
+        client.post(
+            f"{path}/products/import.csv", headers={**owner, "Content-Type": "text/csv"}, content='name,price,inventory\n=HYPERLINK("https://bad"),10,1\n'
+        ).status_code
+        == 201
+    )
     exported = client.get(f"{path}/exports/products.csv", headers=owner).text
     assert "'=HYPERLINK" in exported
     item = client.get(f"{path}/products", headers=owner).json()["items"][0]
-    order = client.post(f"{path}/orders", json={"buyer_name":"Buyer Name","buyer_email":"buyer@example.com",
-                              "buyer_phone":"555-0100","delivery_address":"9 Main Street",
-                              "items":[{"product_id":item["id"],"quantity":1}]}).json()
+    order = client.post(
+        f"{path}/orders",
+        json={
+            "buyer_name": "Buyer Name",
+            "buyer_email": "buyer@example.com",
+            "buyer_phone": "555-0100",
+            "delivery_address": "9 Main Street",
+            "items": [{"product_id": item["id"], "quantity": 1}],
+        },
+    ).json()
     order_export = client.get(f"{path}/exports/orders.csv", headers=owner)
     assert order_export.status_code == 200 and order["order_number"] in order_export.text
     assert client.get(f"{path}/exports/orders.csv", headers=stranger).status_code == 404
@@ -595,10 +707,17 @@ def test_custom_domain_claim_stays_unroutable_until_verified(client, monkeypatch
     monkeypatch.setattr(api_main, "SessionLocal", client.test_session_factory)
     denied = client.options("/stores", headers={"Origin": "https://shop.example.com", "Access-Control-Request-Method": "GET"})
     assert "access-control-allow-origin" not in denied.headers
+
     class FakeDNSResponse:
-        def __enter__(self): return self
-        def __exit__(self, *_args): return False
-        def read(self, _limit): return json.dumps({"Answer": [{"type": 16, "data": f'"{result.json()["verification_token"]}"'}]}).encode()
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, _limit):
+            return json.dumps({"Answer": [{"type": 16, "data": f'"{result.json()["verification_token"]}"'}]}).encode()
+
     monkeypatch.setattr(api_main.urllib.request, "urlopen", lambda *_args, **_kwargs: FakeDNSResponse())
     verified = client.post(f"/stores/{shop['slug']}/domain/verify", headers=owner)
     assert verified.status_code == 200 and verified.json()["verified"] is True, verified.text
@@ -610,30 +729,60 @@ def test_custom_domain_claim_stays_unroutable_until_verified(client, monkeypatch
 def test_product_variants_control_checkout_price_stock_and_cancellation(client):
     owner = merchant(client)
     shop = store(client, owner)
-    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
-        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
-        "variants": [
-            {"name": "Small", "sku": "SHIRT-S", "price": "20.00", "inventory": 2},
-            {"name": "Large", "sku": "SHIRT-L", "inventory": 1},
-        ],
-    })
+    created = client.post(
+        f"/stores/{shop['slug']}/products",
+        headers=owner,
+        json={
+            "name": "Cotton shirt",
+            "price": "25.00",
+            "inventory": 0,
+            "variants": [
+                {"name": "Small", "sku": "SHIRT-S", "price": "20.00", "inventory": 2},
+                {"name": "Large", "sku": "SHIRT-L", "inventory": 1},
+            ],
+        },
+    )
     assert created.status_code == 201, created.text
     product_data = created.json()
     small, large = product_data["variants"]
     public = client.get(f"/stores/{shop['slug']}/catalog").json()["items"][0]
     assert len(public["variants"]) == 2
-    payload = {"buyer_name":"Buyer Name","buyer_email":"buyer@example.com","buyer_phone":"555-0100","delivery_address":"9 Main Street","items":[{"product_id":product_data["id"],"variant_id":small["id"],"quantity":2}]}
+    payload = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "555-0100",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": product_data["id"], "variant_id": small["id"], "quantity": 2}],
+    }
     order = client.post(f"/stores/{shop['slug']}/orders", json=payload)
     assert order.status_code == 201, order.text
     assert order.json()["subtotal"] == 40
-    exhausted = client.post(f"/stores/{shop['slug']}/orders", json={**payload,"buyer_email":"other@example.com","buyer_phone":"555-0101"})
+    exhausted = client.post(f"/stores/{shop['slug']}/orders", json={**payload, "buyer_email": "other@example.com", "buyer_phone": "555-0101"})
     assert exhausted.status_code == 409
     assert client.patch(f"/stores/{shop['slug']}/orders/{order.json()['order_number']}?status=cancelled", headers=owner).status_code == 200
     refreshed = client.get(f"/stores/{shop['slug']}/products", headers=owner).json()["items"][0]
     assert next(v for v in refreshed["variants"] if v["id"] == small["id"])["inventory"] == 2
-    missing_choice = client.post(f"/stores/{shop['slug']}/orders", json={"buyer_name":"Buyer Name","buyer_email":"last@example.com","buyer_phone":"+923000000001","delivery_address":"9 Main Street","items":[{"product_id":product_data["id"],"quantity":1}]})
+    missing_choice = client.post(
+        f"/stores/{shop['slug']}/orders",
+        json={
+            "buyer_name": "Buyer Name",
+            "buyer_email": "last@example.com",
+            "buyer_phone": "+923000000001",
+            "delivery_address": "9 Main Street",
+            "items": [{"product_id": product_data["id"], "quantity": 1}],
+        },
+    )
     assert missing_choice.status_code == 422
-    invalid_variant = client.post(f"/stores/{shop['slug']}/orders", json={"buyer_name":"Buyer Name","buyer_email":"last@example.com","buyer_phone":"+923000000001","delivery_address":"9 Main Street","items":[{"product_id":product_data["id"],"variant_id":99999,"quantity":1}]})
+    invalid_variant = client.post(
+        f"/stores/{shop['slug']}/orders",
+        json={
+            "buyer_name": "Buyer Name",
+            "buyer_email": "last@example.com",
+            "buyer_phone": "+923000000001",
+            "delivery_address": "9 Main Street",
+            "items": [{"product_id": product_data["id"], "variant_id": 99999, "quantity": 1}],
+        },
+    )
     assert invalid_variant.status_code == 422
 
 
@@ -645,8 +794,16 @@ def test_merchant_orders_are_paged_newest_first_by_id_cursor(client):
     mug = product(client, owner, shop["slug"], name="Clay mug", inventory=10)
     placed = []
     for n, items in enumerate([[tote], [tote, mug], [tote]]):
-        created = client.post(f"{path}/orders", json={"buyer_name": "Buyer Name", "buyer_email": f"buyer{n}@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
-                                                     "items": [{"product_id": item["id"], "quantity": 1} for item in items]})
+        created = client.post(
+            f"{path}/orders",
+            json={
+                "buyer_name": "Buyer Name",
+                "buyer_email": f"buyer{n}@example.com",
+                "buyer_phone": "+923000000001",
+                "delivery_address": "9 Main Street",
+                "items": [{"product_id": item["id"], "quantity": 1} for item in items],
+            },
+        )
         assert created.status_code == 201, created.text
         placed.append(created.json()["order_number"])
     first = client.get(f"{path}/orders?limit=2", headers=owner).json()
@@ -778,13 +935,31 @@ def test_default_page_is_bounded_but_csv_export_is_complete(client):
 
 
 def set_threshold(client, headers, slug, threshold):
-    settings = {"currency": "USD", "shipping_fee": "0.00", "tax_rate": "0.00", "discount_code": None, "discount_percent": "0.00", "seo_title": "", "seo_description": "", "low_stock_threshold": threshold}
+    settings = {
+        "currency": "USD",
+        "shipping_fee": "0.00",
+        "tax_rate": "0.00",
+        "discount_code": None,
+        "discount_percent": "0.00",
+        "seo_title": "",
+        "seo_description": "",
+        "low_stock_threshold": threshold,
+    }
     return client.patch(f"/stores/{slug}/settings", headers=headers, json=settings)
 
 
 def buy(client, slug, product_id, quantity, n, variant_id=None):
     line = {"product_id": product_id, "quantity": quantity, "variant_id": variant_id}
-    result = client.post(f"/stores/{slug}/orders", json={"buyer_name": "Buyer Name", "buyer_email": f"buyer{n}@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street", "items": [line]})
+    result = client.post(
+        f"/stores/{slug}/orders",
+        json={
+            "buyer_name": "Buyer Name",
+            "buyer_email": f"buyer{n}@example.com",
+            "buyer_phone": "+923000000001",
+            "delivery_address": "9 Main Street",
+            "items": [line],
+        },
+    )
     assert result.status_code == 201, result.text
     return result.json()["order_number"]
 
@@ -826,10 +1001,16 @@ def test_low_stock_alert_for_variant_names_only_the_crossing_option(client):
     owner = merchant(client)
     shop = store(client, owner)
     set_threshold(client, owner, shop["slug"], 2)
-    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
-        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
-        "variants": [{"name": "Small", "inventory": 3}, {"name": "Large", "inventory": 5}],
-    }).json()
+    created = client.post(
+        f"/stores/{shop['slug']}/products",
+        headers=owner,
+        json={
+            "name": "Cotton shirt",
+            "price": "25.00",
+            "inventory": 0,
+            "variants": [{"name": "Small", "inventory": 3}, {"name": "Large", "inventory": 5}],
+        },
+    ).json()
     small = next(v for v in created["variants"] if v["name"] == "Small")
     buy(client, shop["slug"], created["id"], 2, 1, variant_id=small["id"])
     notes, emails = low_stock_alerts(client)
@@ -859,10 +1040,16 @@ def test_manual_variant_edit_alerts_only_for_existing_variant_that_crosses(clien
     owner = merchant(client)
     shop = store(client, owner)
     set_threshold(client, owner, shop["slug"], 3)
-    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
-        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
-        "variants": [{"name": "Small", "inventory": 5}, {"name": "Large", "inventory": 5}],
-    }).json()
+    created = client.post(
+        f"/stores/{shop['slug']}/products",
+        headers=owner,
+        json={
+            "name": "Cotton shirt",
+            "price": "25.00",
+            "inventory": 0,
+            "variants": [{"name": "Small", "inventory": 5}, {"name": "Large", "inventory": 5}],
+        },
+    ).json()
     path = f"/stores/{shop['slug']}/products/{created['id']}"
     body = {"name": "Cotton shirt", "price": "25.00", "inventory": 0, "category": "", "description": "", "published": True}
     variants = [{"name": "Small", "inventory": 1}, {"name": "Large", "inventory": 5}, {"name": "Medium", "inventory": 1}]
@@ -890,8 +1077,12 @@ def test_product_low_stock_threshold_overrides_store_level(client):
     owner = merchant(client)
     shop = store(client, owner)
     set_threshold(client, owner, shop["slug"], 3)
-    quiet = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Quiet mug", "price": "9.00", "inventory": 5, "low_stock_threshold": 0}).json()
-    eager = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Eager mug", "price": "9.00", "inventory": 10, "low_stock_threshold": 8}).json()
+    quiet = client.post(
+        f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Quiet mug", "price": "9.00", "inventory": 5, "low_stock_threshold": 0}
+    ).json()
+    eager = client.post(
+        f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Eager mug", "price": "9.00", "inventory": 10, "low_stock_threshold": 8}
+    ).json()
     assert quiet["low_stock_threshold"] == 0 and eager["low_stock_threshold"] == 8
     buy(client, shop["slug"], quiet["id"], 4, 1)  # 5 -> 1 crosses the store's 3, but this product opted out
     assert low_stock_alerts(client) == ([], [])
@@ -900,7 +1091,9 @@ def test_product_low_stock_threshold_overrides_store_level(client):
     assert len(notes) == 1 and "Eager mug: 7 left" in notes[0].body
     items = client.get(f"/stores/{shop['slug']}/catalog").json()["items"]
     assert items and all("low_stock_threshold" not in p for p in items)
-    assert client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Bad mug", "price": "9.00", "low_stock_threshold": -1}).status_code == 422
+    assert (
+        client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Bad mug", "price": "9.00", "low_stock_threshold": -1}).status_code == 422
+    )
 
 
 def test_low_stock_alert_batches_two_crossing_lines_into_one_order_alert(client):
@@ -909,8 +1102,13 @@ def test_low_stock_alert_batches_two_crossing_lines_into_one_order_alert(client)
     set_threshold(client, owner, shop["slug"], 3)
     first = product(client, owner, shop["slug"], name="Linen tote", inventory=5)
     second = product(client, owner, shop["slug"], name="Wool scarf", inventory=4)
-    payload = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
-               "items": [{"product_id": first["id"], "quantity": 3}, {"product_id": second["id"], "quantity": 3}]}
+    payload = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": first["id"], "quantity": 3}, {"product_id": second["id"], "quantity": 3}],
+    }
     result = client.post(f"/stores/{shop['slug']}/orders", json=payload)
     assert result.status_code == 201, result.text
     notes, emails = low_stock_alerts(client)
@@ -923,8 +1121,14 @@ def test_low_stock_alert_not_duplicated_on_idempotent_checkout_retry(client):
     shop = store(client, owner)
     set_threshold(client, owner, shop["slug"], 3)
     item = product(client, owner, shop["slug"], inventory=5)
-    payload = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
-               "idempotency_key": "retry-key-0123456789", "items": [{"product_id": item["id"], "quantity": 3}]}
+    payload = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "idempotency_key": "retry-key-0123456789",
+        "items": [{"product_id": item["id"], "quantity": 3}],
+    }
     first = client.post(f"/stores/{shop['slug']}/orders", json=payload)
     assert first.status_code == 201, first.text
     retry = client.post(f"/stores/{shop['slug']}/orders", json=payload)
@@ -986,13 +1190,23 @@ def test_unverified_member_cannot_read_store_conversations(client):
     owner = merchant(client)
     shop = store(client, owner)
     item = product(client, owner, shop["slug"])
-    buyer = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "555-0100",
-             "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    buyer = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "555-0100",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     order = client.post(f"/stores/{shop['slug']}/orders", json=buyer).json()
-    started = client.post(f"/stores/{shop['slug']}/conversations", json={
-        "order_number": order["order_number"], "email": buyer["buyer_email"], "phone": buyer["buyer_phone"],
-        "message": "Can you share the delivery estimate?",
-    })
+    started = client.post(
+        f"/stores/{shop['slug']}/conversations",
+        json={
+            "order_number": order["order_number"],
+            "email": buyer["buyer_email"],
+            "phone": buyer["buyer_phone"],
+            "message": "Can you share the delivery estimate?",
+        },
+    )
     assert started.status_code == 201, started.text
     conversation_id = started.json()["conversation_id"]
     staff_email = "convo-staff@example.com"
@@ -1076,7 +1290,14 @@ def test_inviting_verified_account_is_active_immediately(client):
 
 
 def order_payload(product_id, quantity=1, **extra):
-    return {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street", "items": [{"product_id": product_id, "quantity": quantity}], **extra}
+    return {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": product_id, "quantity": quantity}],
+        **extra,
+    }
 
 
 def test_orders_are_rate_limited_per_ip_with_retry_after(client, monkeypatch):
@@ -1113,8 +1334,16 @@ def test_ipv6_clients_share_an_order_bucket_per_64(client, monkeypatch):
     shop = store(client, owner)
     item = product(client, owner, shop["slug"], inventory=10)
     path = f"/stores/{shop['slug']}/orders"
-    for ip, expected in [("2001:db8:1:2::1", 201), ("2001:db8:1:2:ffff::9", 429), ("2001:db8:1:3::1", 201), ("203.0.113.5", 201), ("203.0.113.6", 201),
-                         ("::ffff:198.51.100.1", 201), ("::ffff:198.51.100.2", 201), ("198.51.100.1", 429)]:
+    for ip, expected in [
+        ("2001:db8:1:2::1", 201),
+        ("2001:db8:1:2:ffff::9", 429),
+        ("2001:db8:1:3::1", 201),
+        ("203.0.113.5", 201),
+        ("203.0.113.6", 201),
+        ("::ffff:198.51.100.1", 201),
+        ("::ffff:198.51.100.2", 201),
+        ("198.51.100.1", 429),
+    ]:
         monkeypatch.setattr(api_main, "client_ip", lambda request, ip=ip: ip)
         assert client.post(path, json=order_payload(item["id"])).status_code == expected, ip
 
@@ -1251,8 +1480,6 @@ def test_storefront_event_errors_do_not_consume_session_or_ip_budget(client, mon
     assert event_count(client) == 1
 
 
-
-
 def audit_actions(client, action):
     with client.test_session_factory() as db:
         return db.scalars(select(AuditLog.resource_id).where(AuditLog.action == action)).all()
@@ -1267,15 +1494,21 @@ def test_merchant_sets_courier_tracking_and_customer_sees_it(client):
     owner = merchant(client)
     shop = store(client, owner)
     item = product(client, owner, shop["slug"])
-    payload = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+92 300 1234567",
-               "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    payload = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "+92 300 1234567",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     number = client.post(f"/stores/{shop['slug']}/orders", json=payload).json()["order_number"]
     path = f"/stores/{shop['slug']}/orders/{number}"
     result = client.patch(path, headers=owner, params={"courier": " TCS ", "tracking_number": "TCS123456"})
     assert result.status_code == 200, result.text
-    assert result.json() == {"order_number": number, "status": "unconfirmed", "payment_status": "pending",
-                             "courier": "TCS", "tracking_number": "TCS123456"}
-    tracked = client.get(f"/stores/{shop['slug']}/orders/track", params={"order_number": number, "email": payload["buyer_email"], "phone": payload["buyer_phone"]}).json()
+    assert result.json() == {"order_number": number, "status": "unconfirmed", "payment_status": "pending", "courier": "TCS", "tracking_number": "TCS123456"}
+    tracked = client.get(
+        f"/stores/{shop['slug']}/orders/track", params={"order_number": number, "email": payload["buyer_email"], "phone": payload["buyer_phone"]}
+    ).json()
     assert (tracked["courier"], tracked["tracking_number"]) == ("TCS", "TCS123456")
     listed = client.get(f"/stores/{shop['slug']}/orders", headers=owner).json()["items"][0]
     assert (listed["courier"], listed["tracking_number"]) == ("TCS", "TCS123456")
@@ -1387,11 +1620,17 @@ def test_csv_export_escapes_formula_prefixed_courier(client):
     assert "'@SUM(1,1)" in exported
 
 
-
-
 def cod_order(client, slug, product_id, phone="+923000000001", n=1, quantity=1):
-    result = client.post(f"/stores/{slug}/orders", json={"buyer_name": "Buyer Name", "buyer_email": f"buyer{n}@example.com", "buyer_phone": phone,
-                                                          "delivery_address": "9 Main Street", "items": [{"product_id": product_id, "quantity": quantity}]})
+    result = client.post(
+        f"/stores/{slug}/orders",
+        json={
+            "buyer_name": "Buyer Name",
+            "buyer_email": f"buyer{n}@example.com",
+            "buyer_phone": phone,
+            "delivery_address": "9 Main Street",
+            "items": [{"product_id": product_id, "quantity": quantity}],
+        },
+    )
     assert result.status_code == 201, result.text
     return result.json()
 
@@ -1414,7 +1653,12 @@ def test_checkout_requires_valid_phone_and_normalizes_it(client):
     owner = merchant(client)
     shop = store(client, owner)
     item = product(client, owner, shop["slug"])
-    base = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    base = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     path = f"/stores/{shop['slug']}/orders"
     assert client.post(path, json=base).status_code == 422
     for bad in ["123", "abc1234567", "1" * 16, "+92 300 12ab567"]:
@@ -1551,7 +1795,159 @@ def test_public_app_url_guard_is_off_outside_production(monkeypatch):
 
 def test_health_reports_version(client):
     body = client.get("/health").json()
-    assert body == {"status": "ok", "database": "ready", "version": "1.0.0"}
+    assert body == {"status": "ok", "database": "ready", "version": "1.0.0", "worker": "unknown"}
+
+
+def test_health_reports_worker_heartbeat_and_stays_200_when_stale(client, monkeypatch):
+    monkeypatch.setattr(email_worker, "SessionLocal", client.test_session_factory)
+    email_worker.record_heartbeat()
+    email_worker.record_heartbeat()  # updates the same row
+    assert client.get("/health").json()["worker"] == "ok"
+    with client.test_session_factory() as db:
+        row = db.scalars(select(WorkerHeartbeat)).one()
+        row.seen_at = datetime.now(timezone.utc) - timedelta(minutes=11)
+        db.commit()
+    stale = client.get("/health")
+    assert stale.status_code == 200 and stale.json()["worker"] == "stale" and stale.json()["status"] == "ok"
+    monkeypatch.setenv("WORKER_STALE_SECONDS", "900")
+    assert client.get("/health").json()["worker"] == "ok"
+    monkeypatch.setenv("WORKER_STALE_SECONDS", "ten")  # a typo falls back to the default
+    assert client.get("/health").json()["worker"] == "stale"
+
+
+class StopLoop(BaseException):
+    pass
+
+
+def test_worker_loop_records_a_heartbeat_even_when_sweeps_fail(client, monkeypatch):
+    def broken():
+        raise RuntimeError("sweep down")
+
+    def stop(_seconds):
+        raise StopLoop
+
+    monkeypatch.setattr(email_worker, "SessionLocal", client.test_session_factory)
+    for name in ("sweep_unconfirmed_orders", "sweep_store_retention"):
+        monkeypatch.setattr(email_worker, name, broken)
+    monkeypatch.setattr(email_worker.time, "sleep", stop)
+    with pytest.raises(StopLoop):
+        email_worker.main()
+    assert client.get("/health").json()["worker"] == "ok"
+
+
+def test_admin_diagnostics_show_worker_and_queue(client, monkeypatch):
+    monkeypatch.setattr(email_worker, "SessionLocal", client.test_session_factory)
+    monkeypatch.setenv("PLATFORM_ADMIN_EMAILS", "root@example.com")
+    root = merchant(client, "root@example.com")
+    verify_email(client, root)
+    with client.test_session_factory() as db:
+        db.execute(delete(EmailOutbox))
+        db.commit()
+    empty = client.get("/admin/diagnostics", headers=root).json()
+    assert (empty["worker"], empty["worker_seen_at"], empty["email_pending"], empty["email_oldest_pending_minutes"]) == ("unknown", None, 0, None)
+    email_worker.record_heartbeat()
+    with client.test_session_factory() as db:
+        for minutes in (5, 90):
+            created = datetime.now(timezone.utc) - timedelta(minutes=minutes, seconds=5)
+            db.add(EmailOutbox(event_key=f"q-{minutes}", recipient="b@example.com", subject="s", body="b", created_at=created))
+        db.commit()
+    body = client.get("/admin/diagnostics", headers=root).json()
+    assert (body["worker"], body["email_pending"], body["email_oldest_pending_minutes"]) == ("ok", 2, 90)
+    assert datetime.fromisoformat(body["worker_seen_at"]).tzinfo
+
+
+def json_log(msg, *args, **extra):
+    record = logging.LogRecord("marketday", logging.INFO, __file__, 1, msg, args, extra.get("exc_info"))
+    return json.loads(observability.JsonFormatter().format(record))
+
+
+def test_json_log_lines_carry_the_fields_of_the_text_lines(client, caplog):
+    with caplog.at_level(logging.INFO, logger="marketday"):
+        client.get("/stores/nope?email=buyer@example.com")
+    record = next(r for r in caplog.records if r.getMessage().startswith("request "))
+    line = observability.JsonFormatter().format(record)
+    entry = json.loads(line)
+    assert (entry["method"], entry["route"], entry["status"], entry["level"]) == ("GET", "/stores/{slug}", 404, "INFO")
+    assert isinstance(entry["ms"], int) and len(entry["request_id"]) == 12 and "buyer@example.com" not in line
+    # Pairs are matched by position, a plain %s is skipped, and a field cannot overwrite the envelope.
+    assert json_log("purged %s count=%s level=%s", {"a": 1}, 3, "x")["count"] == 3
+    assert json_log("a level=%s", "x")["level"] == "INFO"
+    assert json_log("a\nb")["message"] == "a\nb"
+
+
+def test_json_log_of_an_exception_names_only_its_type():
+    try:
+        raise ValueError("buyer@example.com")
+    except ValueError:
+        line = json.dumps(json_log("failed", exc_info=sys.exc_info()))
+    assert '"error": "ValueError"' in line and "buyer@example.com" not in line
+
+
+def test_log_format_setting_and_uvicorn_lines(tmp_path):
+    """Run as the real server process, because uvicorn's own loggers are only set up there."""
+    script = (
+        "import logging, logging.config, uvicorn.config, observability\n"
+        "logging.config.dictConfig(uvicorn.config.LOGGING_CONFIG)\n"
+        "observability.configure_logging()\n"
+        "logging.getLogger('marketday').info('hello route=%s', '/x')\n"
+        "logging.getLogger('uvicorn.access').info('%s - \"%s %s HTTP/%s\" %d', '1.1.1.1', 'GET', '/a?token=secret', '1.1', 200)\n"
+        "logging.getLogger('uvicorn.error').info('started')\n"
+        "try:\n    raise ValueError('buyer@example.com')\n"
+        "except ValueError:\n    logging.getLogger('uvicorn.error').error('Exception in ASGI application', exc_info=True)\n"
+    )
+    outputs = {}
+    for log_format in ("json", "text"):
+        env = {**os.environ, "LOG_FORMAT": log_format, "ENVIRONMENT": "production"}
+        run = subprocess.run([sys.executable, "-c", script], cwd=os.path.dirname(api_main.__file__), env=env, capture_output=True, text=True, check=True)
+        outputs[log_format] = run.stderr + run.stdout
+        assert "secret" not in outputs[log_format] and "buyer@example.com" not in outputs[log_format]
+    lines = [json.loads(line) for line in outputs["json"].splitlines()]
+    assert [line["message"] for line in lines] == ["hello route=/x", "started"] and lines[0]["route"] == "/x"
+    assert "INFO marketday hello route=/x" in outputs["text"]
+
+
+def test_error_reports_are_off_without_a_dsn(monkeypatch):
+    monkeypatch.delenv("SENTRY_DSN", raising=False)
+    assert observability.configure_error_reporting() is False
+    observability.report_error(ValueError("x"))  # no client, nothing raised
+
+
+def test_error_reports_carry_no_buyer_data(client, monkeypatch):
+    import sentry_sdk
+
+    sent = []
+
+    class Capture(sentry_sdk.transport.Transport):
+        def capture_envelope(self, envelope):
+            sent.extend((item.type, json.loads(item.get_bytes())) for item in envelope.items)
+
+    monkeypatch.setenv("SENTRY_DSN", "https://public@errors.invalid/1")
+    try:
+        assert observability.configure_error_reporting("1.0.0", transport=Capture)
+
+        def boom(*_args, **_kwargs):
+            buyer = "buyer@example.com"
+            raise RuntimeError(f"insert failed for {buyer} +1 555 010 9999")
+
+        monkeypatch.setattr("routers.system.worker_status", boom)
+        quiet = TestClient(api_main.app, raise_server_exceptions=False)
+        response = quiet.get("/health?email=buyer@example.com", headers={"Authorization": "Bearer hunter2"})
+        logging.getLogger("marketday").error("send failed to=%s phone=%s", "buyer@example.com", "+1 555 010 9999")
+        logging.getLogger("marketday").warning("retry for buyer@example.com")
+        sentry_sdk.get_client().flush()
+    finally:
+        sentry_sdk.get_client().close()
+        sentry_sdk.get_global_scope().set_client(None)
+    assert response.status_code == 500
+    # Two error reports and nothing else: the 500 once, not again for its log line, and no raw log stream.
+    assert [kind for kind, _ in sent] == ["event", "event"]
+    events = [event for _, event in sent]
+    text = json.dumps(events)
+    for private in ("buyer@example.com", "555 010", "hunter2", "insert failed"):
+        assert private not in text
+    assert events[0]["exception"]["values"][0]["type"] == "RuntimeError"
+    assert events[0]["exception"]["values"][0]["stacktrace"]["frames"][-1]["function"] == "boom"
+    assert events[0]["tags"] == {"method": "GET", "route": "/health", "request_id": response.json()["request_id"]}
 
 
 def test_auto_cancel_off_by_default_and_ignores_legacy_pending(client):
@@ -1602,8 +1998,10 @@ def test_tracking_and_conversation_accept_reformatted_phone(client):
         tracked = client.get(path, params={"order_number": number, "email": "buyer1@example.com", "phone": typed})
         assert tracked.status_code == 200 and tracked.json()["status"] == "unconfirmed", typed
     assert client.get(path, params={"order_number": number, "email": "buyer1@example.com", "phone": "+92 300 0000009"}).status_code == 404
-    started = client.post(f"/stores/{slug}/conversations", json={"order_number": number, "email": "buyer1@example.com",
-                                                                 "phone": "+92 300 000 0001", "message": "Is this confirmed?"})
+    started = client.post(
+        f"/stores/{slug}/conversations",
+        json={"order_number": number, "email": "buyer1@example.com", "phone": "+92 300 000 0001", "message": "Is this confirmed?"},
+    )
     assert started.status_code == 201, started.text
 
 
@@ -1611,7 +2009,12 @@ def test_checkout_rejects_phone_that_normalizes_to_nothing_but_accepts_00_prefix
     owner = merchant(client)
     shop = store(client, owner)
     item = product(client, owner, shop["slug"])
-    base = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    base = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     path = f"/stores/{shop['slug']}/orders"
     assert client.post(path, json={**base, "buyer_phone": "       "}).status_code == 422  # long enough, but strips to nothing
     order = cod_order(client, shop["slug"], item["id"], phone="0044 20 7946 0958")
@@ -1623,14 +2026,27 @@ def test_auto_cancel_restocks_the_selected_variant(client):
     shop = store(client, owner)
     slug = shop["slug"]
     set_commerce(client, owner, slug, unconfirmed_cancel_hours=1)
-    created = client.post(f"/stores/{slug}/products", headers=owner, json={
-        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
-        "variants": [{"name": "Small", "sku": "SHIRT-S", "inventory": 3}],
-    }).json()
+    created = client.post(
+        f"/stores/{slug}/products",
+        headers=owner,
+        json={
+            "name": "Cotton shirt",
+            "price": "25.00",
+            "inventory": 0,
+            "variants": [{"name": "Small", "sku": "SHIRT-S", "inventory": 3}],
+        },
+    ).json()
     small = created["variants"][0]
-    order = client.post(f"/stores/{slug}/orders", json={"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com",
-                        "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
-                        "items": [{"product_id": created["id"], "variant_id": small["id"], "quantity": 2}]})
+    order = client.post(
+        f"/stores/{slug}/orders",
+        json={
+            "buyer_name": "Buyer Name",
+            "buyer_email": "buyer@example.com",
+            "buyer_phone": "+923000000001",
+            "delivery_address": "9 Main Street",
+            "items": [{"product_id": created["id"], "variant_id": small["id"], "quantity": 2}],
+        },
+    )
     assert order.status_code == 201, order.text
     with client.test_session_factory() as db:
         assert api_main.cancel_stale_unconfirmed_orders(db, now=api_main.utcnow() + timedelta(hours=2)) == 1
@@ -1667,10 +2083,12 @@ def test_auto_cancel_failure_in_one_store_keeps_other_stores_cancellations(clien
     order_a = cod_order(client, store_a["slug"], item_a["id"], n=1)["order_number"]
     order_b = cod_order(client, store_b["slug"], item_b["id"], n=2)["order_number"]
     real_apply = api_main.apply_order_status
+
     def flaky_apply(db, shop, order, status, actor):
         if shop.slug == "store-a":
             raise RuntimeError("boom")
         return real_apply(db, shop, order, status, actor)
+
     monkeypatch.setattr(api_main, "apply_order_status", flaky_apply)
     with client.test_session_factory() as db:
         assert api_main.cancel_stale_unconfirmed_orders(db, now=api_main.utcnow() + timedelta(hours=2)) == 1
@@ -1701,9 +2119,16 @@ def test_whatsapp_url_encodes_ampersand_and_hash_in_names(client):
     slug = shop["slug"]
     assert client.patch(f"/stores/{slug}", headers=owner, json={"name": "A & B Store", "description": ""}).status_code == 200
     item = product(client, owner, slug)
-    order = client.post(f"/stores/{slug}/orders", json={"buyer_name": "Team #1 & Co", "buyer_email": "buyer@example.com",
-                        "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
-                        "items": [{"product_id": item["id"], "quantity": 1}]})
+    order = client.post(
+        f"/stores/{slug}/orders",
+        json={
+            "buyer_name": "Team #1 & Co",
+            "buyer_email": "buyer@example.com",
+            "buyer_phone": "+923000000001",
+            "delivery_address": "9 Main Street",
+            "items": [{"product_id": item["id"], "quantity": 1}],
+        },
+    )
     assert order.status_code == 201, order.text
     listed = listed_order(client, owner, slug, order.json()["order_number"])
     assert "A%20%26%20B%20Store" in listed["whatsapp_url"]
@@ -1732,13 +2157,20 @@ def test_sweep_unconfirmed_orders_imports_cleanly_and_cancels_via_test_db(client
     assert stock(client, slug) == 5
 
 
-
-
 BANK_DETAILS = "Bank: Test Bank, IBAN PK00TEST0000000000000000\nRaast ID 03000000000"
 
 
 def set_advance(client, headers, slug, **advance):
-    settings = {"currency": "PKR", "shipping_fee": "0.00", "tax_rate": "0.00", "discount_code": None, "discount_percent": "0.00", "seo_title": "", "seo_description": "", **advance}
+    settings = {
+        "currency": "PKR",
+        "shipping_fee": "0.00",
+        "tax_rate": "0.00",
+        "discount_code": None,
+        "discount_percent": "0.00",
+        "seo_title": "",
+        "seo_description": "",
+        **advance,
+    }
     return client.patch(f"/stores/{slug}/settings", headers=headers, json=settings)
 
 
@@ -1746,7 +2178,17 @@ NO_TRACKING = {"courier": None, "tracking_number": None}
 
 
 def checkout(client, slug, product_id, quantity=1, **extra):
-    result = client.post(f"/stores/{slug}/orders", json={"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street", "items": [{"product_id": product_id, "quantity": quantity}], **extra})
+    result = client.post(
+        f"/stores/{slug}/orders",
+        json={
+            "buyer_name": "Buyer Name",
+            "buyer_email": "buyer@example.com",
+            "buyer_phone": "+923000000001",
+            "delivery_address": "9 Main Street",
+            "items": [{"product_id": product_id, "quantity": quantity}],
+            **extra,
+        },
+    )
     assert result.status_code == 201, result.text
     return result.json()
 
@@ -1793,7 +2235,9 @@ def test_advance_threshold_skips_orders_below_minimum(client):
     owner = merchant(client)
     shop = store(client, owner)
     item = product(client, owner, shop["slug"], price="25.00", inventory=10)
-    set_advance(client, owner, shop["slug"], advance_mode="fixed", advance_value="50.00", advance_min_order_total="100.00", advance_payment_instructions=BANK_DETAILS)
+    set_advance(
+        client, owner, shop["slug"], advance_mode="fixed", advance_value="50.00", advance_min_order_total="100.00", advance_payment_instructions=BANK_DETAILS
+    )
     small = checkout(client, shop["slug"], item["id"], 3)
     assert small["advance_due"] == 0 and small["advance_instructions"] == ""
     assert small["message"] == "Order received. The store will contact you to confirm before shipping. Payment is due on delivery."
@@ -1877,7 +2321,9 @@ def test_order_patch_requires_status_or_payment_status(client):
 def test_settings_patch_without_advance_fields_keeps_advance_config(client):
     owner = merchant(client)
     shop = store(client, owner)
-    set_advance(client, owner, shop["slug"], advance_mode="percent", advance_value="20.00", advance_min_order_total="500.00", advance_payment_instructions=BANK_DETAILS)
+    set_advance(
+        client, owner, shop["slug"], advance_mode="percent", advance_value="20.00", advance_min_order_total="500.00", advance_payment_instructions=BANK_DETAILS
+    )
     result = set_threshold(client, owner, shop["slug"], 2).json()
     assert result["low_stock_threshold"] == 2 and result["advance_mode"] == "percent" and result["advance_value"] == 20
     assert result["advance_min_order_total"] == 500 and result["advance_payment_instructions"] == BANK_DETAILS
@@ -1908,8 +2354,16 @@ def test_advance_is_computed_on_total_after_shipping_tax_and_discount(client):
     owner = merchant(client)
     shop = store(client, owner)
     item = product(client, owner, shop["slug"], price="100.00")
-    set_advance(client, owner, shop["slug"], advance_mode="percent", advance_value="50.00", advance_payment_instructions=BANK_DETAILS,
-                shipping_fee="5.00", tax_rate="10.00")
+    set_advance(
+        client,
+        owner,
+        shop["slug"],
+        advance_mode="percent",
+        advance_value="50.00",
+        advance_payment_instructions=BANK_DETAILS,
+        shipping_fee="5.00",
+        tax_rate="10.00",
+    )
     assert client.post(f"/stores/{shop['slug']}/discounts", headers=owner, json={"code": "SAVE10", "kind": "percent", "value": "10"}).status_code == 201
     order = checkout(client, shop["slug"], item["id"], discount_code="SAVE10")
     # subtotal 100 - discount 10 = 90 taxable; +9 tax +5 shipping = 104 total; a naive advance off the 100 subtotal would give 50, not 52.
@@ -1964,7 +2418,11 @@ def test_owner_correction_on_completed_order_persists_and_is_audited(client):
     assert client.get(f"/stores/{slug}/orders", headers=owner).json()["items"][0]["payment_status"] == "pending"
     assert client.patch(f"{path}?payment_status=partially_paid", headers=owner).json()["payment_status"] == "partially_paid"
     assert client.get(f"/stores/{slug}/orders", headers=owner).json()["items"][0]["payment_status"] == "partially_paid"
-    assert payment_audit(client) == ["order.payment_updated:pending->paid", "order.payment_updated:paid->pending", "order.payment_updated:pending->partially_paid"]
+    assert payment_audit(client) == [
+        "order.payment_updated:pending->paid",
+        "order.payment_updated:paid->pending",
+        "order.payment_updated:pending->partially_paid",
+    ]
 
 
 def test_cancelling_unpaid_order_audits_payment_cancellation(client):
@@ -1985,7 +2443,12 @@ def test_combined_status_and_payment_patch_needs_manage_orders_too(client, monke
     # A payments-only role may record receipts but must not move fulfilment status in the same request.
     monkeypatch.setitem(api_main.ROLE_PERMISSIONS, "support", {"record_payments"})
     assert client.patch(f"{path}?status=confirmed&payment_status=partially_paid", headers=payer).status_code == 404
-    assert client.patch(f"{path}?payment_status=partially_paid", headers=payer).json() == {"order_number": path.rsplit("/", 1)[1], "status": "unconfirmed", "payment_status": "partially_paid", **NO_TRACKING}
+    assert client.patch(f"{path}?payment_status=partially_paid", headers=payer).json() == {
+        "order_number": path.rsplit("/", 1)[1],
+        "status": "unconfirmed",
+        "payment_status": "partially_paid",
+        **NO_TRACKING,
+    }
 
 
 def test_completing_order_after_partial_payment_auto_settles_to_paid(client):
@@ -2026,7 +2489,12 @@ def test_only_owner_and_manager_can_record_payments(client):
     assert client.patch(f"{path}?payment_status=partially_paid", headers=support).status_code == 404
     assert client.patch(f"{path}?payment_status=paid", headers=fulfillment).status_code == 404
     assert client.patch(f"{path}?status=confirmed&payment_status=paid", headers=support).status_code == 404
-    assert client.patch(f"{path}?status=confirmed", headers=support).json() == {"order_number": path.rsplit("/", 1)[1], "status": "confirmed", "payment_status": "pending", **NO_TRACKING}
+    assert client.patch(f"{path}?status=confirmed", headers=support).json() == {
+        "order_number": path.rsplit("/", 1)[1],
+        "status": "confirmed",
+        "payment_status": "pending",
+        **NO_TRACKING,
+    }
     assert client.patch(f"{path}?payment_status=partially_paid", headers=manager).json()["payment_status"] == "partially_paid"
 
 
@@ -2040,7 +2508,9 @@ def test_only_owner_can_correct_a_recorded_payment(client):
     assert client.patch(f"{path}?payment_status=pending", headers=manager).status_code == 409
     assert client.patch(f"{path}?payment_status=pending", headers=owner).json()["payment_status"] == "pending"
     actions = [row["action"] for row in client.get(f"/stores/{slug}/audit-logs", headers=owner).json()]
-    assert {"order.payment_updated:pending->paid", "order.payment_updated:paid->partially_paid", "order.payment_updated:partially_paid->pending"} <= set(actions)
+    assert {"order.payment_updated:pending->paid", "order.payment_updated:paid->partially_paid", "order.payment_updated:partially_paid->pending"} <= set(
+        actions
+    )
 
 
 def test_owner_cannot_correct_to_partially_paid_without_advance(client):
@@ -2109,8 +2579,11 @@ def feed(client, slug):
 def test_meta_feed_is_public_scoped_and_hides_private_fields(client):
     owner = merchant(client)
     shop = store(client, owner)
-    item = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
-        "name": "Linen tote", "price": "25.00", "inventory": 3, "variants": [{"name": "Blue", "sku": "SECRET-SKU-1", "inventory": 2}]}).json()
+    item = client.post(
+        f"/stores/{shop['slug']}/products",
+        headers=owner,
+        json={"name": "Linen tote", "price": "25.00", "inventory": 3, "variants": [{"name": "Blue", "sku": "SECRET-SKU-1", "inventory": 2}]},
+    ).json()
     set_image(client, item["id"], pending_image_url="https://private.example.com/raw.jpg")
     other = merchant(client, "other@example.com")
     other_shop = store(client, other, "Other Goods", "other-goods")
@@ -2142,9 +2615,16 @@ def test_meta_feed_excludes_unpublished_and_imageless_products(client):
 def test_meta_feed_variant_rows_share_group_and_follow_checkout_stock(client):
     owner = merchant(client)
     shop = store(client, owner)
-    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
-        "name": "Cotton shirt", "price": "25.00", "inventory": 5,
-        "variants": [{"name": "Small", "price": "20.00", "inventory": 0}, {"name": "Large", "inventory": 1}]}).json()
+    created = client.post(
+        f"/stores/{shop['slug']}/products",
+        headers=owner,
+        json={
+            "name": "Cotton shirt",
+            "price": "25.00",
+            "inventory": 5,
+            "variants": [{"name": "Small", "price": "20.00", "inventory": 0}, {"name": "Large", "inventory": 1}],
+        },
+    ).json()
     pid = created["id"]
     small, large = created["variants"]
     set_image(client, pid)
@@ -2190,6 +2670,7 @@ def test_meta_feed_links_use_verified_custom_domain(client, monkeypatch):
             record = db.scalar(select(Store).where(Store.slug == shop["slug"]))
             record.custom_domain, record.domain_verification_token = "shop.example.com", token
             db.commit()
+
     set_domain("pending-token")
     assert feed(client, shop["slug"])[0]["link"] == f"https://app.example.com/store.html?slug={shop['slug']}&product={pid}"
     set_domain(None)
@@ -2218,9 +2699,11 @@ def test_meta_feed_with_no_eligible_products_returns_header_only(client):
 def test_meta_feed_description_with_commas_quotes_and_newlines_round_trips(client):
     owner = merchant(client)
     shop = store(client, owner)
-    response = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
-        "name": "Linen tote", "price": "25.00", "inventory": 3,
-        "description": 'Soft, durable "linen", with straps\nHand wash only'})
+    response = client.post(
+        f"/stores/{shop['slug']}/products",
+        headers=owner,
+        json={"name": "Linen tote", "price": "25.00", "inventory": 3, "description": 'Soft, durable "linen", with straps\nHand wash only'},
+    )
     assert response.status_code == 201, response.text
     set_image(client, response.json()["id"])
     [row] = feed(client, shop["slug"])
@@ -2230,9 +2713,11 @@ def test_meta_feed_description_with_commas_quotes_and_newlines_round_trips(clien
 def test_meta_feed_variant_stock_ignores_zero_base_inventory(client):
     owner = merchant(client)
     shop = store(client, owner)
-    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
-        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
-        "variants": [{"name": "Large", "inventory": 1}]}).json()
+    created = client.post(
+        f"/stores/{shop['slug']}/products",
+        headers=owner,
+        json={"name": "Cotton shirt", "price": "25.00", "inventory": 0, "variants": [{"name": "Large", "inventory": 1}]},
+    ).json()
     set_image(client, created["id"])
     [row] = feed(client, shop["slug"])
     assert row["availability"] == "in stock"  # variant's own stock counts even though the base product shows 0
@@ -2330,8 +2815,16 @@ def test_concurrent_orders_cannot_oversell_last_unit(client, monkeypatch):
     monkeypatch.setattr(api_main.secrets, "token_hex", token_hex_after_stock_read)
 
     def order(n):
-        return client.post(f"/stores/{shop['slug']}/orders", json={"buyer_name": "Buyer Name", "buyer_email": f"race{n}@example.com", "buyer_phone": "+923000000001",
-                                                                    "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]})
+        return client.post(
+            f"/stores/{shop['slug']}/orders",
+            json={
+                "buyer_name": "Buyer Name",
+                "buyer_email": f"race{n}@example.com",
+                "buyer_phone": "+923000000001",
+                "delivery_address": "9 Main Street",
+                "items": [{"product_id": item["id"], "quantity": 1}],
+            },
+        )
 
     with ThreadPoolExecutor(2) as pool:
         responses = list(pool.map(order, [1, 2]))
@@ -2347,10 +2840,16 @@ def test_concurrent_orders_cannot_oversell_last_unit(client, monkeypatch):
 def test_inventory_log_records_variant_cancel_restock(client):
     owner = merchant(client)
     shop = store(client, owner)
-    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
-        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
-        "variants": [{"name": "Small", "inventory": 3}],
-    }).json()
+    created = client.post(
+        f"/stores/{shop['slug']}/products",
+        headers=owner,
+        json={
+            "name": "Cotton shirt",
+            "price": "25.00",
+            "inventory": 0,
+            "variants": [{"name": "Small", "inventory": 3}],
+        },
+    ).json()
     small = created["variants"][0]
     number = buy(client, shop["slug"], created["id"], 2, 1, variant_id=small["id"])
     assert client.patch(f"/stores/{shop['slug']}/orders/{number}?status=cancelled", headers=owner).status_code == 200
@@ -2447,8 +2946,12 @@ def test_cart_save_rejects_foreign_unpublished_and_mismatched_variant(client):
     other = store(client, owner, "Other Shop", "other-shop")
     foreign = product(client, owner, other["slug"])
     hidden = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Hidden", "price": "5.00", "published": False}).json()
-    shirt = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Shirt", "price": "20.00", "variants": [{"name": "Small", "inventory": 3}]}).json()
-    mug = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Mug", "price": "8.00", "variants": [{"name": "Blue", "inventory": 3}]}).json()
+    shirt = client.post(
+        f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Shirt", "price": "20.00", "variants": [{"name": "Small", "inventory": 3}]}
+    ).json()
+    mug = client.post(
+        f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Mug", "price": "8.00", "variants": [{"name": "Blue", "inventory": 3}]}
+    ).json()
     path = f"/stores/{shop['slug']}/carts"
     for item in (foreign, hidden):
         response = client.post(path, json=cart_payload(item))
@@ -2464,7 +2967,11 @@ def test_abandoned_cart_sweep_sends_exactly_once(client, monkeypatch):
     monkeypatch.setenv("PUBLIC_APP_URL", "https://shop.example.com/")
     owner = cart_owner(client)
     shop = store(client, owner)
-    shirt = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Shirt", "price": "20.00", "variants": [{"name": "Small", "price": "22.00", "inventory": 3}]}).json()
+    shirt = client.post(
+        f"/stores/{shop['slug']}/products",
+        headers=owner,
+        json={"name": "Shirt", "price": "20.00", "variants": [{"name": "Small", "price": "22.00", "inventory": 3}]},
+    ).json()
     path = f"/stores/{shop['slug']}/carts"
     assert client.post(path, json=cart_payload(shirt, variant_id=shirt["variants"][0]["id"])).status_code == 204
     assert sweep(client, timedelta(minutes=10)) == 0 and reminders(client) == []
@@ -2507,7 +3014,13 @@ def test_order_with_cart_token_marks_recovered_and_suppresses_reminder(client):
     shop = store(client, owner)
     item = product(client, owner, shop["slug"], inventory=10)
     path = f"/stores/{shop['slug']}/carts"
-    order = {"buyer_name": "Buyer Name", "buyer_email": "shopper@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    order = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "shopper@example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     client.post(path, json=cart_payload(item, token="reminded-cart-0000001"))
     assert sweep(client, timedelta(hours=5)) == 1
     assert client.post(f"/stores/{shop['slug']}/orders", json={**order, "cart_token": "reminded-cart-0000001"}).status_code == 201
@@ -2620,7 +3133,14 @@ def test_cart_token_is_store_scoped(client):
     client.post(f"/stores/{first['slug']}/carts", json=cart_payload(first_item))
     client.post(f"/stores/{second['slug']}/carts", json=cart_payload(second_item, email="other@example.com"))
     assert len(saved_carts(client)) == 2
-    order = {"buyer_name": "Buyer Name", "buyer_email": "other@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street", "cart_token": "cart-token-0000000001", "items": [{"product_id": second_item["id"], "quantity": 1}]}
+    order = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "other@example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "cart_token": "cart-token-0000000001",
+        "items": [{"product_id": second_item["id"], "quantity": 1}],
+    }
     assert client.post(f"/stores/{second['slug']}/orders", json=order).status_code == 201
     recovered = {row.store_id: row.recovered_at is not None for row in saved_carts(client)}
     assert recovered == {first["id"]: False, second["id"]: True}
@@ -2656,7 +3176,9 @@ def test_cart_save_is_rate_limited_per_ip(client):
 def test_cart_save_requires_option_for_product_with_variants(client):
     owner = merchant(client)
     shop = store(client, owner)
-    shirt = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Shirt", "price": "20.00", "variants": [{"name": "Small", "inventory": 3}]}).json()
+    shirt = client.post(
+        f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Shirt", "price": "20.00", "variants": [{"name": "Small", "inventory": 3}]}
+    ).json()
     response = client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(shirt))
     assert response.status_code == 422 and response.json()["detail"] == "Choose an option for Shirt"
 
@@ -2671,7 +3193,12 @@ def test_one_cart_row_per_email_first_token_wins(client):
     [before] = saved_carts(client)
     # Other tokens (and +tag aliases of the same inbox) never move or edit the first token's row.
     for index, email in enumerate(("shopper@example.com", "Shopper+promo@example.com", "shopper+x@example.com")):
-        assert client.post(path, json={**cart_payload(item, token=f"spam-token-0000000{index}", email=email), "items": [{"product_id": item["id"], "quantity": 5}]}).status_code == 204
+        assert (
+            client.post(
+                path, json={**cart_payload(item, token=f"spam-token-0000000{index}", email=email), "items": [{"product_id": item["id"], "quantity": 5}]}
+            ).status_code
+            == 204
+        )
     [row] = saved_carts(client)
     assert row.id == before.id and row.reminded_at == before.reminded_at and row.cart_token_hash == api_main.token_digest("first-token-00000001")
     assert row.items == before.items and row.email == "shopper@example.com"
@@ -2680,7 +3207,9 @@ def test_one_cart_row_per_email_first_token_wins(client):
     client.post(path, json=cart_payload(item, token="other-token-00000001", email="other@example.com"))
     assert client.post(path, json=cart_payload(item, token="other-token-00000001")).status_code == 204
     assert [(row.cart_token_hash, row.email) for row in saved_carts(client)] == [
-        (api_main.token_digest("first-token-00000001"), "shopper@example.com"), (api_main.token_digest("other-token-00000001"), "other@example.com")]
+        (api_main.token_digest("first-token-00000001"), "shopper@example.com"),
+        (api_main.token_digest("other-token-00000001"), "other@example.com"),
+    ]
 
 
 def test_sweep_sends_one_reminder_per_recipient_per_week_across_stores(client):
@@ -2729,7 +3258,9 @@ def test_unsubscribe_suppresses_email_in_every_store(client):
     assert client.post("/carts/unsubscribe", json={"token": raw}).status_code == 204
     with client.test_session_factory() as db:
         assert db.get(CartReminderSuppression, email_worker.email_hash("Shopper+alias@Example.com")) is not None
-    assert client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item, token="new-cart-0000000001", email="shopper+alias@example.com")).status_code == 204
+    assert (
+        client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item, token="new-cart-0000000001", email="shopper+alias@example.com")).status_code == 204
+    )
     assert [row.store_id for row in saved_carts(client)] == [other["id"]]
     # A suppressed bag that slipped in before the unsubscribe is marked, never mailed.
     with client.test_session_factory() as db:
@@ -2744,14 +3275,20 @@ def test_sweep_caps_reminders_per_owner_per_day_across_stores(client, monkeypatc
     owner = cart_owner(client)
     shops = [store(client, owner), store(client, owner, "Other Shop", "other-shop"), store(client, owner, "Third Shop", "third-shop")]
     for index, shop in enumerate(shops):
-        client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(product(client, owner, shop["slug"]), token=f"cap-cart-00000000{index}", email=f"shopper{index}@example.com"))
+        client.post(
+            f"/stores/{shop['slug']}/carts",
+            json=cart_payload(product(client, owner, shop["slug"]), token=f"cap-cart-00000000{index}", email=f"shopper{index}@example.com"),
+        )
     assert sweep(client, timedelta(hours=5)) == 2 and len(reminders(client)) == 2
     assert sum(row.reminded_at is None for row in saved_carts(client)) == 1
     assert sweep(client, timedelta(hours=6)) == 0
     # A second owner has their own budget.
     other_owner = cart_owner(client, "second-owner@example.com")
     other_shop = store(client, other_owner, "Second Owner", "second-owner")
-    client.post(f"/stores/{other_shop['slug']}/carts", json=cart_payload(product(client, other_owner, other_shop["slug"]), token="cap-cart-000000009", email="other@example.com"))
+    client.post(
+        f"/stores/{other_shop['slug']}/carts",
+        json=cart_payload(product(client, other_owner, other_shop["slug"]), token="cap-cart-000000009", email="other@example.com"),
+    )
     assert sweep(client, timedelta(hours=6)) == 1 and len(reminders(client)) == 3
     # The waiting bag goes out once the owner's budget frees up (bumped so it is not past the 48h cutoff).
     with client.test_session_factory() as db:
@@ -2825,8 +3362,13 @@ def test_store_sets_its_cart_reminder_message(client):
     owner = cart_owner(client)
     shop, other = store(client, owner), store(client, owner, "Other Shop", "other-shop")
     client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(product(client, owner, shop["slug"])))
-    client.post(f"/stores/{other['slug']}/carts", json=cart_payload(product(client, owner, other["slug"]), token="other-cart-00000001", email="other@example.com"))
-    assert set_commerce(client, owner, shop["slug"], cart_reminder_message="  Still thinking it over?\nWe saved your picks.  ")["cart_reminder_message"] == "Still thinking it over?\nWe saved your picks."
+    client.post(
+        f"/stores/{other['slug']}/carts", json=cart_payload(product(client, owner, other["slug"]), token="other-cart-00000001", email="other@example.com")
+    )
+    assert (
+        set_commerce(client, owner, shop["slug"], cart_reminder_message="  Still thinking it over?\nWe saved your picks.  ")["cart_reminder_message"]
+        == "Still thinking it over?\nWe saved your picks."
+    )
     too_long = client.patch(f"/stores/{shop['slug']}/settings", headers=owner, json={"currency": "USD", "cart_reminder_message": "x" * 501})
     assert too_long.status_code == 422
     assert sweep(client, timedelta(hours=5)) == 2
@@ -2905,7 +3447,9 @@ def test_sweep_marks_reminded_without_email_when_product_unpublished(client):
 def test_sweep_skips_deleted_variant_without_crashing(client):
     owner = cart_owner(client)
     shop = store(client, owner)
-    shirt = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Shirt", "price": "20.00", "variants": [{"name": "Small", "inventory": 3}]}).json()
+    shirt = client.post(
+        f"/stores/{shop['slug']}/products", headers=owner, json={"name": "Shirt", "price": "20.00", "variants": [{"name": "Small", "inventory": 3}]}
+    ).json()
     variant_id = shirt["variants"][0]["id"]
     client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(shirt, variant_id=variant_id))
     with client.test_session_factory() as db:
@@ -2938,11 +3482,20 @@ def test_place_order_idempotent_replay_does_not_reprocess_cart(client):
     client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item, token="idem-cart-0000000001"))
     assert sweep(client, timedelta(hours=5)) == 1
     mark_reminders_sent(client)
-    order = {"buyer_name": "Buyer Name", "buyer_email": "shopper@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
-             "items": [{"product_id": item["id"], "quantity": 1}], "cart_token": "idem-cart-0000000001",
-             "idempotency_key": "idem-key-0000000000000001"}
+    order = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "shopper@example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+        "cart_token": "idem-cart-0000000001",
+        "idempotency_key": "idem-key-0000000000000001",
+    }
     first = client.post(f"/stores/{shop['slug']}/orders", json=order)
-    assert first.status_code == 201 and first.json()["message"] == "Order received. The store will contact you to confirm before shipping. Payment is due on delivery."
+    assert (
+        first.status_code == 201
+        and first.json()["message"] == "Order received. The store will contact you to confirm before shipping. Payment is due on delivery."
+    )
     replay = client.post(f"/stores/{shop['slug']}/orders", json=order)
     assert replay.status_code == 201 and replay.json()["message"] == "This order was already received."
     with client.test_session_factory() as db:
@@ -2959,7 +3512,11 @@ def seed_cart_before_insert(monkeypatch, store_id, token, email):
 
     def racing(db, scope, value):
         if scope == "cart-new-email-ip":
-            db.add(AbandonedCart(store_id=store_id, cart_token_hash=api_main.token_digest(token), email=email, email_canon_hash=email_worker.email_hash(email), items="[]"))
+            db.add(
+                AbandonedCart(
+                    store_id=store_id, cart_token_hash=api_main.token_digest(token), email=email, email_canon_hash=email_worker.email_hash(email), items="[]"
+                )
+            )
             db.commit()
         return original(db, scope, value)
 
@@ -2992,8 +3549,14 @@ def test_order_from_another_device_matches_cart_by_email(client):
     item = product(client, owner, shop["slug"], inventory=10)
     client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item))
     assert sweep(client, timedelta(hours=5)) == 1 and len(reminders(client)) == 1
-    order = {"buyer_name": "Buyer Name", "buyer_email": "Shopper+phone@Example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
-             "cart_token": "phone-cart-000000001", "items": [{"product_id": item["id"], "quantity": 1}]}
+    order = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "Shopper+phone@Example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "cart_token": "phone-cart-000000001",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     assert client.post(f"/stores/{shop['slug']}/orders", json=order).status_code == 201
     assert reminders(client) == [] and saved_carts(client)[0].recovered_at is not None
     with client.test_session_factory() as db:
@@ -3023,7 +3586,12 @@ def test_new_cart_emails_are_limited_per_ip_but_bag_edits_are_not(client):
     limited = client.post(path, json=cart_payload(item, token="new-cart-000000009", email="victim9@example.com"))
     assert limited.status_code == 429 and limited.headers["retry-after"] == "86400"
     # Editing an existing bag and re-saving a known email under another token do not create rows, so are not charged.
-    assert client.post(path, json={**cart_payload(item, token="new-cart-000000000", email="victim0@example.com"), "items": [{"product_id": item["id"], "quantity": 3}]}).status_code == 204
+    assert (
+        client.post(
+            path, json={**cart_payload(item, token="new-cart-000000000", email="victim0@example.com"), "items": [{"product_id": item["id"], "quantity": 3}]}
+        ).status_code
+        == 204
+    )
     assert client.post(path, json=cart_payload(item, token="new-cart-000000008", email="victim1@example.com")).status_code == 204
     assert len(saved_carts(client)) == 5
 
@@ -3065,8 +3633,18 @@ def test_only_a_sent_reminder_credits_the_order(client):
     assert all(row.reminded_at is not None for row in saved_carts(client))
     mark_reminders_sent(client)
     order = {"buyer_name": "Buyer Name", "buyer_email": "shopper@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street"}
-    assert client.post(f"/stores/{other['slug']}/orders", json={**order, "cart_token": "other-cart-00000001", "items": [{"product_id": other_item["id"], "quantity": 1}]}).status_code == 201
-    assert client.post(f"/stores/{shop['slug']}/orders", json={**order, "cart_token": "cart-token-0000000001", "items": [{"product_id": item["id"], "quantity": 1}]}).status_code == 201
+    assert (
+        client.post(
+            f"/stores/{other['slug']}/orders", json={**order, "cart_token": "other-cart-00000001", "items": [{"product_id": other_item["id"], "quantity": 1}]}
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            f"/stores/{shop['slug']}/orders", json={**order, "cart_token": "cart-token-0000000001", "items": [{"product_id": item["id"], "quantity": 1}]}
+        ).status_code
+        == 201
+    )
     with client.test_session_factory() as db:
         assert dict(db.execute(select(Order.store_id, Order.recovered_from_reminder)).all()) == {other["id"]: False, shop["id"]: True}
     assert all(row.recovered_at is not None for row in saved_carts(client))
@@ -3120,7 +3698,9 @@ def test_unsubscribe_link_survives_store_deletion(client):
     assert other["id"] in [row.store_id for row in saved_carts(client)]
 
 
-@pytest.mark.skipif(not os.getenv("TEST_DATABASE_URL"), reason="SQLite in this test suite never enables FK enforcement, so ON DELETE CASCADE/SET NULL are no-ops here")
+@pytest.mark.skipif(
+    not os.getenv("TEST_DATABASE_URL"), reason="SQLite in this test suite never enables FK enforcement, so ON DELETE CASCADE/SET NULL are no-ops here"
+)
 def test_store_deletion_cascades_cart_and_nulls_unsubscribe_token_on_postgres(client):
     """abandoned_carts.store_id is ondelete=CASCADE and cart_unsubscribe_tokens.store_id is ondelete=SET NULL;
     a bulk `delete(Store)` (no ORM cascade) only proves those FK actions when the database itself enforces them."""
@@ -3158,8 +3738,14 @@ def test_order_matching_two_carts_by_token_and_email_credits_recovery_once(clien
     # Never swept, so no EmailOutbox row exists for this cart at all: it cannot credit the order by itself.
     client.post(path, json=cart_payload(item, token="token-bbbbbbbbbbbbbb", email="bob@example.com"))
     assert len(saved_carts(client)) == 2
-    order = {"buyer_name": "Buyer Name", "buyer_email": "bob@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
-             "cart_token": "token-aaaaaaaaaaaaaa", "items": [{"product_id": item["id"], "quantity": 1}]}
+    order = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "bob@example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "cart_token": "token-aaaaaaaaaaaaaa",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     assert client.post(f"/stores/{shop['slug']}/orders", json=order).status_code == 201
     assert all(row.recovered_at is not None for row in saved_carts(client))
     with client.test_session_factory() as db:
@@ -3171,9 +3757,13 @@ def test_order_matching_two_carts_by_token_and_email_credits_recovery_once(clien
 def test_sweep_purges_year_old_unsubscribe_tokens_but_keeps_suppressions(client):
     now = datetime.now(timezone.utc)
     with client.test_session_factory() as db:
-        db.add_all([CartUnsubscribeToken(token_hash="a" * 64, email_canon_hash="e" * 64, created_at=now - timedelta(days=366)),
-                    CartUnsubscribeToken(token_hash="b" * 64, email_canon_hash="e" * 64, created_at=now - timedelta(days=364)),
-                    CartReminderSuppression(email_hash="e" * 64)])
+        db.add_all(
+            [
+                CartUnsubscribeToken(token_hash="a" * 64, email_canon_hash="e" * 64, created_at=now - timedelta(days=366)),
+                CartUnsubscribeToken(token_hash="b" * 64, email_canon_hash="e" * 64, created_at=now - timedelta(days=364)),
+                CartReminderSuppression(email_hash="e" * 64),
+            ]
+        )
         db.commit()
     sweep(client, timedelta(0))
     with client.test_session_factory() as db:
@@ -3188,9 +3778,15 @@ def test_idempotent_order_replay_does_not_double_count_recovered_funnel(client):
     client.post(f"/stores/{shop['slug']}/carts", json=cart_payload(item, token="replay-cart-000000001"))
     assert sweep(client, timedelta(hours=5)) == 1
     mark_reminders_sent(client)
-    order = {"buyer_name": "Buyer Name", "buyer_email": "shopper@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
-             "cart_token": "replay-cart-000000001", "idempotency_key": "replay-key-0000000001",
-             "items": [{"product_id": item["id"], "quantity": 1}]}
+    order = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "shopper@example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "cart_token": "replay-cart-000000001",
+        "idempotency_key": "replay-key-0000000001",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     first = client.post(f"/stores/{shop['slug']}/orders", json=order)
     assert first.status_code == 201, first.text
     assert client.get(f"/stores/{shop['slug']}/analytics", headers=owner).json()["funnel"]["recovered_orders"] == 1
@@ -3204,14 +3800,25 @@ def test_idempotent_order_replay_does_not_double_count_recovered_funnel(client):
 
 
 def order_as(client, slug, product_id, email, quantity=1):
-    result = client.post(f"/stores/{slug}/orders", json={"buyer_name": "Buyer Name", "buyer_email": email, "buyer_phone": "+923000000001", "delivery_address": "9 Main Street", "items": [{"product_id": product_id, "quantity": quantity}]})
+    result = client.post(
+        f"/stores/{slug}/orders",
+        json={
+            "buyer_name": "Buyer Name",
+            "buyer_email": email,
+            "buyer_phone": "+923000000001",
+            "delivery_address": "9 Main Street",
+            "items": [{"product_id": product_id, "quantity": quantity}],
+        },
+    )
     assert result.status_code == 201, result.text
     return result.json()["order_number"]
 
 
 def history_messages(client, email):
     with client.test_session_factory() as db:
-        return db.scalars(select(EmailOutbox).where(EmailOutbox.event_key.like("order-history:%"), EmailOutbox.recipient == email).order_by(EmailOutbox.id.desc())).all()
+        return db.scalars(
+            select(EmailOutbox).where(EmailOutbox.event_key.like("order-history:%"), EmailOutbox.recipient == email).order_by(EmailOutbox.id.desc())
+        ).all()
 
 
 def history_token(client, email):
@@ -3397,10 +4004,16 @@ def test_product_share_page_uses_lowest_buyable_price_in_offers_and_meta(client,
     shop = store(client, owner)
     # The dearest variant is listed first and the 25.00 base price is not buyable at all once variants
     # exist, so only the lowest variant price is a price a shopper can pay.
-    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
-        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
-        "variants": [{"name": "Large", "price": "30.00", "inventory": 1}, {"name": "Small", "price": "20.00", "inventory": 2}],
-    })
+    created = client.post(
+        f"/stores/{shop['slug']}/products",
+        headers=owner,
+        json={
+            "name": "Cotton shirt",
+            "price": "25.00",
+            "inventory": 0,
+            "variants": [{"name": "Large", "price": "30.00", "inventory": 1}, {"name": "Small", "price": "20.00", "inventory": 2}],
+        },
+    )
     assert created.status_code == 201, created.text
     body = client.get(f"/stores/{shop['slug']}/products/{created.json()['id']}/share").text
     assert '<meta property="product:price:amount" content="20.00">' in body
@@ -3411,10 +4024,16 @@ def test_product_share_page_uses_lowest_buyable_price_in_offers_and_meta(client,
 def test_product_share_page_falls_back_to_base_price_for_a_variant_without_one(client):
     owner = merchant(client)
     shop = store(client, owner)
-    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
-        "name": "Cotton shirt", "price": "12.00", "inventory": 0,
-        "variants": [{"name": "Large", "price": "30.00", "inventory": 1}, {"name": "Plain", "inventory": 2}],
-    })
+    created = client.post(
+        f"/stores/{shop['slug']}/products",
+        headers=owner,
+        json={
+            "name": "Cotton shirt",
+            "price": "12.00",
+            "inventory": 0,
+            "variants": [{"name": "Large", "price": "30.00", "inventory": 1}, {"name": "Plain", "inventory": 2}],
+        },
+    )
     assert created.status_code == 201, created.text
     body = client.get(f"/stores/{shop['slug']}/products/{created.json()['id']}/share").text
     assert '<meta property="product:price:amount" content="12.00">' in body
@@ -3554,6 +4173,7 @@ def test_catalog_filters_q_category_and_in_stock(client):
     scarf = add_product(client, owner, shop["slug"], name="wool scarf", description="soft linen blend", category="wear")
     shirt = add_product(client, owner, shop["slug"], name="cotton shirt", category="wear", inventory=0, variants=[{"name": "small", "inventory": 3}])
     add_product(client, owner, shop["slug"], name="clearance coat", category="clearance", published=False)
+
     def ids(**params):
         return {item["id"] for item in catalog(client, shop["slug"], **params)["items"]}
 
@@ -3573,8 +4193,9 @@ def test_catalog_in_stock_ignores_base_inventory_when_variants_sold_out(client):
     owner = merchant(client)
     shop = store(client, owner)
     # Checkout requires a variant once a product has any, so its base inventory can never sell.
-    socks = add_product(client, owner, shop["slug"], name="wool socks", inventory=5,
-                        variants=[{"name": "small", "inventory": 0}, {"name": "large", "inventory": 0}])
+    socks = add_product(
+        client, owner, shop["slug"], name="wool socks", inventory=5, variants=[{"name": "small", "inventory": 0}, {"name": "large", "inventory": 0}]
+    )
     assert catalog(client, shop["slug"], in_stock="true")["items"] == []
     assert [item["id"] for item in catalog(client, shop["slug"])["items"]] == [socks["id"]]
 
@@ -3585,6 +4206,7 @@ def test_catalog_sorts_by_name_and_price(client):
     b = add_product(client, owner, shop["slug"], name="beta", price="5.00")
     a = add_product(client, owner, shop["slug"], name="alpha", price="9.00")
     b2 = add_product(client, owner, shop["slug"], name="beta", price="5.00")
+
     def order(sort):
         return [item["id"] for item in catalog(client, shop["slug"], sort=sort)["items"]]
 
@@ -3599,13 +4221,24 @@ def test_catalog_price_sort_uses_lowest_variant_price(client):
     shop = store(client, owner)
     # A shop whose base prices are placeholders and whose variants carry the real ones. Sorting on the
     # base price alone would read 1/2/3 and put these in exactly the wrong order.
-    dear = add_product(client, owner, shop["slug"], name="dear rug", price="1.00",
-                       variants=[{"name": "Large", "price": "90.00", "inventory": 2}, {"name": "Small", "price": "80.00", "inventory": 2}])
-    cheap = add_product(client, owner, shop["slug"], name="cheap cup", price="2.00",
-                        variants=[{"name": "Plain", "price": "5.00", "inventory": 2}])
+    dear = add_product(
+        client,
+        owner,
+        shop["slug"],
+        name="dear rug",
+        price="1.00",
+        variants=[{"name": "Large", "price": "90.00", "inventory": 2}, {"name": "Small", "price": "80.00", "inventory": 2}],
+    )
+    cheap = add_product(client, owner, shop["slug"], name="cheap cup", price="2.00", variants=[{"name": "Plain", "price": "5.00", "inventory": 2}])
     # No price of its own, so this variant sells at the 3.00 base price.
-    mid = add_product(client, owner, shop["slug"], name="mid mug", price="30.00",
-                      variants=[{"name": "Default", "inventory": 2}, {"name": "Gift boxed", "price": "44.00", "inventory": 2}])
+    mid = add_product(
+        client,
+        owner,
+        shop["slug"],
+        name="mid mug",
+        price="30.00",
+        variants=[{"name": "Default", "inventory": 2}, {"name": "Gift boxed", "price": "44.00", "inventory": 2}],
+    )
     plain = add_product(client, owner, shop["slug"], name="plain plate", price="20.00")
 
     def order(sort):
@@ -3624,8 +4257,10 @@ def test_catalog_price_sort_pages_without_repeats_or_gaps(client):
     owner = merchant(client)
     shop = store(client, owner)
     # Two products share a lowest price, so the id tie-break is what keeps paging stable.
-    made = [add_product(client, owner, shop["slug"], name=f"item {n}", price="7.00",
-                        variants=[{"name": "One", "price": "7.00", "inventory": 1}])["id"] for n in range(5)]
+    made = [
+        add_product(client, owner, shop["slug"], name=f"item {n}", price="7.00", variants=[{"name": "One", "price": "7.00", "inventory": 1}])["id"]
+        for n in range(5)
+    ]
     seen, offset = [], 0
     while offset is not None:
         page = catalog(client, shop["slug"], sort="price", limit=2, offset=offset)
@@ -3668,9 +4303,19 @@ def test_catalog_pagination_boundaries(client):
     assert seen == made
     assert catalog(client, shop["slug"], sort="price", limit=5)["next_offset"] is None
     path = f"/stores/{shop['slug']}/catalog"
-    for params in ({"offset": 2}, {"sort": "price", "before_id": 3}, {"sort": "name", "offset": 5001}, {"sort": "name", "offset": -1},
-                   {"limit": 0}, {"sort": "price", "limit": 0}, {"limit": 201}, {"sort": "price", "limit": 201}, {"sort": "name", "limit": 201},
-                   {"sort": "bogus"}, {"ids": list(range(1, 202))}):
+    for params in (
+        {"offset": 2},
+        {"sort": "price", "before_id": 3},
+        {"sort": "name", "offset": 5001},
+        {"sort": "name", "offset": -1},
+        {"limit": 0},
+        {"sort": "price", "limit": 0},
+        {"limit": 201},
+        {"sort": "price", "limit": 201},
+        {"sort": "name", "limit": 201},
+        {"sort": "bogus"},
+        {"ids": list(range(1, 202))},
+    ):
         assert client.get(path, params=params).status_code == 422, params
 
 
@@ -3681,8 +4326,15 @@ def test_catalog_filters_by_price_range(client):
     mid = add_product(client, owner, shop["slug"], name="mid mug", price="15.00")
     dear = add_product(client, owner, shop["slug"], name="dear vase", price="50.00")
     # A variant priced inside the range pulls the product in even though its base price sits outside.
-    tote = add_product(client, owner, shop["slug"], name="linen tote", price="99.00",
-                       variants=[{"name": "small", "price": "12.00", "inventory": 1}, {"name": "large", "inventory": 1}])
+    tote = add_product(
+        client,
+        owner,
+        shop["slug"],
+        name="linen tote",
+        price="99.00",
+        variants=[{"name": "small", "price": "12.00", "inventory": 1}, {"name": "large", "inventory": 1}],
+    )
+
     def ids(**params):
         return {item["id"] for item in catalog(client, shop["slug"], **params)["items"]}
 
@@ -3705,6 +4357,7 @@ def test_catalog_filters_by_variant_option(client):
     socks = add_product(client, owner, shop["slug"], name="wool socks", variants=[{"name": "large", "inventory": 2}])
     add_product(client, owner, shop["slug"], name="plain cup")
     add_product(client, owner, shop["slug"], name="hidden hat", published=False, variants=[{"name": "tiny", "inventory": 1}])
+
     def ids(**params):
         return {item["id"] for item in catalog(client, shop["slug"], **params)["items"]}
 
@@ -3727,8 +4380,7 @@ def test_catalog_tenant_isolation(client):
     shop = store(client, owner)
     other_shop = store(client, stranger, "Other Goods", "other-goods")
     mine = add_product(client, owner, shop["slug"], name="linen tote")
-    theirs = add_product(client, stranger, other_shop["slug"], name="linen tote", price="77.00",
-                         variants=[{"name": "unique-option", "inventory": 1}])
+    theirs = add_product(client, stranger, other_shop["slug"], name="linen tote", price="77.00", variants=[{"name": "unique-option", "inventory": 1}])
     assert [item["id"] for item in catalog(client, shop["slug"], ids=[mine["id"], theirs["id"]])["items"]] == [mine["id"]]
     # Every discovery filter stays inside the tenant: the neighbour's price, option and name never match here.
     for params in ({"min_price": 70}, {"option": "unique-option"}, {"q": "linen", "min_price": 70}):
@@ -3744,13 +4396,17 @@ def test_catalog_page_query_count_is_flat_as_the_catalog_grows(client):
     owner = merchant(client)
     shop = store(client, owner)
     for n in range(40):
-        add_product(client, owner, shop["slug"], name=f"item {n}", price=f"{n + 1}.00",
-                    variants=[{"name": "small", "inventory": 1}, {"name": "large", "inventory": 1}])
+        add_product(
+            client, owner, shop["slug"], name=f"item {n}", price=f"{n + 1}.00", variants=[{"name": "small", "inventory": 1}, {"name": "large", "inventory": 1}]
+        )
     from database import engine
     from sqlalchemy import event
+
     counts = []
+
     def count(*args):
         counts.append(1)
+
     event.listen(engine, "before_cursor_execute", count)
     try:
         counts.clear()
@@ -3778,8 +4434,13 @@ def test_catalog_ids_returns_cart_products_beyond_first_page(client):
 
 
 def completed_order(client, owner, slug, item, statuses=("confirmed", "packed", "shipped", "completed"), buyer_name="Buyer Name"):
-    buyer = {"buyer_name": buyer_name, "buyer_email": "buyer@example.com", "buyer_phone": "555-0100",
-             "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}
+    buyer = {
+        "buyer_name": buyer_name,
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "555-0100",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     created = client.post(f"/stores/{slug}/orders", json=buyer)
     assert created.status_code == 201, created.text
     number = created.json()["order_number"]
@@ -3789,8 +4450,15 @@ def completed_order(client, owner, slug, item, statuses=("confirmed", "packed", 
 
 
 def review(client, slug, number, buyer, product_id, **overrides):
-    body = {"order_number": number, "email": buyer["buyer_email"], "phone": buyer["buyer_phone"],
-            "product_id": product_id, "rating": 4, "text": "Sturdy and well made.", **overrides}
+    body = {
+        "order_number": number,
+        "email": buyer["buyer_email"],
+        "phone": buyer["buyer_phone"],
+        "product_id": product_id,
+        "rating": 4,
+        "text": "Sturdy and well made.",
+        **overrides,
+    }
     return client.post(f"/stores/{slug}/reviews", json=body)
 
 
@@ -3814,7 +4482,12 @@ def test_review_wrong_phone_rejected_and_counts_toward_lookup_limit(client):
     assert track.status_code == 404  # tenth attempt, shared with order tracking
     limited = review(client, shop["slug"], number, buyer, item["id"])
     assert limited.status_code == 429 and limited.headers["retry-after"] == "900"
-    assert client.get(f"/stores/{shop['slug']}/orders/track", params={"order_number": number, "email": buyer["buyer_email"], "phone": buyer["buyer_phone"]}).status_code == 429
+    assert (
+        client.get(
+            f"/stores/{shop['slug']}/orders/track", params={"order_number": number, "email": buyer["buyer_email"], "phone": buyer["buyer_phone"]}
+        ).status_code
+        == 429
+    )
 
 
 def test_review_for_product_not_in_order_rejected(client):
@@ -4015,10 +4688,18 @@ def pending_review_fields(client, owner, slug, field):
 def test_display_name_uses_first_word_or_customer_for_risky_names(client):
     owner = merchant(client)
     shop = store(client, owner)
-    cases = {"Solo": "Solo", "Ana Lopez": "Ana", "Abcdefghijklmnopqrst X": "Abcdefghijklmnopqrst",
-             "Supercalifragilisticexpialidocioussupercalifr": "Customer",  # single 45-char word
-             "ana@example.com Lopez": "Customer", "Agent007 Bond": "Customer",
-             '"onfocus=x Lopez': "Customer", "<b> Lopez": "Customer", "O'Brien Kelly": "O'Brien", "Anne-Marie Lopez": "Anne-Marie"}
+    cases = {
+        "Solo": "Solo",
+        "Ana Lopez": "Ana",
+        "Abcdefghijklmnopqrst X": "Abcdefghijklmnopqrst",
+        "Supercalifragilisticexpialidocioussupercalifr": "Customer",  # single 45-char word
+        "ana@example.com Lopez": "Customer",
+        "Agent007 Bond": "Customer",
+        '"onfocus=x Lopez': "Customer",
+        "<b> Lopez": "Customer",
+        "O'Brien Kelly": "O'Brien",
+        "Anne-Marie Lopez": "Anne-Marie",
+    }
     item = product(client, owner, shop["slug"], inventory=len(cases))
     for buyer_name, expected in cases.items():
         number, buyer = completed_order(client, owner, shop["slug"], item, buyer_name=buyer_name)
@@ -4161,8 +4842,7 @@ def test_review_reply_is_tenant_scoped_and_needs_message_permission(client):
     assert client.put(f"/stores/{shop['slug']}/reviews/{review_id}/reply", json=body, headers=stranger).status_code == 404
     assert client.put(f"/stores/other-shop/reviews/{review_id}/reply", json=body, headers=stranger).status_code == 404
     staff = merchant(client, "packer@example.com")
-    assert client.post(f"/stores/{shop['slug']}/team", headers=owner,
-                       json={"email": "packer@example.com", "role": "fulfillment"}).status_code == 201
+    assert client.post(f"/stores/{shop['slug']}/team", headers=owner, json={"email": "packer@example.com", "role": "fulfillment"}).status_code == 201
     verify_email(client, staff)
     assert client.put(f"/stores/{shop['slug']}/reviews/{review_id}/reply", json=body, headers=staff).status_code == 404
     with client.test_session_factory() as db:
@@ -4189,8 +4869,10 @@ def test_buyer_can_cancel_only_their_unconfirmed_unpaid_order_and_stock_returns(
     shop = store(client, owner)
     item = product(client, owner, shop["slug"], inventory=3)
     first, second = buy(client, shop["slug"], item["id"], 2, 1), buy(client, shop["slug"], item["id"], 1, 2)
+
     def cancel(number, n, **extra):
         return client.post(f"/stores/{shop['slug']}/orders/{number}/cancel", json={"email": f"buyer{n}@example.com", "phone": "+923000000001", **extra})
+
     # Wrong buyer and other tenants get the same 404 as an unknown order.
     assert cancel(first, 2).status_code == 404
     other = merchant(client, "other@example.com")
@@ -4240,13 +4922,13 @@ def test_returns_switch_reopens_the_saved_window(client, returns_on):
 
 
 def request_return(client, slug, number, buyer, **extra):
-    return client.post(f"/stores/{slug}/orders/{number}/return",
-                       json={"email": buyer["buyer_email"], "phone": buyer["buyer_phone"], "reason": "damaged", **extra})
+    return client.post(
+        f"/stores/{slug}/orders/{number}/return", json={"email": buyer["buyer_email"], "phone": buyer["buyer_phone"], "reason": "damaged", **extra}
+    )
 
 
 def track(client, slug, number, buyer):
-    result = client.get(f"/stores/{slug}/orders/track",
-                        params={"order_number": number, "email": buyer["buyer_email"], "phone": buyer["buyer_phone"]})
+    result = client.get(f"/stores/{slug}/orders/track", params={"order_number": number, "email": buyer["buyer_email"], "phone": buyer["buyer_phone"]})
     assert result.status_code == 200, result.text
     return result.json()
 
@@ -4337,7 +5019,12 @@ def test_merchant_approves_a_return_restocks_once_and_moves_the_refund_on_its_ow
     with client.test_session_factory() as db:
         assert db.scalar(select(func.count(InventoryAdjustment.id)).where(InventoryAdjustment.reason == "return")) == 1
         assert list(db.scalars(select(AuditLog.action).where(AuditLog.action.like("return.%")).order_by(AuditLog.id))) == [
-            "return.requested", "return.approved", "return.restocked", "return.refund_pending", "return.refund_refunded"]
+            "return.requested",
+            "return.approved",
+            "return.restocked",
+            "return.refund_pending",
+            "return.refund_refunded",
+        ]
         assert db.scalar(select(func.count(EmailOutbox.id)).where(EmailOutbox.event_key.like(f"return:{return_id}:%"))) == 3
 
 
@@ -4359,6 +5046,7 @@ def test_a_rejected_return_neither_restocks_nor_refunds(client, returns_on):
 def test_unhandled_error_is_logged_with_route_and_request_id_but_no_pii(client, monkeypatch, caplog):
     owner = merchant(client)
     slug = store(client, owner)["slug"]
+
     def boom(slug, db):
         # The exception text carries buyer data on purpose: nothing from it may reach the log line.
         raise RuntimeError("buyer@example.com +923000000001 9 Main Street")
@@ -4393,8 +5081,14 @@ def test_email_failures_log_retries_then_the_give_up_without_the_recipient(clien
     monkeypatch.setattr(email_worker, "send_email", mock.Mock(side_effect=RuntimeError("550 shopper@example.com rejected")))
     with client.test_session_factory() as db:
         # The invite key embeds the invited address, the worst case for an event key in a log line.
-        db.add(EmailOutbox(event_key="team:1:shopper@example.com:manager", recipient="shopper@example.com",
-                           subject="You were added", body="Sign in to help manage the shop."))
+        db.add(
+            EmailOutbox(
+                event_key="team:1:shopper@example.com:manager",
+                recipient="shopper@example.com",
+                subject="You were added",
+                body="Sign in to help manage the shop.",
+            )
+        )
         db.commit()
     with caplog.at_level(logging.WARNING, logger="marketday.email"):
         assert email_worker.deliver_one() is True
@@ -4417,25 +5111,43 @@ def test_worker_purge_drops_old_events_and_stale_throttle_rows_but_keeps_recent_
     shop = store(client, owner)
     item = product(client, owner, shop["slug"])
     assert client.post(f"/stores/{shop['slug']}/events", json={"session_id": "session-0001", "event_type": "store_view"}).status_code == 204
-    order = client.post(f"/stores/{shop['slug']}/orders", json={"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "555-0100",
-                                                               "delivery_address": "9 Main Street", "items": [{"product_id": item["id"], "quantity": 1}]}).json()
-    started = client.post(f"/stores/{shop['slug']}/conversations", json={"order_number": order["order_number"], "email": "buyer@example.com",
-                                                                        "phone": "555-0100", "message": "When does it ship?"})
+    order = client.post(
+        f"/stores/{shop['slug']}/orders",
+        json={
+            "buyer_name": "Buyer Name",
+            "buyer_email": "buyer@example.com",
+            "buyer_phone": "555-0100",
+            "delivery_address": "9 Main Street",
+            "items": [{"product_id": item["id"], "quantity": 1}],
+        },
+    ).json()
+    started = client.post(
+        f"/stores/{shop['slug']}/conversations",
+        json={"order_number": order["order_number"], "email": "buyer@example.com", "phone": "555-0100", "message": "When does it ship?"},
+    )
     assert started.status_code == 201, started.text
     now = datetime.now(timezone.utc)
     fresh = now - timedelta(minutes=5)
     with client.test_session_factory() as db:
         store_id = db.scalar(select(Store.id).where(Store.slug == shop["slug"]))
-        db.add_all([
-            StorefrontEvent(store_id=store_id, session_id="old-tab", event_type="store_view", created_at=now - email_worker.EVENT_RETENTION - timedelta(days=1)),
-            StorefrontEvent(store_id=store_id, session_id="old-tab", event_type="store_view", created_at=now - email_worker.EVENT_RETENTION + timedelta(days=1)),
-            AuthAttempt(key_hash="a" * 64, attempted_at=now - timedelta(days=2)),
-            AuthAttempt(key_hash="b" * 64, attempted_at=fresh),
-            OrderLookupAttempt(store_id=store_id, client_hash="c" * 64, attempted_at=now - timedelta(days=2)),
-            OrderLookupAttempt(store_id=store_id, client_hash="d" * 64, attempted_at=fresh),
-            CallSignal(conversation_id=started.json()["conversation_id"], call_id="call-old", sender="customer", payload="{}", created_at=now - timedelta(hours=3)),
-            CallSignal(conversation_id=started.json()["conversation_id"], call_id="call-new", sender="customer", payload="{}", created_at=fresh),
-        ])
+        db.add_all(
+            [
+                StorefrontEvent(
+                    store_id=store_id, session_id="old-tab", event_type="store_view", created_at=now - email_worker.EVENT_RETENTION - timedelta(days=1)
+                ),
+                StorefrontEvent(
+                    store_id=store_id, session_id="old-tab", event_type="store_view", created_at=now - email_worker.EVENT_RETENTION + timedelta(days=1)
+                ),
+                AuthAttempt(key_hash="a" * 64, attempted_at=now - timedelta(days=2)),
+                AuthAttempt(key_hash="b" * 64, attempted_at=fresh),
+                OrderLookupAttempt(store_id=store_id, client_hash="c" * 64, attempted_at=now - timedelta(days=2)),
+                OrderLookupAttempt(store_id=store_id, client_hash="d" * 64, attempted_at=fresh),
+                CallSignal(
+                    conversation_id=started.json()["conversation_id"], call_id="call-old", sender="customer", payload="{}", created_at=now - timedelta(hours=3)
+                ),
+                CallSignal(conversation_id=started.json()["conversation_id"], call_id="call-new", sender="customer", payload="{}", created_at=fresh),
+            ]
+        )
         db.commit()
     analytics = f"/stores/{shop['slug']}/analytics"
     window = {"start_date": (now - email_worker.EVENT_RETENTION).date().isoformat()}
@@ -4448,7 +5160,9 @@ def test_worker_purge_drops_old_events_and_stale_throttle_rows_but_keeps_recent_
         assert purged == {"storefront_events": 1, "auth_attempts": 1, "order_lookup_attempts": 1, "call_signals": 1}
         # Registering the owner and tracking the order write their own fresh throttle rows, so check membership, not the whole table.
         assert "b" * 64 in set(db.scalars(select(AuthAttempt.key_hash)).all()) and "a" * 64 not in set(db.scalars(select(AuthAttempt.key_hash)).all())
-        assert "d" * 64 in set(db.scalars(select(OrderLookupAttempt.client_hash)).all()) and "c" * 64 not in set(db.scalars(select(OrderLookupAttempt.client_hash)).all())
+        assert "d" * 64 in set(db.scalars(select(OrderLookupAttempt.client_hash)).all()) and "c" * 64 not in set(
+            db.scalars(select(OrderLookupAttempt.client_hash)).all()
+        )
         assert db.scalars(select(CallSignal.call_id)).all() == ["call-new"]
         assert not any(email_worker.purge_stale_rows(db, now).values())
     # Only rows older than the reporting window went, so the last 180 days of funnel counts are untouched.
@@ -4458,8 +5172,21 @@ def test_worker_purge_drops_old_events_and_stale_throttle_rows_but_keeps_recent_
 
 STRUCTURED = {"country": " pk ", "region": "Sindh", "city": "Karachi", "postal_code": "75500"}
 ADDRESS_PARTS = ("country", "region", "city", "postal_code")
-RECEIPT_KEYS = {"order_number", "status", "subtotal", "shipping", "tax", "discount", "total", "currency", "payment_method",
-                "payment_status", "advance_due", "advance_instructions", "message"}
+RECEIPT_KEYS = {
+    "order_number",
+    "status",
+    "subtotal",
+    "shipping",
+    "tax",
+    "discount",
+    "total",
+    "currency",
+    "payment_method",
+    "payment_status",
+    "advance_due",
+    "advance_instructions",
+    "message",
+}
 
 
 def merchant_order(client, owner, slug, order_number):
@@ -4496,8 +5223,13 @@ def test_checkout_rejects_bad_country_and_postal_code(client):
     owner = merchant(client)
     shop = store(client, owner)
     item = product(client, owner, shop["slug"])
-    base = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
-            "items": [{"product_id": item["id"], "quantity": 1}]}
+    base = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     url = f"/stores/{shop['slug']}/orders"
     for country in ("Pakistan", "P1", "PKR", "ß"):  # "ß" would upper-case to a valid-looking "SS"
         assert client.post(url, json={**base, "country": country}).status_code == 422, country
@@ -4516,10 +5248,10 @@ def test_orders_csv_export_includes_structured_address(client):
     without = checkout(client, shop["slug"], item["id"])["order_number"]
     header, *rows = list(csv.reader(io.StringIO(client.get(f"/stores/{shop['slug']}/exports/orders.csv", headers=owner).text.lstrip("﻿"))))
     start = header.index("delivery_address") + 1
-    assert header[start:start + 4] == list(ADDRESS_PARTS)
+    assert header[start : start + 4] == list(ADDRESS_PARTS)
     by_number = {row[0]: row for row in rows}
-    assert by_number[with_parts][start:start + 4] == ["PK", "Sindh", "Karachi", "75500"]
-    assert by_number[without][start:start + 4] == ["", "", "", ""]
+    assert by_number[with_parts][start : start + 4] == ["PK", "Sindh", "Karachi", "75500"]
+    assert by_number[without][start : start + 4] == ["", "", "", ""]
 
 
 def test_order_tracking_and_buyer_history_still_omit_address(client):
@@ -4540,8 +5272,13 @@ def test_checkout_address_parts_reject_wrong_type_and_over_length(client):
     owner = merchant(client)
     shop = store(client, owner)
     item = product(client, owner, shop["slug"])  # default inventory is 4: two 201s below plus two rejected 422s
-    base = {"buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
-            "items": [{"product_id": item["id"], "quantity": 1}]}
+    base = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "buyer@example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": item["id"], "quantity": 1}],
+    }
     url = f"/stores/{shop['slug']}/orders"
     assert client.post(url, json={**base, "country": 92}).status_code == 422  # a number must not be coerced or crash the handler
     assert client.post(url, json={**base, "region": ["Sindh"]}).status_code == 422
@@ -4622,8 +5359,10 @@ def test_only_owner_and_manager_can_mark_rto(client):
     with client.test_session_factory() as db:
         assert db.scalar(select(Order.status).where(Order.order_number == number)) == "shipped"
         assert db.get(Product, item["id"]).inventory == 9
+
     def status_changes():
         return [row["action"] for row in client.get(f"/stores/{slug}/audit-logs", headers=owner).json()].count("order.status_changed")
+
     before = status_changes()
     assert client.patch(f"{path}?status=returned_to_origin", headers=manager).status_code == 200
     assert status_changes() == before + 1  # the RTO move itself is audited
@@ -4648,7 +5387,14 @@ def test_rto_payment_status_mirrors_cancel_and_sends_no_buyer_email(client):
     with client.test_session_factory() as db:
         for n in (number, cod):
             assert db.scalar(select(EmailOutbox).where(EmailOutbox.event_key == f"order:{n}:status:returned_to_origin")) is None
-            assert db.scalar(select(Notification).where(Notification.body == "Parcel returned by the courier; stock put back.", Notification.title == f"Order #{n} updated")) is not None
+            assert (
+                db.scalar(
+                    select(Notification).where(
+                        Notification.body == "Parcel returned by the courier; stock put back.", Notification.title == f"Order #{n} updated"
+                    )
+                )
+                is not None
+            )
 
 
 def test_analytics_excludes_rto_and_reports_rate(client):
@@ -4702,10 +5448,16 @@ def test_rto_order_cannot_be_marked_paid(client):
 def test_rto_restocks_the_selected_variant(client):
     owner = merchant(client)
     shop = store(client, owner)
-    created = client.post(f"/stores/{shop['slug']}/products", headers=owner, json={
-        "name": "Cotton shirt", "price": "25.00", "inventory": 0,
-        "variants": [{"name": "Small", "inventory": 3}],
-    }).json()
+    created = client.post(
+        f"/stores/{shop['slug']}/products",
+        headers=owner,
+        json={
+            "name": "Cotton shirt",
+            "price": "25.00",
+            "inventory": 0,
+            "variants": [{"name": "Small", "inventory": 3}],
+        },
+    ).json()
     small = created["variants"][0]
     number = buy(client, shop["slug"], created["id"], 2, 1, variant_id=small["id"])
     for status in ("confirmed", "packed", "shipped", "returned_to_origin"):
@@ -4761,3 +5513,56 @@ def test_request_completion_is_logged_with_route_template_and_no_query_string(cl
     assert "request method=GET route=/health status=200" in caplog.text
     assert f"request_id={response.headers['X-Request-Id']}" in caplog.text
     assert "buyer@example.com" not in caplog.text
+
+
+def test_orders_csv_export_streams_every_order_once_in_order(client, monkeypatch):
+    owner = merchant(client)
+    shop = store(client, owner)
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with client.test_session_factory() as db:
+        for n in range(23):
+            # Three orders share each timestamp, so a page boundary falls between equal created_at values.
+            db.add(
+                Order(
+                    store_id=shop["id"],
+                    order_number=f"ORD-{n:03}",
+                    idempotency_key=f"key-{n}",
+                    buyer_name="Zoë",
+                    buyer_email="b@example.com",
+                    buyer_phone="555",
+                    delivery_address="1 Road",
+                    currency="USD",
+                    subtotal=10,
+                    shipping=0,
+                    tax=0,
+                    total=10,
+                    created_at=base + timedelta(minutes=n // 3),
+                    items=[OrderItem(product_name=f"Item {n}", unit_price=5, quantity=1), OrderItem(product_name="Extra", unit_price=5, quantity=1)],
+                )
+            )
+            db.flush()
+        db.commit()
+    url = f"/stores/{shop['slug']}/exports/orders.csv"
+    whole = client.get(url, headers=owner)
+    chunks = []
+    monkeypatch.setattr("routers.orders.ORDER_EXPORT_CHUNK", 5)
+    real = api_main.csv_text
+    monkeypatch.setattr(api_main, "csv_text", lambda rows: chunks.append(len(rows)) or real(rows))
+    chunked = client.get(url, headers=owner)
+    assert chunked.content == whole.content and whole.content.startswith(b"\xef\xbb\xbforder_number,")
+    assert chunks == [6, 5, 5, 5, 3]
+    rows = list(csv.DictReader(io.StringIO(chunked.text.lstrip("\ufeff"))))
+    assert [row["order_number"] for row in rows] == [f"ORD-{n:03}" for n in reversed(range(23))]
+    assert rows[0]["items"] == "Item 22 x1; Extra x1" and rows[0]["buyer_name"] == "Zoë"
+    # An exact multiple of the chunk size must not add a blank or repeated chunk of rows.
+    monkeypatch.setattr("routers.orders.ORDER_EXPORT_CHUNK", 23)
+    assert client.get(url, headers=owner).content == whole.content
+    with client.test_session_factory() as db:
+        assert set(db.scalars(select(AuditLog.resource_id).where(AuditLog.action == "data.exported"))) == {"23"}
+
+
+def test_orders_csv_export_of_an_empty_shop_is_just_the_header(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    lines = client.get(f"/stores/{shop['slug']}/exports/orders.csv", headers=owner).text.splitlines()
+    assert len(lines) == 1 and lines[0].startswith("\ufefforder_number,")

@@ -1,4 +1,5 @@
 """Regressions found by an adversarial review of the API."""
+
 import itertools
 from datetime import datetime, timedelta, timezone
 
@@ -15,8 +16,9 @@ from test_platform_admin import admin, suspend  # noqa: F401
 
 
 def start_chat(client, slug, order_number, text="Hello"):
-    started = client.post(f"/stores/{slug}/conversations", json={
-        "order_number": order_number, "email": "buyer@example.com", "phone": "+923000000001", "message": text})
+    started = client.post(
+        f"/stores/{slug}/conversations", json={"order_number": order_number, "email": "buyer@example.com", "phone": "+923000000001", "message": text}
+    )
     assert started.status_code == 201, started.text
     data = started.json()
     return f"/stores/{slug}/conversations/{data['conversation_id']}", {"X-Conversation-Token": data["access_token"]}
@@ -68,6 +70,7 @@ def test_team_member_can_be_invited_again(client, shop):
     def mails():
         with client.test_session_factory() as db:
             return len(db.scalars(select(EmailOutbox.id).where(EmailOutbox.recipient == invite["email"])).all())
+
     first = client.post(f"/stores/{slug}/team", headers=owner, json=invite)
     assert first.status_code == 201 and mails() == 1
     assert client.post(f"/stores/{slug}/team", headers=owner, json=invite).status_code == 201
@@ -102,11 +105,19 @@ def test_image_links_with_non_ascii_paths_are_fetched(image_host, monkeypatch): 
 
 def test_long_product_and_option_names_fit_the_order_line(client, shop):
     owner, slug, _ = shop
-    created = client.post(f"/stores/{slug}/products", headers=owner, json={
-        "name": "P" * 120, "price": "5.00", "variants": [{"name": "V" * 80, "inventory": 3}]}).json()
-    order = client.post(f"/stores/{slug}/orders", json={
-        "buyer_name": "Buyer Name", "buyer_email": "buyer@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
-        "items": [{"product_id": created["id"], "variant_id": created["variants"][0]["id"], "quantity": 1}]})
+    created = client.post(
+        f"/stores/{slug}/products", headers=owner, json={"name": "P" * 120, "price": "5.00", "variants": [{"name": "V" * 80, "inventory": 3}]}
+    ).json()
+    order = client.post(
+        f"/stores/{slug}/orders",
+        json={
+            "buyer_name": "Buyer Name",
+            "buyer_email": "buyer@example.com",
+            "buyer_phone": "+923000000001",
+            "delivery_address": "9 Main Street",
+            "items": [{"product_id": created["id"], "variant_id": created["variants"][0]["id"], "quantity": 1}],
+        },
+    )
     assert order.status_code == 201, order.text
     with client.test_session_factory() as db:
         name = db.scalar(select(OrderItem.product_name).where(OrderItem.product_id == created["id"]))
@@ -129,6 +140,7 @@ def test_option_skus_may_be_blank_or_swapped_but_not_shared(client, shop):
 
     def save(*variants):
         return client.put(path, headers=owner, json={**body, "variants": [{"name": name, "sku": sku} for name, sku in variants]})
+
     assert save(("Small", "A"), ("Large", "B")).status_code == 200
     swapped = save(("Small", "B"), ("Large", "A"))
     assert swapped.status_code == 200, swapped.text
@@ -176,7 +188,9 @@ def test_long_conversation_shows_the_newest_messages(client, shop):
     path, token = start_chat(client, slug, checkout(client, slug, item["id"])["order_number"])
     start = datetime.now(timezone.utc) + timedelta(seconds=1)
     with client.test_session_factory() as db:
-        db.add_all(Message(conversation_id=int(path.rsplit("/", 1)[1]), sender="merchant", body=f"m{n}", created_at=start + timedelta(seconds=n)) for n in range(505))
+        db.add_all(
+            Message(conversation_id=int(path.rsplit("/", 1)[1]), sender="merchant", body=f"m{n}", created_at=start + timedelta(seconds=n)) for n in range(505)
+        )
         db.commit()
     bodies = [row["body"] for row in client.get(f"{path}/messages", headers=token).json()]
     assert len(bodies) == 500 and bodies[0] == "m5" and bodies[-1] == "m504"
@@ -188,6 +202,7 @@ def test_customer_messages_notify_the_merchant_once_until_read(client, shop):
 
     def alerts():
         return [n for n in client.get(f"/stores/{slug}/notifications", headers=owner).json() if n["kind"] == "customer_message"]
+
     client.post(f"{path}/messages", headers=token, json={"body": "Still there?"})
     assert [n["title"] for n in alerts()] == ["New message"]
     client.get(f"{path}/messages", headers=owner)  # reading clears the burst

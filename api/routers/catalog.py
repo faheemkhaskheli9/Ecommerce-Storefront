@@ -1,4 +1,5 @@
 """Routes for the catalog area, moved verbatim from main.py (issue #57)."""
+
 import csv
 import io
 import os
@@ -14,7 +15,27 @@ from models import InventoryAdjustment, Order, Product, ProductVariant, Review, 
 from schemas import ProductCreate, ProductUpdate, ProductVariantInput, one_line
 import media
 import main
-from main import CATALOG_OFFSET_MAX, PAGE_LIMIT_DEFAULT, PAGE_LIMIT_MAX, alert_low_stock, audit, csv_response, csv_text, current_user, keyset_page, lowest_price_column, owner_store, product_image_ready, product_payload, public_product_payload, queue_media_cleanup, record_stock, stock_threshold, storefront_url, validate_variant_options
+from main import (
+    CATALOG_OFFSET_MAX,
+    PAGE_LIMIT_DEFAULT,
+    PAGE_LIMIT_MAX,
+    alert_low_stock,
+    audit,
+    csv_response,
+    csv_text,
+    current_user,
+    keyset_page,
+    lowest_price_column,
+    owner_store,
+    product_image_ready,
+    product_payload,
+    public_product_payload,
+    queue_media_cleanup,
+    record_stock,
+    stock_threshold,
+    storefront_url,
+    validate_variant_options,
+)
 
 router = APIRouter()
 
@@ -28,11 +49,21 @@ def store_products(slug: str, limit: int = PAGE_LIMIT_DEFAULT, before_id: int | 
 
 
 @router.get("/stores/{slug}/catalog")
-def public_catalog(slug: str, q: str = Query("", max_length=100), category: str | None = Query(None, max_length=80), in_stock: bool = False,
-                   min_price: Decimal | None = Query(None, ge=0), max_price: Decimal | None = Query(None, ge=0),
-                   option: str | None = Query(None, max_length=80),
-                   sort: Literal["newest", "name", "price", "price_desc"] = "newest", before_id: int | None = None, offset: int = 0,
-                   limit: int = PAGE_LIMIT_DEFAULT, ids: list[int] | None = Query(None), db: Session = Depends(get_db)):
+def public_catalog(
+    slug: str,
+    q: str = Query("", max_length=100),
+    category: str | None = Query(None, max_length=80),
+    in_stock: bool = False,
+    min_price: Decimal | None = Query(None, ge=0),
+    max_price: Decimal | None = Query(None, ge=0),
+    option: str | None = Query(None, max_length=80),
+    sort: Literal["newest", "name", "price", "price_desc"] = "newest",
+    before_id: int | None = None,
+    offset: int = 0,
+    limit: int = PAGE_LIMIT_DEFAULT,
+    ids: list[int] | None = Query(None),
+    db: Session = Depends(get_db),
+):
     store = main.public_store_or_404(slug, db)
     conditions = [Product.store_id == store.id, Product.published.is_(True)]
     if q.strip():
@@ -42,9 +73,11 @@ def public_catalog(slug: str, q: str = Query("", max_length=100), category: str 
     if min_price is not None and max_price is not None and min_price > max_price:
         raise HTTPException(422, "min_price must not exceed max_price")
     if min_price is not None or max_price is not None:
+
         def in_range(column):
             bounds = ([column >= min_price] if min_price is not None else []) + ([column <= max_price] if max_price is not None else [])
             return and_(*bounds)
+
         # A variant with no price of its own sells at the base price, which the first arm already covers.
         conditions.append(or_(in_range(Product.price), Product.variants.any(in_range(ProductVariant.price))))
     if option and option.strip():
@@ -72,16 +105,24 @@ def public_catalog(slug: str, q: str = Query("", max_length=100), category: str 
         if not 1 <= limit <= PAGE_LIMIT_MAX:
             raise HTTPException(422, f"limit must be between 1 and {PAGE_LIMIT_MAX}")
         # ponytail: the correlated min cannot use ix_products_store_published_price, but offsets are capped
-        # at CATALOG_OFFSET_MAX; store a lowest_price column on the product if sorted pages get slow.
+        # at CATALOG_OFFSET_MAX and it takes 12 ms for 5,000 products (docs/PERFORMANCE.md).
         column = func.lower(Product.name) if sort == "name" else lowest_price_column()
         order = column.desc() if sort == "price_desc" else column
         rows = db.scalars(stmt.order_by(order, Product.id).offset(offset).limit(limit + 1)).all()
         products, next_id = rows[:limit], None
         next_offset = offset + limit if len(rows) > limit else None
-    stats = {pid: (avg, n) for pid, avg, n in db.execute(
-        select(Review.product_id, func.avg(Review.rating), func.count(Review.id))
-        .where(Review.store_id == store.id, Review.status == "approved", Review.product_id.in_([p.id for p in products]))
-        .group_by(Review.product_id)).all()} if products else {}
+    stats = (
+        {
+            pid: (avg, n)
+            for pid, avg, n in db.execute(
+                select(Review.product_id, func.avg(Review.rating), func.count(Review.id))
+                .where(Review.store_id == store.id, Review.status == "approved", Review.product_id.in_([p.id for p in products]))
+                .group_by(Review.product_id)
+            ).all()
+        }
+        if products
+        else {}
+    )
     items = [public_product_payload(product) for product in products]
     for item in items:
         avg, n = stats.get(item["id"], (None, 0))
@@ -123,7 +164,13 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
     if not product:
         raise HTTPException(404, "Product not found")
     # Same lock order as checkout (product, then its options by id), so the stock log compares against settled numbers.
-    db.scalars(select(ProductVariant).where(ProductVariant.product_id == product.id).order_by(ProductVariant.id).with_for_update().execution_options(populate_existing=True)).all()
+    db.scalars(
+        select(ProductVariant)
+        .where(ProductVariant.product_id == product.id)
+        .order_by(ProductVariant.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
     before_product = product.inventory
     before_variants = {variant.id: variant.inventory for variant in product.variants}
     if "pending_image_url" not in data.model_fields_set:
@@ -159,8 +206,9 @@ def update_product(slug: str, product_id: int, data: ProductUpdate, user: User =
     for variant in product.variants:
         record_stock(db, store.id, variant, "edit", variant.inventory - before_variants.get(variant.id, 0), user)
     threshold = stock_threshold(store, product)
-    low = [(f"{product.name} — {v.name}", v.inventory) for v in product.variants
-           if v.id in before_variants and before_variants[v.id] >= threshold > v.inventory]
+    low = [
+        (f"{product.name} — {v.name}", v.inventory) for v in product.variants if v.id in before_variants and before_variants[v.id] >= threshold > v.inventory
+    ]
     if not product.variants and before_product >= threshold > product.inventory:
         low.append((product.name, product.inventory))
     alert_low_stock(db, store, user.email, low, f"low-stock:product:{product.id}:{secrets.token_hex(6)}")
@@ -188,14 +236,27 @@ def product_inventory_log(slug: str, product_id: int, user: User = Depends(curre
     store = owner_store(slug, user, db, "manage_products")
     if not db.scalar(select(Product.id).where(Product.id == product_id, Product.store_id == store.id)):
         raise HTTPException(404, "Product not found")
-    rows = db.execute(select(InventoryAdjustment, User.email, Order.order_number)
-                      .outerjoin(User, User.id == InventoryAdjustment.actor_user_id)
-                      .outerjoin(Order, Order.id == InventoryAdjustment.order_id)
-                      .where(InventoryAdjustment.store_id == store.id, InventoryAdjustment.product_id == product_id)
-                      .order_by(InventoryAdjustment.id.desc()).limit(100)).all()
-    return [{"id": row.id, "variant_id": row.variant_id, "reason": row.reason, "change": row.change, "quantity": row.quantity,
-             "actor_email": email, "order_number": order_number, "created_at": row.created_at.isoformat()}
-            for row, email, order_number in rows]
+    rows = db.execute(
+        select(InventoryAdjustment, User.email, Order.order_number)
+        .outerjoin(User, User.id == InventoryAdjustment.actor_user_id)
+        .outerjoin(Order, Order.id == InventoryAdjustment.order_id)
+        .where(InventoryAdjustment.store_id == store.id, InventoryAdjustment.product_id == product_id)
+        .order_by(InventoryAdjustment.id.desc())
+        .limit(100)
+    ).all()
+    return [
+        {
+            "id": row.id,
+            "variant_id": row.variant_id,
+            "reason": row.reason,
+            "change": row.change,
+            "quantity": row.quantity,
+            "actor_email": email,
+            "order_number": order_number,
+            "created_at": row.created_at.isoformat(),
+        }
+        for row, email, order_number in rows
+    ]
 
 
 @router.get("/stores/{slug}/feeds/meta.csv")
@@ -204,18 +265,23 @@ def meta_product_feed(slug: str, db: Session = Depends(get_db)):
     base = os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/")
     currency = store.currency or "USD"
     # Meta and Google reject items without image_link, so photo-less products are left out.
-    products = db.scalars(select(Product).options(selectinload(Product.variants))
-                          .where(Product.store_id == store.id, Product.published.is_(True), Product.image_key.is_not(None))
-                          .order_by(Product.id)).all()
+    products = db.scalars(
+        select(Product)
+        .options(selectinload(Product.variants))
+        .where(Product.store_id == store.id, Product.published.is_(True), Product.image_key.is_not(None))
+        .order_by(Product.id)
+    ).all()
     rows = [["id", "item_group_id", "title", "description", "availability", "condition", "price", "link", "image_link", "brand"]]
     for p in products:
         link, image, description = storefront_url(store, base, p.id), media.public_url(p.image_key), p.description or p.name
         # Same stock rule as checkout: variants carry their own stock, base inventory only counts without variants.
-        items = [(f"{p.id}-{v.id}", str(p.id), f"{p.name} - {v.name}", v.inventory, v.price if v.price is not None else p.price) for v in p.variants] \
-            or [(str(p.id), "", p.name, p.inventory, p.price)]
+        items = [(f"{p.id}-{v.id}", str(p.id), f"{p.name} - {v.name}", v.inventory, v.price if v.price is not None else p.price) for v in p.variants] or [
+            (str(p.id), "", p.name, p.inventory, p.price)
+        ]
         for item_id, group, title, stock, price in items:
-            rows.append([item_id, group, title, description, "in stock" if stock > 0 else "out of stock", "new",
-                         f"{price:.2f} {currency}", link, image, store.name])
+            rows.append(
+                [item_id, group, title, description, "in stock" if stock > 0 else "out of stock", "new", f"{price:.2f} {currency}", link, image, store.name]
+            )
     return Response(content=csv_text(rows), media_type="text/csv; charset=utf-8", headers={"Cache-Control": "public, max-age=300"})
 
 
@@ -224,11 +290,24 @@ def export_products(slug: str, user: User = Depends(current_user), db: Session =
     store = owner_store(slug, user, db, "view_operations")
     products = db.scalars(select(Product).where(Product.store_id == store.id).order_by(Product.id)).all()
     rows = [["name", "description", "category", "price", "inventory", "published", "image_url", "variants"]]
-    rows.extend([[p.name, p.description, p.category, p.price, p.inventory, str(p.published).lower(), p.pending_image_url or "",
-                  "; ".join("|".join([v.name, v.sku or "", str(v.price or ""), str(v.inventory)]) for v in p.variants)] for p in products])
+    rows.extend(
+        [
+            [
+                p.name,
+                p.description,
+                p.category,
+                p.price,
+                p.inventory,
+                str(p.published).lower(),
+                p.pending_image_url or "",
+                "; ".join("|".join([v.name, v.sku or "", str(v.price or ""), str(v.inventory)]) for v in p.variants),
+            ]
+            for p in products
+        ]
+    )
     audit(db, store, user, "data.exported", "products_csv", len(products))
     db.commit()
-    return csv_response(f"{store.slug}-products.csv", rows)
+    return csv_response(f"{store.slug}-products.csv", [rows])
 
 
 @router.post("/stores/{slug}/products/import.csv", status_code=201)
@@ -262,14 +341,28 @@ async def import_products(slug: str, request: Request, user: User = Depends(curr
             name = one_line(row.get("name", ""))
             price = Decimal(row.get("price", ""))
             inventory = int(row.get("inventory", ""))
-            if len(name) < 2 or len(name) > 120 or price <= 0 or price > Decimal("99999999.99") or price != round(price, 2) or inventory < 0 or inventory > 1000000:
+            if (
+                len(name) < 2
+                or len(name) > 120
+                or price <= 0
+                or price > Decimal("99999999.99")
+                or price != round(price, 2)
+                or inventory < 0
+                or inventory > 1000000
+            ):
                 raise ValueError
             published = row.get("published", "true").lower() not in {"false", "0", "no"}
             image_url = (row.get("image_url") or "")[:500]
-            product = Product(store_id=store.id, name=name, description=row.get("description", "")[:1000],
-                              category=(row.get("category") or "Other")[:80], price=price,
-                              inventory=inventory, pending_image_url=image_url or None,
-                              published=published)
+            product = Product(
+                store_id=store.id,
+                name=name,
+                description=row.get("description", "")[:1000],
+                category=(row.get("category") or "Other")[:80],
+                price=price,
+                inventory=inventory,
+                pending_image_url=image_url or None,
+                published=published,
+            )
             variants = []
             for raw_variant in [part.strip() for part in row.get("variants", "").split(";") if part.strip()]:
                 parts = [part.strip() for part in raw_variant.split("|")]
@@ -303,5 +396,7 @@ async def import_products(slug: str, request: Request, user: User = Depends(curr
 def missing_product_images(slug: str, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db, "manage_products")
     rows = db.scalars(select(Product).where(Product.store_id == store.id, Product.image_key.is_(None)).order_by(Product.created_at.desc())).all()
-    return [{"id": product.id, "name": product.name, "pending_image_url": product.pending_image_url, "image_import_error": product.image_import_error}
-            for product in rows]
+    return [
+        {"id": product.id, "name": product.name, "pending_image_url": product.pending_image_url, "image_import_error": product.image_import_error}
+        for product in rows
+    ]

@@ -1,4 +1,5 @@
 """v2 M1: shipping zones and methods, discount codes, COD risk counts."""
+
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -12,8 +13,14 @@ BANK = "Bank: Example Bank, IBAN PK00EXMP0000000000000000"
 
 
 def order(client, slug, product_id, quantity=1, email="buyer@example.com", phone="+923000000001", **extra):
-    payload = {"buyer_name": "Buyer Name", "buyer_email": email, "buyer_phone": phone, "delivery_address": "9 Main Street",
-               "items": [{"product_id": product_id, "quantity": quantity}], **extra}
+    payload = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": email,
+        "buyer_phone": phone,
+        "delivery_address": "9 Main Street",
+        "items": [{"product_id": product_id, "quantity": quantity}],
+        **extra,
+    }
     return client.post(f"/stores/{slug}/orders", json=payload)
 
 
@@ -36,8 +43,14 @@ def shop_with_zones(client):
     item = product(client, owner, shop["slug"], price="1000.00", inventory=20)
     country = zone(client, owner, shop["slug"], "Pakistan", [{"country": "PK"}])
     sindh = zone(client, owner, shop["slug"], "Sindh", [{"country": "PK", "region": "Sindh"}])
-    karachi = zone(client, owner, shop["slug"], "Karachi", [{"country": "pk", "region": "Sindh", "city": "Karachi"}],
-                   [{"name": "Same day", "fee": "150.00", "estimate": "Today"}, {"name": "Rider", "fee": "50.00", "free_over": "2000.00"}])
+    karachi = zone(
+        client,
+        owner,
+        shop["slug"],
+        "Karachi",
+        [{"country": "pk", "region": "Sindh", "city": "Karachi"}],
+        [{"name": "Same day", "fee": "150.00", "estimate": "Today"}, {"name": "Rider", "fee": "50.00", "free_over": "2000.00"}],
+    )
     return owner, shop, item, {"PK": country, "Sindh": sindh, "Karachi": karachi}
 
 
@@ -104,8 +117,11 @@ def test_free_over_threshold_waives_the_fee(client):
 
 def test_overlapping_rules_in_two_zones_are_refused(client):
     owner, shop, _, zones = shop_with_zones(client)
-    clash = client.post(f"/stores/{shop['slug']}/shipping/zones", headers=owner, json={
-        "name": "Metro", "rules": [{"country": "PK", "region": "SINDH", "city": "karachi"}], "methods": [{"name": "Van"}]})
+    clash = client.post(
+        f"/stores/{shop['slug']}/shipping/zones",
+        headers=owner,
+        json={"name": "Metro", "rules": [{"country": "PK", "region": "SINDH", "city": "karachi"}], "methods": [{"name": "Van"}]},
+    )
     assert clash.status_code == 409 and 'The zone "Karachi" already covers' in clash.json()["detail"]
     # Re-saving a zone with its own rules is not a clash.
     same = {"name": "Sindh", "rules": [{"country": "PK", "region": "Sindh"}], "methods": [{"name": "Courier", "fee": "90"}]}
@@ -117,7 +133,9 @@ def test_pickup_needs_no_address_and_cod_blocked_methods_are_refused(client):
     shop = store(client, owner)
     item = product(client, owner, shop["slug"], price="10.00")
     online = zone(client, owner, shop["slug"], "Pakistan", [{"country": "PK"}], [{"name": "Express", "fee": "5", "cod_allowed": False}])
-    pickup = client.put(f"/stores/{shop['slug']}/shipping/pickup", headers=owner, json={"name": "Pick up at the studio", "instructions": "Shop 4, Zamzama\nMon-Sat 11-7"})
+    pickup = client.put(
+        f"/stores/{shop['slug']}/shipping/pickup", headers=owner, json={"name": "Pick up at the studio", "instructions": "Shop 4, Zamzama\nMon-Sat 11-7"}
+    )
     assert pickup.status_code == 200 and pickup.json()["pickup"] is True
     methods = quote(client, shop["slug"])["methods"]  # no address: pickup is still offered
     assert [m["name"] for m in methods] == ["Pick up at the studio"]
@@ -158,8 +176,14 @@ def test_percent_code_rounds_once_and_scope_limits_the_discount(client):
     cheap = product(client, owner, shop["slug"], "Soap", price="3.33", inventory=10)
     other = product(client, owner, shop["slug"], "Candle", price="20.00", inventory=10)
     code(client, owner, shop["slug"], code="SOAP15", value="15", product_ids=[cheap["id"]])
-    payload = {"buyer_name": "Buyer Name", "buyer_email": "b@example.com", "buyer_phone": "+923000000001", "delivery_address": "9 Main Street",
-               "discount_code": "soap15", "items": [{"product_id": cheap["id"], "quantity": 3}, {"product_id": other["id"], "quantity": 1}]}
+    payload = {
+        "buyer_name": "Buyer Name",
+        "buyer_email": "b@example.com",
+        "buyer_phone": "+923000000001",
+        "delivery_address": "9 Main Street",
+        "discount_code": "soap15",
+        "items": [{"product_id": cheap["id"], "quantity": 3}, {"product_id": other["id"], "quantity": 1}],
+    }
     placed = client.post(f"/stores/{shop['slug']}/orders", json=payload)
     assert placed.status_code == 201, placed.text
     # 15% of the soap only: 9.99 * 0.15 = 1.4985 -> 1.50 (per-line rounding would give 3 x 0.50 = 1.50 too, so check the total)
@@ -278,8 +302,21 @@ def test_cod_risk_counts_are_per_store_and_flagged_numbers_pay_the_advance(clien
     settings = f"/stores/{slug}/settings"
     off = client.patch(settings, headers=owner, json={"currency": "PKR", "cod_risk_threshold": 2})
     assert off.status_code == 422 and off.json()["detail"] == "Turn on advance payment before asking flagged numbers for one"
-    assert client.patch(settings, headers=owner, json={"currency": "PKR", "cod_risk_threshold": 2, "advance_mode": "fixed", "advance_value": "30.00",
-                                                       "advance_min_order_total": "5000.00", "advance_payment_instructions": BANK}).status_code == 200
+    assert (
+        client.patch(
+            settings,
+            headers=owner,
+            json={
+                "currency": "PKR",
+                "cod_risk_threshold": 2,
+                "advance_mode": "fixed",
+                "advance_value": "30.00",
+                "advance_min_order_total": "5000.00",
+                "advance_payment_instructions": BANK,
+            },
+        ).status_code
+        == 200
+    )
     flagged = order(client, slug, item["id"], phone=risky).json()
     assert flagged["advance_due"] == 30  # below the store's minimum, but the number is flagged
     assert order(client, slug, item["id"], phone="+923009998887").json()["advance_due"] == 0

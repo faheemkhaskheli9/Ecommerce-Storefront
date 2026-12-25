@@ -1,4 +1,5 @@
 """Consented abandoned-cart snapshots, global reminder suppressions, reminder dedupe log, unsubscribe tokens and recovered-order attribution."""
+
 from alembic import op
 import sqlalchemy as sa
 

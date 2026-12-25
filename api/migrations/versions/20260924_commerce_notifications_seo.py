@@ -1,4 +1,5 @@
 """Add store commerce settings, order totals and merchant notifications."""
+
 from alembic import op
 import sqlalchemy as sa
 

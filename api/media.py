@@ -1,4 +1,5 @@
 """Product image uploads using Cloudflare R2 or a local development folder."""
+
 import hashlib
 import hmac
 import http.client
@@ -96,8 +97,11 @@ def fetch_image(url: str) -> tuple[bytes, str]:
         try:
             # Pasted links often carry raw spaces or non-ASCII letters; existing %xx escapes are kept as they are.
             target = urllib.parse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
-            connection.request("GET", urllib.parse.quote(target, safe="%/:=&?~#+!$,;'@()*[]"),
-                               headers={"User-Agent": "MarketdayImageImport/1.0", "Accept": ", ".join(CONTENT_TYPES)})
+            connection.request(
+                "GET",
+                urllib.parse.quote(target, safe="%/:=&?~#+!$,;'@()*[]"),
+                headers={"User-Agent": "MarketdayImageImport/1.0", "Accept": ", ".join(CONTENT_TYPES)},
+            )
             response = connection.getresponse()
             if response.status in (301, 302, 303, 307, 308) and response.getheader("Location"):
                 location = response.getheader("Location").encode("latin-1")  # http.client decodes header bytes as latin-1
@@ -142,8 +146,10 @@ def r2_configured() -> bool:
 
 def _client():
     return boto3.client(
-        "s3", endpoint_url=f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com",
-        region_name="auto", aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+        "s3",
+        endpoint_url=f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com",
+        region_name="auto",
+        aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
         aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
         config=Config(signature_version="s3v4"),
     )
@@ -152,12 +158,19 @@ def _client():
 def create_upload(key: str, content_type: str, size: int) -> dict:
     if r2_configured():
         url = _client().generate_presigned_url(
-            "put_object", Params={"Bucket": os.environ["R2_BUCKET_NAME"], "Key": key, "ContentType": content_type, "ContentLength": size}, ExpiresIn=600,
+            "put_object",
+            Params={"Bucket": os.environ["R2_BUCKET_NAME"], "Key": key, "ContentType": content_type, "ContentLength": size},
+            ExpiresIn=600,
         )
         return {"upload_url": url, "upload_method": "PUT", "upload_headers": {"Content-Type": content_type}, "image_url": public_url(key)}
     expires = int(time.time()) + 600
     token = hmac.new(_local_key().encode(), f"{key}:{content_type}:{size}:{expires}".encode(), hashlib.sha256).hexdigest()
-    return {"upload_url": f"/media/local/{key}?content_type={content_type}&size={size}&expires={expires}&token={token}", "upload_method": "PUT", "upload_headers": {"Content-Type": content_type}, "image_url": public_url(key)}
+    return {
+        "upload_url": f"/media/local/{key}?content_type={content_type}&size={size}&expires={expires}&token={token}",
+        "upload_method": "PUT",
+        "upload_headers": {"Content-Type": content_type},
+        "image_url": public_url(key),
+    }
 
 
 def _local_key() -> str:

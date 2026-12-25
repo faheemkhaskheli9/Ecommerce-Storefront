@@ -1,4 +1,5 @@
 """Signed recovery link that restores a reminded bag on another device (issue #46)."""
+
 from alembic import op
 import sqlalchemy as sa
 
