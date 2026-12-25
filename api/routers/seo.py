@@ -18,6 +18,7 @@ def sitemap(request: Request, db: Session = Depends(get_db)):
     # ponytail: one sitemap capped by the protocol at 50k URLs; switch to a sitemap index paged per store past that.
     rows = db.execute(select(Store.slug, Store.custom_domain, Store.domain_verification_token, Product.id)
                       .outerjoin(Product, (Product.store_id == Store.id) & Product.published.is_(True))
+                      .where(Store.suspended_at.is_(None))
                       .order_by(Store.slug, Product.id)).all()
     base = os.getenv("PUBLIC_APP_URL", "http://localhost:8788").rstrip("/")
     urls = []
@@ -34,7 +35,7 @@ def sitemap(request: Request, db: Session = Depends(get_db)):
 @router.get("/stores/{slug}/products/{product_id}/share", response_class=HTMLResponse)
 def product_share_page(slug: str, product_id: int, request: Request, db: Session = Depends(get_db)):
     """Static preview page for link crawlers (WhatsApp/Facebook run no JS); browsers are redirected to the storefront."""
-    product = db.scalar(select(Product).join(Store).where(Store.slug == slug.lower(), Product.id == product_id, Product.published.is_(True)))
+    product = db.scalar(select(Product).join(Store).where(Store.slug == slug.lower(), Product.id == product_id, Product.published.is_(True), Store.suspended_at.is_(None)))
     if not product:
         raise HTTPException(404, "Product not found")
     store = product.store

@@ -7,7 +7,7 @@ from database import get_db
 from models import AbuseReport, AuditLog, Customer, EmailOutbox, LoginSession, Order, Product, Store, StoreMember, User
 from schemas import AbuseReportCreate, AbuseReportResolution, SuspensionUpdate
 import main
-from main import PAGE_LIMIT_DEFAULT, PAGE_LIMIT_MAX, admin_audit, admin_store_row, admin_user_row, apply_suspension, mask_email, platform_admin, record_auth_attempts, utcnow
+from main import PAGE_LIMIT_DEFAULT, PAGE_LIMIT_MAX, admin_audit, admin_store_row, admin_user_row, apply_suspension, ip_bucket, mask_email, platform_admin, record_auth_attempts, utcnow
 
 router = APIRouter()
 
@@ -16,7 +16,7 @@ router = APIRouter()
 def report_store(slug: str, data: AbuseReportCreate, request: Request, db: Session = Depends(get_db)):
     """Anyone can report a store or product; the report is only ever readable by platform admins."""
     store = main.public_store_or_404(slug, db)
-    record_auth_attempts(db, main.enforce_auth_limit(db, "report-ip", main.client_ip(request)))
+    record_auth_attempts(db, main.enforce_auth_limit(db, "report-ip", ip_bucket(main.client_ip(request))))
     product_id = data.product_id if data.product_id and db.scalar(
         select(Product.id).where(Product.id == data.product_id, Product.store_id == store.id)) else None
     db.add(AbuseReport(store_id=store.id, product_id=product_id, reporter_email=data.reporter_email,
@@ -77,9 +77,11 @@ def admin_suspend_account(user_id: int, data: SuspensionUpdate, admin: User = De
         raise HTTPException(404, "Account not found")
     if target.id == admin.id:
         raise HTTPException(422, "You cannot suspend your own account")
-    if data.suspended:  # a suspended account must not keep working through an already-issued session token
+    result = apply_suspension(db, admin, target, data, "account", target.email)
+    if data.suspended:  # after the password check, so a rejected request never signs the account out
         db.query(LoginSession).filter(LoginSession.user_id == target.id).delete(synchronize_session=False)
-    return apply_suspension(db, admin, target, data, "account", target.email)
+        db.commit()
+    return result
 
 
 @router.get("/admin/reports")

@@ -4,6 +4,25 @@ Notable changes per release. This project follows [Semantic Versioning](https://
 
 ## Unreleased
 
+### Fixed
+
+- Merchants get a notification when a customer writes (one until they read it), instead of one for their own replies.
+- Signed-in shoppers can use their order conversation, and long conversations show the newest messages, not the oldest.
+- Suspended stores no longer have working chats, share pages, sitemap entries or bag reminders, and a refused
+  suspension no longer signs the account out.
+- Claiming a custom domain keeps a verified domain verified, answers 422 to a bad body, and an unverified claim by
+  another store no longer blocks the owner.
+- Saving settings leaves fields that were not sent alone, and saving a hidden product in the dashboard keeps it hidden.
+- Inviting a team member again, long product and option names at checkout, blank or swapped option SKUs, and malformed
+  or non-ASCII image links no longer fail with a server error or endless retries. CSV prices with more than two
+  decimals are refused.
+- Login, registration and order-lookup limits count a whole IPv6 /64 as one client.
+- Calls: the camera and microphone stop when a call is closed during the permission prompt, a failed join can be
+  retried, recording consent is asked again on every call, and early connection candidates are kept.
+- Storefront: options that are no longer sold can be removed from the bag, damaged saved bags no longer stop the shop
+  from loading, and the bag stops at the 50 per item the API accepts.
+- The service worker no longer stores page addresses with reset or verification tokens.
+
 ### Performance and operations
 
 - `POST /stores/{slug}/carts/restore` is rate limited to 30 attempts per 15 minutes per client IP (IPv6 grouped by /64);

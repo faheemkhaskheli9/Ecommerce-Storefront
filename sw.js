@@ -12,8 +12,10 @@ self.addEventListener('activate', event => event.waitUntil(caches.keys()
 self.addEventListener('fetch', event => {
   const { request } = event;
   if (request.method !== 'GET' || new URL(request.url).origin !== self.location.origin) return;
+  // Query strings can hold reset or verification tokens and never change these static files, so they are left out of the cache key.
+  const key = new URL(request.url).origin + new URL(request.url).pathname;
   event.respondWith(fetch(request).then(response => {
-    if (response.ok && response.type === 'basic') { const copy = response.clone(); caches.open(CACHE).then(cache => cache.put(request, copy)); }
+    if (response.ok && response.type === 'basic') { const copy = response.clone(); caches.open(CACHE).then(cache => cache.put(key, copy)); }
     return response;
-  }).catch(async () => (await caches.match(request)) || (request.mode === 'navigate' ? caches.match('offline.html') : Response.error())));
+  }).catch(async () => (await caches.match(key)) || (request.mode === 'navigate' ? caches.match('offline.html') : Response.error())));
 });

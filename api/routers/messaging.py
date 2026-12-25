@@ -17,6 +17,14 @@ from main import conversation_access, current_user, find_customer_order, owner_s
 router = APIRouter()
 
 
+def notify_new_message(db: Session, conversation: Conversation) -> None:
+    """Tells the merchant about a customer message; call before adding it. One alert per unread burst, not per message."""
+    if not db.scalar(select(Message.id).where(Message.conversation_id == conversation.id, Message.sender == "customer",
+                                              Message.is_read.is_(False)).limit(1)):
+        db.add(Notification(store_id=conversation.store_id, kind="customer_message", title="New message",
+                            body=f"{conversation.customer_name} sent a message."))
+
+
 @router.post("/stores/{slug}/conversations", status_code=201)
 def start_conversation(slug: str, data: ConversationStart, request: Request, db: Session = Depends(get_db)):
     store = main.public_store_or_404(slug, db)
@@ -35,6 +43,7 @@ def start_conversation(slug: str, data: ConversationStart, request: Request, db:
                                     customer_email=order.buyer_email, customer_token_hash=token_digest(raw_token))
         db.add(conversation)
         db.flush()
+    notify_new_message(db, conversation)
     message = Message(conversation_id=conversation.id, sender="customer", body=data.message.strip())
     conversation.updated_at = utcnow()
     db.add(message)
@@ -66,7 +75,7 @@ def list_conversation_messages(slug: str, conversation_id: int, authorization: s
                                x_conversation_token: str | None = Header(default=None), db: Session = Depends(get_db)):
     conversation, actor, _ = conversation_access(slug, conversation_id, authorization, x_conversation_token, db)
     rows = db.scalars(select(Message).where(Message.conversation_id == conversation.id)
-                      .order_by(Message.created_at).limit(500)).all()
+                      .order_by(Message.created_at.desc(), Message.id.desc()).limit(500)).all()[::-1]
     if actor == "merchant":
         db.query(Message).filter(Message.conversation_id == conversation.id, Message.sender == "customer",
                                  Message.is_read.is_(False)).update({Message.is_read: True})
@@ -99,13 +108,12 @@ def send_conversation_message(slug: str, conversation_id: int, data: MessageCrea
         raise HTTPException(429, "Too many messages. Try again in one minute.", headers={"Retry-After": "60"})
     if data.attachment_key and (not media.valid_key_for_store(data.attachment_key, conversation.store_id) or not data.attachment_key.startswith("messages/") or not media.object_exists(data.attachment_key)):
         raise HTTPException(422, "Upload a valid message attachment first")
+    if actor == "customer":
+        notify_new_message(db, conversation)
     message = Message(conversation_id=conversation.id, sender=actor, body=data.body.strip(),
                       attachment_key=data.attachment_key, attachment_name=data.attachment_name, attachment_type=data.attachment_type)
     conversation.updated_at = utcnow()
     db.add(message)
-    if actor == "merchant":
-        db.add(Notification(store_id=conversation.store_id, kind="customer_message", title="Message sent",
-                            body=f"A reply was sent to {conversation.customer_name}."))
     db.commit()
     return {"id": message.id, "sender": actor, "body": message.body,
             "attachment_url": media.public_url(message.attachment_key) if message.attachment_key else None,
