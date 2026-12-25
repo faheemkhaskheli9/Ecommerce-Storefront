@@ -307,7 +307,7 @@ def export_products(slug: str, user: User = Depends(current_user), db: Session =
     )
     audit(db, store, user, "data.exported", "products_csv", len(products))
     db.commit()
-    return csv_response(f"{store.slug}-products.csv", rows)
+    return csv_response(f"{store.slug}-products.csv", [rows])
 
 
 @router.post("/stores/{slug}/products/import.csv", status_code=201)

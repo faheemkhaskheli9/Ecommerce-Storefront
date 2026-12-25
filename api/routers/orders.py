@@ -7,8 +7,8 @@ import secrets
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.orm import Session, joinedload, selectinload
 from database import get_db
 from email_worker import cart_reminder_key, email_hash
 from models import (
@@ -516,6 +516,85 @@ def order_history(slug: str, data: OrderHistoryExchange, db: Session = Depends(g
     return buyer_order_history(db, store.id, token.email)
 
 
+ORDER_EXPORT_COLUMNS = [
+    "order_number",
+    "created_at",
+    "status",
+    "payment_method",
+    "payment_status",
+    "courier",
+    "tracking_number",
+    "buyer_name",
+    "buyer_email",
+    "buyer_phone",
+    "delivery_address",
+    *ADDRESS_FIELDS,
+    "currency",
+    "subtotal",
+    "shipping",
+    "tax",
+    "discount",
+    "total",
+    "advance_due",
+    "items",
+    "shipping_method",
+]
+ORDER_EXPORT_CHUNK = 500
+
+
+def order_export_row(o: Order) -> list[object]:
+    return [
+        o.order_number,
+        o.created_at.isoformat(),
+        o.status,
+        o.payment_method,
+        o.payment_status,
+        o.courier or "",
+        o.tracking_number or "",
+        o.buyer_name,
+        o.buyer_email,
+        o.buyer_phone,
+        o.delivery_address,
+        *(getattr(o, f) or "" for f in ADDRESS_FIELDS),
+        o.currency,
+        o.subtotal,
+        o.shipping,
+        o.tax,
+        o.discount,
+        o.total,
+        o.advance_due or 0,
+        "; ".join(f"{i.product_name} x{i.quantity}" for i in sorted(o.items, key=lambda item: item.id)),
+        o.shipping_method or "",
+    ]
+
+
+def order_export_chunks(db: Session, filters: list):
+    """Yields one chunk of rows at a time, newest first, so memory stays flat however many orders the shop has."""
+    after = []
+    header = [ORDER_EXPORT_COLUMNS]
+    while True:
+        orders = db.scalars(
+            select(Order)
+            .options(selectinload(Order.items))
+            .where(*filters, *after)
+            .order_by(Order.created_at.desc(), Order.id.desc())
+            .limit(ORDER_EXPORT_CHUNK)
+        ).all()
+        rows = header + [order_export_row(o) for o in orders]
+        if orders:
+            last = orders[-1]
+            after = [or_(Order.created_at < last.created_at, and_(Order.created_at == last.created_at, Order.id < last.id))]
+        more = len(orders) == ORDER_EXPORT_CHUNK
+        header = []
+        # Hand the connection back while the client downloads this chunk: a slow reader must not hold one from the pool.
+        db.rollback()
+        db.expunge_all()
+        if rows:
+            yield rows
+        if not more:
+            return
+
+
 @router.get("/stores/{slug}/exports/orders.csv")
 def export_orders(slug: str, start_date: date | None = None, end_date: date | None = None, user: User = Depends(current_user), db: Session = Depends(get_db)):
     store = owner_store(slug, user, db, "view_operations")
@@ -526,60 +605,10 @@ def export_orders(slug: str, start_date: date | None = None, end_date: date | No
         filters.append(Order.created_at >= datetime.combine(start_date, datetime.min.time(), tzinfo=timezone.utc))
     if end_date:
         filters.append(Order.created_at < datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc))
-    orders = db.scalars(select(Order).options(joinedload(Order.items)).where(*filters).order_by(Order.created_at.desc())).unique().all()
-    rows = [
-        [
-            "order_number",
-            "created_at",
-            "status",
-            "payment_method",
-            "payment_status",
-            "courier",
-            "tracking_number",
-            "buyer_name",
-            "buyer_email",
-            "buyer_phone",
-            "delivery_address",
-            *ADDRESS_FIELDS,
-            "currency",
-            "subtotal",
-            "shipping",
-            "tax",
-            "discount",
-            "total",
-            "advance_due",
-            "items",
-            "shipping_method",
-        ]
-    ]
-    rows.extend(
-        [
-            [
-                o.order_number,
-                o.created_at.isoformat(),
-                o.status,
-                o.payment_method,
-                o.payment_status,
-                o.courier or "",
-                o.tracking_number or "",
-                o.buyer_name,
-                o.buyer_email,
-                o.buyer_phone,
-                o.delivery_address,
-                *(getattr(o, f) or "" for f in ADDRESS_FIELDS),
-                o.currency,
-                o.subtotal,
-                o.shipping,
-                o.tax,
-                o.discount,
-                o.total,
-                o.advance_due or 0,
-                "; ".join(f"{i.product_name} x{i.quantity}" for i in o.items),
-                o.shipping_method or "",
-            ]
-            for o in orders
-        ]
-    )
-    audit(db, store, user, "data.exported", "orders_csv", len(orders))
+    # Orders placed while the file downloads are left out, so the audited count is the number of rows exported.
+    total, newest_id = db.execute(select(func.count(Order.id), func.max(Order.id)).where(*filters)).one()
+    filters.append(Order.id <= (newest_id or 0))
+    filename = f"{store.slug}-orders.csv"
+    audit(db, store, user, "data.exported", "orders_csv", total)
     db.commit()
-    return csv_response(f"{store.slug}-orders.csv", rows)
+    return csv_response(filename, order_export_chunks(db, filters))

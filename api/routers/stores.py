@@ -367,7 +367,7 @@ def retention_preview(
             rows.append(["storefront_events", str(date), "", event_type, count])
     audit(db, store, user, "data.exported", "retention_preview_csv", len(rows) - 1)
     db.commit()
-    return csv_response(f"{store.slug}-retention-preview.csv", rows)
+    return csv_response(f"{store.slug}-retention-preview.csv", [rows])
 
 
 @router.get("/stores/{slug}/email-outbox")

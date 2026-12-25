@@ -5359,3 +5359,56 @@ def test_request_completion_is_logged_with_route_template_and_no_query_string(cl
     assert "request method=GET route=/health status=200" in caplog.text
     assert f"request_id={response.headers['X-Request-Id']}" in caplog.text
     assert "buyer@example.com" not in caplog.text
+
+
+def test_orders_csv_export_streams_every_order_once_in_order(client, monkeypatch):
+    owner = merchant(client)
+    shop = store(client, owner)
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    with client.test_session_factory() as db:
+        for n in range(23):
+            # Three orders share each timestamp, so a page boundary falls between equal created_at values.
+            db.add(
+                Order(
+                    store_id=shop["id"],
+                    order_number=f"ORD-{n:03}",
+                    idempotency_key=f"key-{n}",
+                    buyer_name="Zoë",
+                    buyer_email="b@example.com",
+                    buyer_phone="555",
+                    delivery_address="1 Road",
+                    currency="USD",
+                    subtotal=10,
+                    shipping=0,
+                    tax=0,
+                    total=10,
+                    created_at=base + timedelta(minutes=n // 3),
+                    items=[OrderItem(product_name=f"Item {n}", unit_price=5, quantity=1), OrderItem(product_name="Extra", unit_price=5, quantity=1)],
+                )
+            )
+            db.flush()
+        db.commit()
+    url = f"/stores/{shop['slug']}/exports/orders.csv"
+    whole = client.get(url, headers=owner)
+    chunks = []
+    monkeypatch.setattr("routers.orders.ORDER_EXPORT_CHUNK", 5)
+    real = api_main.csv_text
+    monkeypatch.setattr(api_main, "csv_text", lambda rows: chunks.append(len(rows)) or real(rows))
+    chunked = client.get(url, headers=owner)
+    assert chunked.content == whole.content and whole.content.startswith(b"\xef\xbb\xbforder_number,")
+    assert chunks == [6, 5, 5, 5, 3]
+    rows = list(csv.DictReader(io.StringIO(chunked.text.lstrip("\ufeff"))))
+    assert [row["order_number"] for row in rows] == [f"ORD-{n:03}" for n in reversed(range(23))]
+    assert rows[0]["items"] == "Item 22 x1; Extra x1" and rows[0]["buyer_name"] == "Zoë"
+    # An exact multiple of the chunk size must not add a blank or repeated chunk of rows.
+    monkeypatch.setattr("routers.orders.ORDER_EXPORT_CHUNK", 23)
+    assert client.get(url, headers=owner).content == whole.content
+    with client.test_session_factory() as db:
+        assert set(db.scalars(select(AuditLog.resource_id).where(AuditLog.action == "data.exported"))) == {"23"}
+
+
+def test_orders_csv_export_of_an_empty_shop_is_just_the_header(client):
+    owner = merchant(client)
+    shop = store(client, owner)
+    lines = client.get(f"/stores/{shop['slug']}/exports/orders.csv", headers=owner).text.splitlines()
+    assert len(lines) == 1 and lines[0].startswith("\ufefforder_number,")

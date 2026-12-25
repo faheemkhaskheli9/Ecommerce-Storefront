@@ -3,6 +3,7 @@ import hmac
 import csv
 import io
 import ipaddress
+import itertools
 import json
 import logging
 import time
@@ -12,6 +13,7 @@ import urllib.request  # noqa: F401 - tests patch main.urllib.request
 import os
 import re
 import secrets
+from collections.abc import Iterable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -1030,9 +1032,10 @@ def csv_text(rows: list[list[object]]) -> str:
     return output.getvalue()
 
 
-def csv_response(filename: str, rows: list[list[object]]):
+def csv_response(filename: str, chunks: Iterable[list[list[object]]]):
+    """Streams the file one chunk of rows at a time; the byte-order mark makes Excel read it as UTF-8."""
     return StreamingResponse(
-        iter(["\ufeff" + csv_text(rows)]),
+        itertools.chain(["\ufeff"], map(csv_text, chunks)),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
     )
