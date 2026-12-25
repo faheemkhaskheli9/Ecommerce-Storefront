@@ -14,6 +14,7 @@ jobs:
         with:
           node-version: 22
       - run: for f in app.js store.js sw.js admin.js reset-password.js config.js; do node --check "$f"; done
+      - run: python scripts/check_button_names.py
       - run: python scripts/build_frontend.py
         env:
           MARKETDAY_API_URL: https://api.example.invalid

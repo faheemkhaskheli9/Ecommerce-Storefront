@@ -191,8 +191,8 @@ function renderProducts() {
   const focused = !savedItems && focusedProduct && !String(catalogParams()) ? focusedProduct : null;
   const visible = savedItems || (focused ? [focused] : products);
   if (focused) $('#shop-more').hidden = true;
-  if (savedItems && !savedItems.length) { $('#shop-products').innerHTML = '<button type="button" class="view-all" data-show-all>← All products</button><div class="shop-error"><b>No saved products yet.</b>Tap ♡ Save on anything you like.</div>'; return; }
-  $('#shop-products').innerHTML = (savedItems ? '<button type="button" class="view-all" data-show-all>← All products</button>' : '') + (focused ? `<a class="view-all" href="${new URLSearchParams(location.search).has('slug') ? `store.html?slug=${encodeURIComponent(slug)}` : 'store.html'}">View all products</a>` : '') + (visible.length ? visible.map(p => {
+  if (savedItems && !savedItems.length) { $('#shop-products').innerHTML = '<button type="button" class="view-all" data-show-all><span aria-hidden="true">←</span> All products</button><div class="shop-error"><b>No saved products yet.</b>Tap ♡ Save on anything you like.</div>'; return; }
+  $('#shop-products').innerHTML = (savedItems ? '<button type="button" class="view-all" data-show-all><span aria-hidden="true">←</span> All products</button>' : '') + (focused ? `<a class="view-all" href="${new URLSearchParams(location.search).has('slug') ? `store.html?slug=${encodeURIComponent(slug)}` : 'store.html'}">View all products</a>` : '') + (visible.length ? visible.map(p => {
     const variants = p.variants || [];
     const firstStock = variants.length ? variants[0].inventory : p.inventory;
     const choices = variants.length ? `<label class="variant-choice">Option<select data-variant-for="${p.id}">${variants.map(v => `<option value="${v.id}" data-stock="${v.inventory}">${safe(v.name)} · ${money(v.price ?? p.price)} · ${v.inventory} left</option>`).join('')}</select></label>` : '';

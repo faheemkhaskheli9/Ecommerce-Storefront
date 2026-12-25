@@ -281,6 +281,13 @@ function answerIncomingCall(call) {
   dialog.showModal();
 }
 let joiningCall = null;
+// Pressed means the device is live, so a screen reader hears the same state the button colour shows.
+function syncCallToggles() {
+  for (const [selector, track] of [['#toggle-mic', mediaStream?.getAudioTracks()[0]], ['#toggle-camera', mediaStream?.getVideoTracks()[0]]]) {
+    $(selector).classList.toggle('off', Boolean(track) && !track.enabled);
+    $(selector).setAttribute('aria-pressed', String(Boolean(track?.enabled)));
+  }
+}
 async function joinCall() {
   if (!callId || mediaStream || joiningCall === callId) return; // no callId: this call has already ended
   const joined = joiningCall = callId, ended = () => callId !== joined;
@@ -288,7 +295,7 @@ async function joinCall() {
     const videoCall = $('#call-dialog').dataset.type === 'video';
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: videoCall ? { facingMode: 'user' } : false });
     if (ended()) { stream.getTracks().forEach(track => track.stop()); return; } // hung up while the permission prompt was up
-    mediaStream = stream;
+    mediaStream = stream; syncCallToggles();
     $('#local-video').srcObject = mediaStream;
     if (videoCall) $('#local-video').classList.add('show');
     $('#call-placeholder').style.display = 'none'; $('#call-status').textContent = 'Connecting to customer…';
@@ -357,7 +364,7 @@ function stopRecording(download = true) {
   recorder.stop();
 }
 function closeCall() { if (recorder?.state === 'recording') stopRecording(); if (callId && callPeer) sendCallSignal({type:'bye'}).catch(() => {}); callId = null; resetRecordingConsent(); $('#record-call').disabled = true; releaseCallMedia(); }
-function releaseCallMedia() { clearInterval(callSignalTimer); callSignalTimer = null; pendingCandidates = []; callPeer?.close(); callPeer = null; mediaStream?.getTracks().forEach(track => track.stop()); mediaStream = null; $('#local-video').srcObject = null; $('#local-video').classList.remove('show'); $('#call-placeholder').style.display = 'grid'; $('#remote-video').srcObject = null; $('#remote-video').hidden = true; $('#remote-video').classList.remove('show'); }
+function releaseCallMedia() { clearInterval(callSignalTimer); callSignalTimer = null; pendingCandidates = []; callPeer?.close(); callPeer = null; mediaStream?.getTracks().forEach(track => track.stop()); mediaStream = null; syncCallToggles(); $('#local-video').srcObject = null; $('#local-video').classList.remove('show'); $('#call-placeholder').style.display = 'grid'; $('#remote-video').srcObject = null; $('#remote-video').hidden = true; $('#remote-video').classList.remove('show'); }
 async function loadAnalytics() {
   if (!tenant) return;
   const params = new URLSearchParams();
@@ -817,8 +824,8 @@ $('#message-input').addEventListener('keydown', event => { if (event.key === 'En
 $('#chat-video').addEventListener('click', () => showCall('video')); $('#chat-audio').addEventListener('click', () => showCall('audio'));
 $('#call-dialog').addEventListener('cancel', closeCall); $('#close-call').addEventListener('click', () => { closeCall(); $('#call-dialog').close(); });
 $('#call-stage').addEventListener('click', event => { if (event.target.id !== 'local-video' && !mediaStream) joinCall(); });
-$('#toggle-mic').addEventListener('click', () => { const track = mediaStream?.getAudioTracks()[0]; if (!track) return joinCall(); track.enabled = !track.enabled; $('#toggle-mic').classList.toggle('off', !track.enabled); });
-$('#toggle-camera').addEventListener('click', () => { const track = mediaStream?.getVideoTracks()[0]; if (!track) return joinCall(); track.enabled = !track.enabled; $('#toggle-camera').classList.toggle('off', !track.enabled); });
+$('#toggle-mic').addEventListener('click', () => { const track = mediaStream?.getAudioTracks()[0]; if (!track) return joinCall(); track.enabled = !track.enabled; syncCallToggles(); });
+$('#toggle-camera').addEventListener('click', () => { const track = mediaStream?.getVideoTracks()[0]; if (!track) return joinCall(); track.enabled = !track.enabled; syncCallToggles(); });
 $('#record-call').addEventListener('click', async () => { if (!mediaStream) return notify('Join the call before starting a recording.'); if (recorder?.state === 'recording') return stopRecording(); if (!$('#record-consent').checked) return notify('Confirm your consent before recording.'); if (!remoteRecordingConsent) { if (!recordingConsentPending) { await sendCallSignal({type:'recording_request'}); recordingConsentPending=true; $('#recording-note').textContent='Waiting for the other participant to agree…'; } return; } if (!window.MediaRecorder) return notify('Call recording is not supported in this browser.'); try { const mimeType = ['video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm'].find(type => MediaRecorder.isTypeSupported(type)); recorder = new MediaRecorder(mediaStream, mimeType ? { mimeType } : undefined); recordingChunks = []; recorder.ondataavailable = e => { if (e.data.size) recordingChunks.push(e.data); }; recorder.start(500); sendCallSignal({type:'recording_started'}).catch(()=>{}); $('#record-call').classList.add('recording'); $('#record-call span').textContent = 'Stop recording'; $('#recording-note').textContent = 'Recording your local camera and microphone.'; } catch { notify('The browser could not start the recording.'); } });
 $('#end-call').addEventListener('click', () => { closeCall(); $('#call-dialog').close(); notify('Call ended.'); });
 
