@@ -22,9 +22,22 @@ Notable changes per release. This project follows [Semantic Versioning](https://
 - Storefront: options that are no longer sold can be removed from the bag, damaged saved bags no longer stop the shop
   from loading, and the bag stops at the 50 per item the API accepts.
 - The service worker no longer stores page addresses with reset or verification tokens.
+- Checkout, restocking and product edits lock stock in one order, so orders that share products no longer risk a
+  deadlock, and a stock edit made during a checkout is logged against the right numbers.
+- Retrying a checkout with a changed bag or address is refused with a message that the first order was received; it used
+  to answer as if the changed order had been placed.
+- Sales analytics leave refunded returns out of daily sales and top products, and report `refunded_sales` and `net_sales`.
+- The dashboard notices new messages and incoming calls from every chat, on any page, not only the chat that is open.
+- The password reset page works under the deployed content security policy, which blocked its inline script. Reset and
+  verification tokens now travel in the URL fragment, which is not sent to servers; links already mailed keep working.
+- The admin console asks for the operator's password in a masked field.
 
 ### Performance and operations
 
+- Run `alembic upgrade head`: it adds `orders.idempotency_fingerprint` and the `media_cleanup` table.
+- The worker deletes product images from storage a day after they are replaced, removed or uploaded without being used.
+  Images left unused before this release are not found, because the bucket itself is never listed.
+- The merchant conversation list uses a fixed number of queries instead of two per chat.
 - `POST /stores/{slug}/carts/restore` is rate limited to 30 attempts per 15 minutes per client IP (IPv6 grouped by /64);
   over the limit it returns 429 with `Retry-After`.
 - Composite indexes on `orders` for buyer history, order lookup and the COD risk counts

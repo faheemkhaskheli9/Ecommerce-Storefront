@@ -117,7 +117,7 @@ def request_password_reset(data: PasswordResetRequest, request: Request, db: Ses
         f"password-reset:{user.id}:{int(now.timestamp() // 60)}",
         user.email,
         "Reset your Marketday password",
-        f"Reset your Marketday password within 30 minutes: {app_url}/reset-password.html?token={raw_token}",
+        f"Reset your Marketday password within 30 minutes: {app_url}/reset-password.html#token={raw_token}",
     )
     db.commit()
     return generic

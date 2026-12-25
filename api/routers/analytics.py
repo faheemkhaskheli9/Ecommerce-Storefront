@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response, Request
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from database import get_db
-from models import Order, OrderItem, Product, StorefrontEvent, User
+from models import Order, OrderItem, Product, ReturnRequest, StorefrontEvent, User
 from schemas import StorefrontEventCreate
 import main
 from main import current_user, ip_bucket, owner_store, record_auth_attempts
@@ -51,6 +51,12 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
             Order.status == "completed",
         )
     ) or 0
+    # A return has no amount of its own: refunding one gives back the whole order. It counts against the day the order
+    # was placed, like every other figure here.
+    refunded = select(ReturnRequest.id).where(ReturnRequest.order_id == Order.id, ReturnRequest.refund_status == "refunded").exists()
+    refunded_count, refunded_sales = db.execute(
+        select(func.count(Order.id), func.coalesce(func.sum(Order.total), 0)).where(*filters, Order.status == "completed", refunded)
+    ).one()
     completed_count = db.scalar(
         select(func.count(Order.id)).where(*filters, Order.status == "completed")
     ) or 0
@@ -63,14 +69,14 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
             func.sum(OrderItem.quantity * OrderItem.unit_price).label("sales"),
         )
         .join(Order, Order.id == OrderItem.order_id)
-        .where(*filters, Order.status == "completed")
+        .where(*filters, Order.status == "completed", ~refunded)
         .group_by(OrderItem.product_name)
         .order_by(func.sum(OrderItem.quantity).desc())
         .limit(5)
     ).all()
     daily_sales = db.execute(
         select(func.date(Order.created_at).label("day"), func.sum(Order.total).label("sales"))
-        .where(*filters, Order.status == "completed")
+        .where(*filters, Order.status == "completed", ~refunded)
         .group_by(func.date(Order.created_at)).order_by(func.date(Order.created_at).desc()).limit(31)
     ).all()
     event_counts = dict(db.execute(
@@ -95,6 +101,9 @@ def store_analytics(slug: str, start_date: date | None = None, end_date: date | 
         "returned_to_origin_count": int(rto_count),
         "returned_to_origin_rate": round(rto_count / (completed_count + rto_count), 4) if completed_count + rto_count else 0,
         "gross_sales": float(sales),
+        "refunded_sales": float(refunded_sales),
+        "refunded_order_count": int(refunded_count),
+        "net_sales": float(sales - refunded_sales),
         "top_products": [
             {"name": name, "units_sold": int(units), "sales": float(product_sales)}
             for name, units, product_sales in top_products

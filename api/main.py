@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from database import SessionLocal, get_db
 from email_worker import cancel_cart_reminders
-from models import AbandonedCart, AuditLog, AuthAttempt, CartReminderSuppression, CartUnsubscribeToken, Conversation, Customer, CustomerAddress, CustomerToken, DiscountCode, DiscountRedemption, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, Message, Notification, Order, OrderLookupAttempt, Product, ProductVariant, ReturnRequest, Store, StoreMember, StorefrontEvent, User
+from models import AbandonedCart, AuditLog, AuthAttempt, CartReminderSuppression, CartUnsubscribeToken, Conversation, Customer, CustomerAddress, CustomerToken, DiscountCode, DiscountRedemption, EmailOutbox, EmailVerificationToken, InventoryAdjustment, LoginSession, MediaCleanup, Message, Notification, Order, OrderLookupAttempt, Product, ProductVariant, ReturnRequest, Store, StoreMember, StorefrontEvent, User
 from schemas import ADDRESS_FIELDS, SuspensionUpdate, normalize_phone, strip_controls
 import media
 import uuid
@@ -318,7 +318,7 @@ def queue_email_verification(db: Session, user: User) -> str:
         f"email-verification:{user.id}:{int(now.timestamp() // 60)}",
         user.email,
         "Verify your Marketday email",
-        f"Verify your Marketday email within 48 hours: {app_url}/index.html?verify_email={raw_token}\n\n"
+        f"Verify your Marketday email within 48 hours: {app_url}/index.html#verify_email={raw_token}\n\n"
         "You will be asked to sign in first. If you did not create this Marketday account, ignore this email.",
     )
     return raw_token
@@ -414,15 +414,18 @@ def cancel_stale_unconfirmed_orders(db: Session, now: datetime | None = None) ->
     now = now or utcnow()
     cancelled = 0
     for store_id, hours in db.execute(select(Store.id, Store.unconfirmed_cancel_hours).where(Store.unconfirmed_cancel_hours > 0)).all():
-        # Commit per store so one store's failure does not roll back the others.
+        # Commit per order: holding one order's product locks while taking the next one's could deadlock with checkouts.
         try:
             store = db.get(Store, store_id)
-            stale = db.scalars(select(Order).where(Order.store_id == store_id, Order.status == "unconfirmed",
-                                                   Order.payment_status == "pending", Order.created_at < now - timedelta(hours=hours)).with_for_update(skip_locked=True)).all()
-            for order in stale:
-                apply_order_status(db, store, order, "cancelled", None)
-            db.commit()
-            cancelled += len(stale)
+            stale = select(Order).where(Order.store_id == store_id, Order.status == "unconfirmed",
+                                        Order.payment_status == "pending", Order.created_at < now - timedelta(hours=hours))
+            for order_id in db.scalars(stale.with_only_columns(Order.id).order_by(Order.id)).all():
+                # Re-checked under the lock: the buyer may have confirmed since the list was read.
+                order = db.scalar(stale.where(Order.id == order_id).with_for_update(skip_locked=True).execution_options(populate_existing=True))
+                if order:
+                    apply_order_status(db, store, order, "cancelled", None)
+                db.commit()
+                cancelled += bool(order)
         except Exception as error:
             db.rollback()
             logger.error("unconfirmed order sweep failed store=%s error=%s", store_id, type(error).__name__)
@@ -486,12 +489,26 @@ def apply_retention_policies(db: Session, now: datetime | None = None) -> int:
     return applied
 
 
+def queue_media_cleanup(db: Session, key: str | None) -> None:
+    """Have the worker look at a product image later and delete it if nothing uses it. Caller commits."""
+    if key and key.startswith("products/"):
+        db.add(MediaCleanup(key=key))
+
+
+def product_image_ready(db: Session, store: Store, key: str) -> bool:
+    """Whether a product may use this uploaded image. Locks its cleanup rows, so the worker cannot delete it meanwhile."""
+    if not media.valid_key_for_store(key, store.id):
+        return False
+    db.scalars(select(MediaCleanup).where(MediaCleanup.key == key).order_by(MediaCleanup.id).with_for_update()).all()
+    return media.object_exists(key)
+
+
 def restock_order_items(db: Session, store: Store, order: Order, reason: str, actor: User | None) -> None:
     """Put an order's quantities back on the shelf and log each move. Deleted products are skipped. Caller commits."""
     product_ids = {item.product_id for item in order.items if item.product_id is not None}
     variant_ids = {item.variant_id for item in order.items if item.variant_id is not None}
-    restock = db.scalars(select(Product).where(Product.store_id == store.id, Product.id.in_(product_ids)).with_for_update()).all() if product_ids else []
-    restock_variants = db.scalars(select(ProductVariant).where(ProductVariant.id.in_(variant_ids)).with_for_update()).all() if variant_ids else []
+    restock = db.scalars(select(Product).where(Product.store_id == store.id, Product.id.in_(product_ids)).order_by(Product.id).with_for_update()).all() if product_ids else []
+    restock_variants = db.scalars(select(ProductVariant).where(ProductVariant.id.in_(variant_ids)).order_by(ProductVariant.id).with_for_update()).all() if variant_ids else []
     by_id = {product.id: product for product in restock}
     by_variant = {variant.id: variant for variant in restock_variants}
     for item in order.items:

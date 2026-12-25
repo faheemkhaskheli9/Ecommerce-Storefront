@@ -7,7 +7,7 @@ from models import User
 from schemas import MediaUploadRequest
 import media
 import uuid
-from main import current_user, owner_store
+from main import current_user, owner_store, queue_media_cleanup
 
 router = APIRouter()
 
@@ -17,6 +17,8 @@ def media_upload_url(slug: str, data: MediaUploadRequest, user: User = Depends(c
     store = owner_store(slug, user, db, "manage_products")
     extension = media.CONTENT_TYPES[data.content_type]
     key = f"products/{store.id}/{uuid.uuid4().hex}.{extension}"
+    queue_media_cleanup(db, key)  # removed a day later if no product ends up using it
+    db.commit()
     return {"key": key, **media.create_upload(key, data.content_type, data.size)}
 
 

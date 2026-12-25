@@ -110,13 +110,31 @@ async function search() {
     ]));
 }
 
+// Opens a form dialog and resolves to true when it was submitted, false when it was cancelled or dismissed with Escape.
+function ask(selector) {
+  const dialog = $(selector);
+  dialog.returnValue = '';
+  dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'ok'), { once: true });
+    dialog.showModal();
+  });
+}
+
 // Re-authentication: the operator re-enters their own password for every suspend/reactivate.
 async function setSuspension(path, suspended, label) {
-  const reason = suspended ? window.prompt(`Reason for suspending ${label} (shown to them):`) : '';
-  if (suspended && !reason) return;
-  const password = window.prompt(`Confirm your own password to ${suspended ? 'suspend' : 'reactivate'} ${label}:`);
-  if (!password) return;
-  await api(path, { method: 'POST', body: JSON.stringify({ suspended, reason: reason || '', password }) });
+  const action = suspended ? 'Suspend' : 'Reactivate', reasonInput = $('#suspension-reason'), passwordInput = $('#suspension-password');
+  $('#suspension-title').textContent = `${action} ${label}`;
+  $('#suspension-submit').textContent = action;
+  $('#suspension-submit').className = suspended ? 'danger' : '';
+  $('#suspension-reason-field').hidden = !suspended;
+  reasonInput.required = suspended;
+  reasonInput.value = passwordInput.value = '';
+  const confirmed = await ask('#suspension-dialog');
+  const reason = reasonInput.value.trim(), password = passwordInput.value;
+  passwordInput.value = ''; // never left in the page
+  if (!confirmed) return;
+  await api(path, { method: 'POST', body: JSON.stringify({ suspended, reason, password }) });
   await Promise.all([$('#query').value.trim().length < 2 ? null : search(), loadDiagnostics()]);
 }
 
@@ -146,10 +164,15 @@ async function loadReports() {
 }
 
 async function resolveReport(report) {
-  const status = window.prompt('New status (reviewing, resolved, dismissed):', 'resolved');
-  if (!status) return;
-  const resolution = window.prompt('What did you do? (required to close a report)') || '';
-  await api(`/admin/reports/${report.id}`, { method: 'PATCH', body: JSON.stringify({ status: status.trim(), resolution }) });
+  const statusInput = $('#report-new-status'), resolutionInput = $('#report-resolution');
+  const needResolution = () => { resolutionInput.required = statusInput.value !== 'reviewing'; };
+  statusInput.value = 'resolved';
+  statusInput.onchange = needResolution;
+  resolutionInput.value = report.resolution || '';
+  needResolution();
+  if (!await ask('#report-dialog')) return;
+  const status = statusInput.value, resolution = resolutionInput.value.trim();
+  await api(`/admin/reports/${report.id}`, { method: 'PATCH', body: JSON.stringify({ status, resolution }) });
   await Promise.all([loadReports(), loadDiagnostics()]);
 }
 
