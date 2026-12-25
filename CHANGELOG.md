@@ -31,6 +31,8 @@ Notable changes per release. This project follows [Semantic Versioning](https://
 - The password reset page works under the deployed content security policy, which blocked its inline script. Reset and
   verification tokens now travel in the URL fragment, which is not sent to servers; links already mailed keep working.
 - The admin console asks for the operator's password in a masked field.
+- "Add a product" opened as "Edit product" with no category chosen, so a new product could not be saved until one was
+  picked. The price label no longer breaks over two lines.
 
 ### Performance and operations
 
@@ -40,7 +42,12 @@ Notable changes per release. This project follows [Semantic Versioning](https://
   request line, which printed query strings, is off.
 - The orders CSV is streamed 500 orders at a time instead of being built in memory.
 - Icon-only buttons have names for screen readers.
-- CI also checks formatting, test coverage and button names.
+- CI also checks formatting, test coverage and button names, and runs the main shopper and merchant flows in a real
+  browser (`e2e/`).
+- Load test with budgets: `scripts/load_test.py` and `docs/PERFORMANCE.md`.
+- The production runbook has tested steps for restoring the database and for rolling back a release that added a
+  migration.
+- SQLAlchemy 2.1, plus updates of the other dependencies.
 - Run `alembic upgrade head`: it adds `orders.idempotency_fingerprint` and the `media_cleanup` table.
 - The worker deletes product images from storage a day after they are replaced, removed or uploaded without being used.
   Images left unused before this release are not found, because the bucket itself is never listed.

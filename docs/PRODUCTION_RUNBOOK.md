@@ -21,11 +21,11 @@
 - Changes go through a pull request. CI runs Python tests and lint, JavaScript syntax checks, a frontend build, a clean Alembic upgrade, a check that `api/requirements.lock` (what Render installs) matches `api/requirements.txt`, tests against the locked versions, and `pip-audit` against the lockfile.
 - The Render web service runs Alembic migrations as a pre-deploy command. Take/confirm a database backup before a release that changes schema or stored data.
 - Check the deployment health endpoint and Render logs after rollout. The health endpoint checks database connectivity; it does not replace alerting or uptime monitoring.
-- For a failed release, stop further deploys, inspect the failing check/log, and deploy the last known-good commit. Do not downgrade a production database automatically. Restore from a verified backup only after assessing writes made since the release.
+- For a failed release, stop further deploys, inspect the failing check/log, and follow [Roll back a release](#roll-back-a-release). Do not downgrade a production database automatically.
 
 ## Recovery and operations
 
-- Confirm database backup availability and perform a restore rehearsal before relying on the service for live orders.
+- Rehearse [Restore the database](#restore-the-database) before relying on the service for live orders, then every quarter.
 - Keep an operator contact and incident notes outside this repository. Rotate SMTP, R2, and signing credentials in Render after suspected exposure; redeploy services that use the changed secret.
 - Check `/health`, background worker logs, failed outbox rows, storage usage, and order completion status during routine operations.
 - The background worker (Render service `marketday-email-worker`, `api/email_worker.py`) is the only scheduler. Besides sending mail it runs the unconfirmed-order auto-cancel sweep every 60 seconds, the abandoned-cart sweep every 5 minutes, and an hourly purge of storefront analytics events older than 180 days, rate-limit digests older than a day, and call-signalling rows older than two hours. The same hourly run deletes product images nothing has used for a day, taking candidates from the `media_cleanup` table only (it never lists the bucket); a failed delete is retried a day later. Once a day, and at every worker start, it also applies each store's own retention period to that store's messages, audit logs and analytics events (suspended stores and stores with a suspended owner are skipped; it logs `retention applied store=<id>` with row counts only; a run that fails outright is retried an hour later). None of that happens while the worker is down. The deletion is permanent: the only copies are a database backup and whatever CSV the merchant downloaded from Settings, which covers one day ahead at the time of the download. Before the first deploy of this worker, run `select slug, retention_days from stores where retention_days > 0`: those stores lose their older rows on the worker's first pass, so warn the owners or set the value to 0 first.
@@ -33,6 +33,90 @@
 - Do not serve application secrets in frontend configuration. `config.js` contains only the public API origin.
 - Leave `ADVANCE_PAYMENTS_ENABLED` unset for v1: checkout stays cash on delivery only. Set it to `1` on the API to bring back merchant-configured advance prepayment.
 - Set `PLATFORM_ADMIN_EMAILS` on the API to the comma-separated addresses that may open the platform console at `admin.html`. Those accounts register and verify their email like any other user; the variable is the only thing that grants the role, so revoking access means editing it and redeploying the API. Keep the list short, use accounts that exist only for operations, and review `/admin/audit-logs` after any support or abuse action.
+
+## Restore the database
+
+Never restore over the live database. Restore into a new one, check it, then switch.
+
+**Choose the copy**
+
+- Lost or damaged data in the last days: on the Render database's **Recovery** page, use **Point-in-Time Recovery** with a time just before the damage. It creates a new database and leaves the live one alone. The window is 3 days on a Hobby workspace and 7 days on Pro or higher, and the chosen time must be at least 10 minutes ago.
+- Anything older, or a copy kept outside Render: a file made with `pg_dump`. Make one before every release that changes the schema:
+
+  ```bash
+  pg_dump "$LIVE_URL" -Fc --no-owner --no-privileges -f marketday-$(date +%F).dump
+  ```
+
+  `LIVE_URL` is the database's **External Database URL**. Use `pg_dump` of the server's major version or newer. The file holds buyers' personal data: store it encrypted, and delete it when it is no longer needed.
+
+**Restore a dump into an empty database** (skip this for point-in-time recovery). `SCRATCH_URL` is a new, empty database, never the live one:
+
+```bash
+pg_restore --exit-on-error --no-owner --no-privileges -d "$SCRATCH_URL" marketday-<date>.dump
+```
+
+**Check the copy**
+
+1. Compare the row counts. For a dump taken a moment ago they match, apart from rows written since; for an older copy, look for tables that are empty or far too small:
+
+   ```bash
+   psql "$LIVE_URL" -X -A -t -f scripts/table_counts.sql > live.txt
+   psql "$SCRATCH_URL" -X -A -t -f scripts/table_counts.sql > restored.txt
+   diff live.txt restored.txt
+   ```
+
+2. From `api/`, `DATABASE_URL="$SCRATCH_URL" alembic current` prints the revision the live database has.
+3. Start only the API against the copy, on your own machine: `DATABASE_URL="$SCRATCH_URL" uvicorn main:app --port 8010`. `http://localhost:8010/health` says `"database":"ready"`, and `/stores/<slug>/catalog` lists the products of a known store. Do **not** start the worker: it would email real buyers from the copy.
+
+**Switch to the copy** (a real recovery only)
+
+1. Suspend `marketday-email-worker` and `marketday-api` in Render, so nothing more is written to the damaged database.
+2. Decide what happens to orders placed after the restore point. They are not in the copy: export them from the old database first, and contact those buyers.
+3. Set `DATABASE_URL` of **both** services to the new database's internal URL. `render.yaml` fills `DATABASE_URL` from the database named there, so change it in `render.yaml` as well, or the next Blueprint sync points the services back at the old one.
+4. Mail that was waiting at the restore point would go out a second time. Mark it as failed in the copy, then resend by hand what is really missing:
+
+   ```sql
+   UPDATE email_outbox SET status = 'failed' WHERE status = 'pending';
+   ```
+
+5. Resume the API, run `scripts/smoke_test.py`, then resume the worker.
+6. Keep the old database until the missing orders are settled.
+
+**Every quarter**, and before the first live order: do a restore up to the end of "Check the copy", then delete the scratch database and the dump. Put a repeating reminder in the operator's calendar, and record each run here:
+
+| Date | Copy used | Time taken | Result |
+| --- | --- | --- | --- |
+| | | | |
+
+## Roll back a release
+
+The API runs `alembic upgrade head` before each deploy, and a database migration is **not** undone when older code is deployed.
+
+| The release | What to do |
+| --- | --- |
+| Added no migration | Use **Rollback** on the last good deploy of **both** services. Render then turns auto-deploy off; turn it on again after the fix. |
+| Added a migration | Do not redeploy the older commit: it does not contain the new migration, so its pre-deploy step stops with `Can't locate revision identified by ...`. Revert the code and keep the migration files, as below. |
+
+**Revert the code, keep the migration.** Older code runs on the newer schema as long as the migration only added things, which is the rule for this project: a column is dropped one release after the code stops using it.
+
+```bash
+git revert --no-commit <bad commit>        # add -m 1 for a merge commit
+git checkout HEAD -- api/migrations/versions
+git commit -m "Revert <release>"
+```
+
+Merge it through a pull request as usual. The pre-deploy step then has nothing to do.
+
+**Undo the migration itself** only when the migration is the problem, and after taking a dump. Undoing one drops the columns and tables it added, with their data. Read its `downgrade()` first. Example: `20261024orderindexes` only adds two indexes to `orders`, and the revision before it is `20261006cartrecovery`:
+
+```bash
+cd api
+export DATABASE_URL="$LIVE_URL"
+alembic current                          # which revision is live
+alembic downgrade 20261006cartrecovery   # from a checkout that still contains the newer files
+```
+
+This also undoes every migration after that one, so check the list with `alembic history -r 20261006cartrecovery:current` before running it. Do it with the API and worker suspended when a column the running code uses goes away, then deploy a commit without that migration.
 
 ## Monitoring and alerts
 

@@ -24,7 +24,8 @@ Stop at the first unexpected result and fix it before continuing.
 - [ ] Production startup guard reviewed — expected: the API and the background worker both
       refuse to start in production without `ENVIRONMENT`, `MEDIA_SIGNING_KEY`, HTTPS
       `ALLOWED_ORIGINS` and an `https://` `PUBLIC_APP_URL`.
-- [ ] Database backup taken and a restore rehearsed into a scratch database — expected:
+- [ ] Database backup taken and a restore rehearsed into a scratch database, following
+      "Restore the database" in `docs/PRODUCTION_RUNBOOK.md` — expected:
       the restored copy serves `/health` with `"database":"ready"` and the row counts
       match the backup.
 - [ ] Uptime alert configured on `/health` — expected: a deliberately failing check
@@ -92,6 +93,8 @@ Use a throwaway merchant account and a throwaway buyer email on each environment
 
 ## 4. If a step fails
 
-Stop further deploys, fix forward or deploy the last known-good commit, and do not
-downgrade a production database automatically. Restore from a verified backup only after
-assessing the writes made since the release.
+Stop further deploys, then fix forward or follow "Roll back a release" in
+`docs/PRODUCTION_RUNBOOK.md`. If the release added a migration, deploying the older commit
+fails; revert the code and keep the migration file. Do not downgrade a production database
+automatically. Restore from a verified backup only after assessing the writes made since the
+release.
