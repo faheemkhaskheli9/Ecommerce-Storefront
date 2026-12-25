@@ -34,6 +34,13 @@ Notable changes per release. This project follows [Semantic Versioning](https://
 
 ### Performance and operations
 
+- `/health` reports whether the background worker is alive (`worker`: `ok`, `stale` or `unknown`), and the platform
+  console shows when it was last seen, how many emails wait and the age of the oldest.
+- `LOG_FORMAT=json` writes logs as JSON lines. `SENTRY_DSN` turns on error reports that carry no buyer data. uvicorn's
+  request line, which printed query strings, is off.
+- The orders CSV is streamed 500 orders at a time instead of being built in memory.
+- Icon-only buttons have names for screen readers.
+- CI also checks formatting, test coverage and button names.
 - Run `alembic upgrade head`: it adds `orders.idempotency_fingerprint` and the `media_cleanup` table.
 - The worker deletes product images from storage a day after they are replaced, removed or uploaded without being used.
   Images left unused before this release are not found, because the bucket itself is never listed.

@@ -29,11 +29,37 @@
 - Keep an operator contact and incident notes outside this repository. Rotate SMTP, R2, and signing credentials in Render after suspected exposure; redeploy services that use the changed secret.
 - Check `/health`, background worker logs, failed outbox rows, storage usage, and order completion status during routine operations.
 - The background worker (Render service `marketday-email-worker`, `api/email_worker.py`) is the only scheduler. Besides sending mail it runs the unconfirmed-order auto-cancel sweep every 60 seconds, the abandoned-cart sweep every 5 minutes, and an hourly purge of storefront analytics events older than 180 days, rate-limit digests older than a day, and call-signalling rows older than two hours. The same hourly run deletes product images nothing has used for a day, taking candidates from the `media_cleanup` table only (it never lists the bucket); a failed delete is retried a day later. Once a day, and at every worker start, it also applies each store's own retention period to that store's messages, audit logs and analytics events (suspended stores and stores with a suspended owner are skipped; it logs `retention applied store=<id>` with row counts only; a run that fails outright is retried an hour later). None of that happens while the worker is down. The deletion is permanent: the only copies are a database backup and whatever CSV the merchant downloaded from Settings, which covers one day ahead at the time of the download. Before the first deploy of this worker, run `select slug, retention_days from stores where retention_days > 0`: those stores lose their older rows on the worker's first pass, so warn the owners or set the value to 0 first.
-- Both services log to stdout with stdlib `logging` (`LOG_LEVEL`, default `INFO`). Watch for `ERROR`: an unhandled 500 logs the method, the route template, a request id and the exception type and code location, and the worker logs email retries at `WARNING` and a give-up at `ERROR` with the outbox id. Log lines deliberately carry no buyer data and no exception message, so reproducing a 500 means matching the request id the caller was given against the code location in the line.
-- Configure Render/Cloudflare uptime alerts and error reporting in their dashboards; this repository does not provision external alerting accounts.
+- Logs and alerts are described in [Monitoring and alerts](#monitoring-and-alerts).
 - Do not serve application secrets in frontend configuration. `config.js` contains only the public API origin.
 - Leave `ADVANCE_PAYMENTS_ENABLED` unset for v1: checkout stays cash on delivery only. Set it to `1` on the API to bring back merchant-configured advance prepayment.
 - Set `PLATFORM_ADMIN_EMAILS` on the API to the comma-separated addresses that may open the platform console at `admin.html`. Those accounts register and verify their email like any other user; the variable is the only thing that grants the role, so revoking access means editing it and redeploying the API. Keep the list short, use accounts that exist only for operations, and review `/admin/audit-logs` after any support or abuse action.
+
+## Monitoring and alerts
+
+**What `/health` reports.** The API answers `503` when the database is unreachable. It always answers `200` when only the worker is in trouble, and says so in the `worker` field, because restarting a healthy API would not bring the worker back:
+
+| `worker` | Meaning |
+| --- | --- |
+| `ok` | The worker finished a loop recently. |
+| `stale` | Not seen for `WORKER_STALE_SECONDS` (API variable, default `600`). Order emails, auto-cancel and retention have stopped. |
+| `unknown` | It has never run against this database. |
+
+The worker writes its heartbeat at most every 30 seconds, after doing its work. A batch of slow image downloads or mail timeouts can hold it for a few minutes, so do not set the threshold under 300.
+
+**Set up the alerts (once).** Use any uptime monitor that can check the page text, and send its alerts to an address and phone somebody reads:
+
+1. API down: check `https://<api>/health` every minute and alert when it is not `200` twice in a row.
+2. Worker stopped: check the same address every 5 minutes and alert when the text `"worker":"ok"` is missing.
+3. Render, both services: turn on failed-deploy and crash notifications.
+4. Errors (optional): create a project at a Sentry-compatible service, set its DSN as `SENTRY_DSN` on **both** services, and add an alert rule for new issues.
+
+**When the worker is stale.** Open the platform console (`admin.html`): Diagnostics shows when the worker was last seen, how many emails wait and how old the oldest is. Then read the logs of `marketday-email-worker` and restart it. Waiting mail is sent when it comes back.
+
+**Logs.** Both services write to stdout. `LOG_LEVEL` defaults to `INFO`. `LOG_FORMAT=json` (set in `render.yaml`) writes one JSON object per line with `time`, `level`, `logger`, `message` and every `name=value` pair of the message as its own field; anything else gives plain text. The API logs one line per request; uvicorn's own request line is off because it prints the query string. Watch for `ERROR`; the worker logs mail retries at `WARNING` and a give-up at `ERROR` with the outbox id.
+
+**Finding a 500.** The error response and its `X-Request-Id` header carry a request id. Search the API logs for that id: the `unhandled error` line gives the route, the exception type and the `file:line` that raised it. With `SENTRY_DSN` set, the report has the same id in its `request_id` tag, plus the call stack.
+
+**What is never logged or reported.** Buyer data, exception messages, request bodies, headers, query strings and local variables. Error reports are rebuilt from a short list of safe fields (`api/observability.py`), and emails and phone numbers in log text are masked.
 
 ## Custom domains and sitemap
 

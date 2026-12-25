@@ -55,6 +55,7 @@ from models import (
     StorefrontEvent,
     User,
 )
+from observability import configure_error_reporting, configure_logging, report_error
 from schemas import ADDRESS_FIELDS, SuspensionUpdate, normalize_phone, strip_controls
 import media
 import uuid
@@ -62,14 +63,10 @@ import uuid
 logger = logging.getLogger("marketday")
 
 
-def configure_logging() -> None:
-    """One basicConfig per process; shared with the email worker. Never log message bodies or exception text - both carry buyer data."""
-    logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(name)s %(message)s")
-
-
 @asynccontextmanager
 async def lifespan(_app):
     configure_logging()
+    configure_error_reporting(app.version)
     # Checked at server startup, not import, so the email worker can import this module without web-only secrets.
     check_production_config()
     logger.info("startup returns_enabled=%s", returns_enabled())
@@ -200,6 +197,7 @@ async def log_unhandled_error(request: Request, error: Exception):
         type(error).__name__,
         where,
     )
+    report_error(error, method=request.method, route=getattr(route, "path", "unmatched"), request_id=request_id)
     return JSONResponse({"detail": "Internal server error", "request_id": request_id}, status_code=500)
 
 

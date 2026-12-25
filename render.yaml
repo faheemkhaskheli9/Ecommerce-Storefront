@@ -55,6 +55,10 @@ services:
         sync: false
       - key: TURN_CREDENTIAL
         sync: false
+      - key: LOG_FORMAT
+        value: json
+      - key: SENTRY_DSN
+        sync: false
 
   # Background worker: email outbox, unconfirmed-order auto-cancel, cart reminders, hourly purge, daily store retention.
   # The service keeps its v1 name - renaming a Blueprint service makes Render create a new one.
@@ -86,3 +90,7 @@ services:
         sync: false
       - key: ENVIRONMENT
         value: production
+      - key: LOG_FORMAT
+        value: json
+      - key: SENTRY_DSN
+        sync: false

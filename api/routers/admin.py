@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 from database import get_db
+from email_worker import worker_status
 from models import AbuseReport, AuditLog, Customer, EmailOutbox, LoginSession, Order, Product, Store, StoreMember, User
 from schemas import AbuseReportCreate, AbuseReportResolution, SuspensionUpdate
 import main
@@ -15,6 +16,7 @@ from main import (
     admin_store_row,
     admin_user_row,
     apply_suspension,
+    as_utc,
     ip_bucket,
     mask_email,
     platform_admin,
@@ -188,7 +190,13 @@ def admin_diagnostics(admin: User = Depends(platform_admin), db: Session = Depen
     pending_domains = db.scalars(
         select(Store).where(Store.custom_domain.is_not(None), Store.domain_verification_token.is_not(None)).order_by(Store.id).limit(50)
     ).all()
+    status, seen_at = worker_status(db)
+    pending, oldest_pending = db.execute(select(func.count(), func.min(EmailOutbox.created_at)).where(EmailOutbox.status == "pending")).one()
     return {
+        "worker": status,
+        "worker_seen_at": seen_at.isoformat() if seen_at else None,
+        "email_pending": pending,
+        "email_oldest_pending_minutes": int((utcnow() - as_utc(oldest_pending)).total_seconds() // 60) if oldest_pending else None,
         "email_failed": db.scalar(select(func.count()).select_from(EmailOutbox).where(EmailOutbox.status == "failed")),
         "email_stuck_pending": db.scalar(
             select(func.count()).select_from(EmailOutbox).where(EmailOutbox.status == "pending", EmailOutbox.next_attempt_at < stuck_since)

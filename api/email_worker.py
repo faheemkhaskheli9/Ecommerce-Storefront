@@ -35,10 +35,13 @@ from models import (
     Store,
     StorefrontEvent,
     User,
+    WorkerHeartbeat,
 )
 
 MAX_ATTEMPTS = 8
 SWEEP_SECONDS = 60
+HEARTBEAT_SECONDS = 30
+WORKER_NAME = "email-worker"
 CART_REMINDER_AFTER = timedelta(hours=4)
 CART_REMINDER_TOO_LATE = timedelta(hours=48)
 CART_RETENTION = timedelta(days=30)
@@ -396,13 +399,35 @@ def queue_cart_reminder(db: Session, cart: AbandonedCart, now: datetime, app_url
     return True
 
 
+def record_heartbeat() -> None:
+    with SessionLocal() as db:
+        db.merge(WorkerHeartbeat(name=WORKER_NAME, seen_at=datetime.now(timezone.utc)))
+        db.commit()
+
+
+def worker_status(db: Session) -> tuple[str, datetime | None]:
+    """`ok`, `stale` (not seen for WORKER_STALE_SECONDS, default 10 minutes) or `unknown` (never seen)."""
+    seen_at = db.scalar(select(WorkerHeartbeat.seen_at).where(WorkerHeartbeat.name == WORKER_NAME))
+    if not seen_at:
+        return "unknown", None
+    seen_at = seen_at if seen_at.tzinfo else seen_at.replace(tzinfo=timezone.utc)
+    try:
+        threshold = int(os.getenv("WORKER_STALE_SECONDS", ""))
+    except ValueError:
+        threshold = 600
+    return "ok" if datetime.now(timezone.utc) - seen_at <= timedelta(seconds=threshold) else "stale", seen_at
+
+
 def main() -> None:
     # Imported here, not at module scope, so the worker only builds the web app's module graph when it actually starts.
-    from main import check_public_app_url, configure_logging
+    from main import app, check_public_app_url
+    from observability import configure_error_reporting, configure_logging
 
     configure_logging()
+    configure_error_reporting(app.version)
     check_public_app_url()
     last_sweep = last_cart_sweep = last_purge = 0.0
+    last_beat = float("-inf")
     last_retention = float("-inf")  # not 0.0: monotonic() can be under a day on a fresh host, which would skip the first run
     while True:
         if time.monotonic() - last_sweep >= SWEEP_SECONDS:
@@ -448,7 +473,15 @@ def main() -> None:
             except Exception as error:
                 logger.error("retention sweep failed error=%s", type(error).__name__)
                 last_retention -= RETENTION_SWEEP_SECONDS - PURGE_SWEEP_SECONDS  # try again in an hour, not tomorrow
-        if not deliver_one():
+        delivered = deliver_one()
+        # After the work, so a loop that keeps failing or hangs shows as stale.
+        if time.monotonic() - last_beat >= HEARTBEAT_SECONDS:
+            try:
+                record_heartbeat()
+                last_beat = time.monotonic()
+            except Exception as error:
+                logger.error("heartbeat failed error=%s", type(error).__name__)
+        if not delivered:
             time.sleep(10)
 
 

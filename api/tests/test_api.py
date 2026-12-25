@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import email_worker
+import observability
 import main as api_main
 from datetime import datetime, timedelta, timezone
 import threading
@@ -34,6 +35,7 @@ from models import (
     Review,
     Store,
     StorefrontEvent,
+    WorkerHeartbeat,
 )
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
@@ -1793,7 +1795,159 @@ def test_public_app_url_guard_is_off_outside_production(monkeypatch):
 
 def test_health_reports_version(client):
     body = client.get("/health").json()
-    assert body == {"status": "ok", "database": "ready", "version": "1.0.0"}
+    assert body == {"status": "ok", "database": "ready", "version": "1.0.0", "worker": "unknown"}
+
+
+def test_health_reports_worker_heartbeat_and_stays_200_when_stale(client, monkeypatch):
+    monkeypatch.setattr(email_worker, "SessionLocal", client.test_session_factory)
+    email_worker.record_heartbeat()
+    email_worker.record_heartbeat()  # updates the same row
+    assert client.get("/health").json()["worker"] == "ok"
+    with client.test_session_factory() as db:
+        row = db.scalars(select(WorkerHeartbeat)).one()
+        row.seen_at = datetime.now(timezone.utc) - timedelta(minutes=11)
+        db.commit()
+    stale = client.get("/health")
+    assert stale.status_code == 200 and stale.json()["worker"] == "stale" and stale.json()["status"] == "ok"
+    monkeypatch.setenv("WORKER_STALE_SECONDS", "900")
+    assert client.get("/health").json()["worker"] == "ok"
+    monkeypatch.setenv("WORKER_STALE_SECONDS", "ten")  # a typo falls back to the default
+    assert client.get("/health").json()["worker"] == "stale"
+
+
+class StopLoop(BaseException):
+    pass
+
+
+def test_worker_loop_records_a_heartbeat_even_when_sweeps_fail(client, monkeypatch):
+    def broken():
+        raise RuntimeError("sweep down")
+
+    def stop(_seconds):
+        raise StopLoop
+
+    monkeypatch.setattr(email_worker, "SessionLocal", client.test_session_factory)
+    for name in ("sweep_unconfirmed_orders", "sweep_store_retention"):
+        monkeypatch.setattr(email_worker, name, broken)
+    monkeypatch.setattr(email_worker.time, "sleep", stop)
+    with pytest.raises(StopLoop):
+        email_worker.main()
+    assert client.get("/health").json()["worker"] == "ok"
+
+
+def test_admin_diagnostics_show_worker_and_queue(client, monkeypatch):
+    monkeypatch.setattr(email_worker, "SessionLocal", client.test_session_factory)
+    monkeypatch.setenv("PLATFORM_ADMIN_EMAILS", "root@example.com")
+    root = merchant(client, "root@example.com")
+    verify_email(client, root)
+    with client.test_session_factory() as db:
+        db.execute(delete(EmailOutbox))
+        db.commit()
+    empty = client.get("/admin/diagnostics", headers=root).json()
+    assert (empty["worker"], empty["worker_seen_at"], empty["email_pending"], empty["email_oldest_pending_minutes"]) == ("unknown", None, 0, None)
+    email_worker.record_heartbeat()
+    with client.test_session_factory() as db:
+        for minutes in (5, 90):
+            created = datetime.now(timezone.utc) - timedelta(minutes=minutes, seconds=5)
+            db.add(EmailOutbox(event_key=f"q-{minutes}", recipient="b@example.com", subject="s", body="b", created_at=created))
+        db.commit()
+    body = client.get("/admin/diagnostics", headers=root).json()
+    assert (body["worker"], body["email_pending"], body["email_oldest_pending_minutes"]) == ("ok", 2, 90)
+    assert datetime.fromisoformat(body["worker_seen_at"]).tzinfo
+
+
+def json_log(msg, *args, **extra):
+    record = logging.LogRecord("marketday", logging.INFO, __file__, 1, msg, args, extra.get("exc_info"))
+    return json.loads(observability.JsonFormatter().format(record))
+
+
+def test_json_log_lines_carry_the_fields_of_the_text_lines(client, caplog):
+    with caplog.at_level(logging.INFO, logger="marketday"):
+        client.get("/stores/nope?email=buyer@example.com")
+    record = next(r for r in caplog.records if r.getMessage().startswith("request "))
+    line = observability.JsonFormatter().format(record)
+    entry = json.loads(line)
+    assert (entry["method"], entry["route"], entry["status"], entry["level"]) == ("GET", "/stores/{slug}", 404, "INFO")
+    assert isinstance(entry["ms"], int) and len(entry["request_id"]) == 12 and "buyer@example.com" not in line
+    # Pairs are matched by position, a plain %s is skipped, and a field cannot overwrite the envelope.
+    assert json_log("purged %s count=%s level=%s", {"a": 1}, 3, "x")["count"] == 3
+    assert json_log("a level=%s", "x")["level"] == "INFO"
+    assert json_log("a\nb")["message"] == "a\nb"
+
+
+def test_json_log_of_an_exception_names_only_its_type():
+    try:
+        raise ValueError("buyer@example.com")
+    except ValueError:
+        line = json.dumps(json_log("failed", exc_info=sys.exc_info()))
+    assert '"error": "ValueError"' in line and "buyer@example.com" not in line
+
+
+def test_log_format_setting_and_uvicorn_lines(tmp_path):
+    """Run as the real server process, because uvicorn's own loggers are only set up there."""
+    script = (
+        "import logging, logging.config, uvicorn.config, observability\n"
+        "logging.config.dictConfig(uvicorn.config.LOGGING_CONFIG)\n"
+        "observability.configure_logging()\n"
+        "logging.getLogger('marketday').info('hello route=%s', '/x')\n"
+        "logging.getLogger('uvicorn.access').info('%s - \"%s %s HTTP/%s\" %d', '1.1.1.1', 'GET', '/a?token=secret', '1.1', 200)\n"
+        "logging.getLogger('uvicorn.error').info('started')\n"
+        "try:\n    raise ValueError('buyer@example.com')\n"
+        "except ValueError:\n    logging.getLogger('uvicorn.error').error('Exception in ASGI application', exc_info=True)\n"
+    )
+    outputs = {}
+    for log_format in ("json", "text"):
+        env = {**os.environ, "LOG_FORMAT": log_format, "ENVIRONMENT": "production"}
+        run = subprocess.run([sys.executable, "-c", script], cwd=os.path.dirname(api_main.__file__), env=env, capture_output=True, text=True, check=True)
+        outputs[log_format] = run.stderr + run.stdout
+        assert "secret" not in outputs[log_format] and "buyer@example.com" not in outputs[log_format]
+    lines = [json.loads(line) for line in outputs["json"].splitlines()]
+    assert [line["message"] for line in lines] == ["hello route=/x", "started"] and lines[0]["route"] == "/x"
+    assert "INFO marketday hello route=/x" in outputs["text"]
+
+
+def test_error_reports_are_off_without_a_dsn(monkeypatch):
+    monkeypatch.delenv("SENTRY_DSN", raising=False)
+    assert observability.configure_error_reporting() is False
+    observability.report_error(ValueError("x"))  # no client, nothing raised
+
+
+def test_error_reports_carry_no_buyer_data(client, monkeypatch):
+    import sentry_sdk
+
+    sent = []
+
+    class Capture(sentry_sdk.transport.Transport):
+        def capture_envelope(self, envelope):
+            sent.extend((item.type, json.loads(item.get_bytes())) for item in envelope.items)
+
+    monkeypatch.setenv("SENTRY_DSN", "https://public@errors.invalid/1")
+    try:
+        assert observability.configure_error_reporting("1.0.0", transport=Capture)
+
+        def boom(*_args, **_kwargs):
+            buyer = "buyer@example.com"
+            raise RuntimeError(f"insert failed for {buyer} +1 555 010 9999")
+
+        monkeypatch.setattr("routers.system.worker_status", boom)
+        quiet = TestClient(api_main.app, raise_server_exceptions=False)
+        response = quiet.get("/health?email=buyer@example.com", headers={"Authorization": "Bearer hunter2"})
+        logging.getLogger("marketday").error("send failed to=%s phone=%s", "buyer@example.com", "+1 555 010 9999")
+        logging.getLogger("marketday").warning("retry for buyer@example.com")
+        sentry_sdk.get_client().flush()
+    finally:
+        sentry_sdk.get_client().close()
+        sentry_sdk.get_global_scope().set_client(None)
+    assert response.status_code == 500
+    # Two error reports and nothing else: the 500 once, not again for its log line, and no raw log stream.
+    assert [kind for kind, _ in sent] == ["event", "event"]
+    events = [event for _, event in sent]
+    text = json.dumps(events)
+    for private in ("buyer@example.com", "555 010", "hunter2", "insert failed"):
+        assert private not in text
+    assert events[0]["exception"]["values"][0]["type"] == "RuntimeError"
+    assert events[0]["exception"]["values"][0]["stacktrace"]["frames"][-1]["function"] == "boom"
+    assert events[0]["tags"] == {"method": "GET", "route": "/health", "request_id": response.json()["request_id"]}
 
 
 def test_auto_cancel_off_by_default_and_ignores_legacy_pending(client):
