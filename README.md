@@ -40,6 +40,16 @@ Render installs `api/requirements.lock`, and CI fails when it no longer matches 
 uv pip compile requirements.txt --universal --python-version 3.12 --no-header --no-annotate -o requirements.lock
 ```
 
+### Browser tests
+
+Three flows run in Chromium against a new local SQLite database and a fresh frontend build: a buyer orders and tracks, a merchant opens a shop and handles an order, and a buyer cancels. Ports 8000 and 8788 must be free, and the API's Python packages must be on the active environment.
+
+```bash
+cd e2e && npm ci && npx playwright install chromium && npm test
+```
+
+When a test fails, `e2e/test-results` holds its screenshot and trace (`npx playwright show-trace <trace.zip>`). CI uploads the same files as `browser-test-report`.
+
 ## Current features
 
 - Merchant registration, sign-in, 30-day revocable sessions, email-based one-time password reset, email verification, shop creation, and multiple shops per account.

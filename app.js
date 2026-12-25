@@ -629,8 +629,8 @@ $('#settings-form').addEventListener('submit', async event => {
 });
 $('#settings-form [name="slug"]').addEventListener('input', event => { event.target.value = event.target.value.toLowerCase().replace(/[^a-z0-9-]/g, '').replace(/--+/g, '-'); });
 
-$('#add-product-open').addEventListener('click', openProduct); $('#products-add').addEventListener('click', openProduct); $('#store-add').addEventListener('click', openProduct);
-$$('[data-open-add]').forEach(button => button.addEventListener('click', openProduct));
+$('#add-product-open').addEventListener('click', () => openProduct()); $('#products-add').addEventListener('click', () => openProduct()); $('#store-add').addEventListener('click', () => openProduct());
+$$('[data-open-add]').forEach(button => button.addEventListener('click', () => openProduct()));
 $$('[data-close]').forEach(button => button.addEventListener('click', () => $(`#${button.dataset.close}`).close()));
 $('#photo-file').addEventListener('change', event => { const file = event.target.files[0]; event.target.value = ''; choosePhoto(file); }); $('#photo-camera').addEventListener('change', event => { const file = event.target.files[0]; event.target.value = ''; choosePhoto(file); });
 $('#photo-remove').addEventListener('click', () => { if (pendingImagePreview) URL.revokeObjectURL(pendingImagePreview); pendingImage = null; pendingImagePreview = ''; imageRemoved = true; $('#image-preview').innerHTML = '<span>Photo will be removed when you save.</span>'; $('#photo-remove').hidden = true; });
