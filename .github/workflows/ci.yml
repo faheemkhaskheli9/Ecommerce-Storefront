@@ -33,8 +33,9 @@ jobs:
           uv pip compile requirements.txt --universal --python-version 3.12 --no-header --no-annotate -o requirements.lock
           git diff --exit-code requirements.lock || { echo "::error::requirements.lock is stale - in api/ run: uv pip compile requirements.txt --universal --python-version 3.12 --no-header --no-annotate -o requirements.lock"; exit 1; }
       - run: pip install -r requirements.lock -r requirements-dev.txt
-      - run: pytest -q
-      - run: ruff check .
+      - run: ruff check . ../scripts
+      - run: ruff format --check . ../scripts
+      - run: pytest -q --cov=. --cov-report=term --cov-fail-under=93
       - run: python -m compileall -q .
       - run: DATABASE_URL=sqlite:///./ci.db alembic upgrade head
       - name: Audit locked Python dependencies
