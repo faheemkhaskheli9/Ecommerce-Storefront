@@ -105,7 +105,7 @@ def public_catalog(
         if not 1 <= limit <= PAGE_LIMIT_MAX:
             raise HTTPException(422, f"limit must be between 1 and {PAGE_LIMIT_MAX}")
         # ponytail: the correlated min cannot use ix_products_store_published_price, but offsets are capped
-        # at CATALOG_OFFSET_MAX; store a lowest_price column on the product if sorted pages get slow.
+        # at CATALOG_OFFSET_MAX and it takes 12 ms for 5,000 products (docs/PERFORMANCE.md).
         column = func.lower(Product.name) if sort == "name" else lowest_price_column()
         order = column.desc() if sort == "price_desc" else column
         rows = db.scalars(stmt.order_by(order, Product.id).offset(offset).limit(limit + 1)).all()
